@@ -16,6 +16,7 @@
 #include "edge_bars.h"
 #include "gpu_markers.h"
 #include "memory_plan.h"
+#include "motion_vector_frame.h"
 #include "motion_vectors.h"
 #include "command_processor.h"
 #include "pipeline_cache_header.h"
@@ -2183,15 +2184,25 @@ namespace gpu::renderer
         constexpr uint32_t kPipelineVariantSplitView = 16;  // with the velocity view: only the right half shows it
         constexpr uint32_t kPipelineVariantVehicleVelocity = 4;  // writes the vehicle's velocity to colour output 3
         int32_t s_motionBlurSetting = settings::kMotionBlurOriginal;
+        bool s_motionVectorsRequired = false;
+        bool s_motionVectorAccess = false;
+        bool s_generateMotionVectors = false;
+        uint64_t s_motionVectorRequestPicture = ~0ull;
+
         std::atomic<bool> s_velocityView{ false };  // F9: show the motion vectors in place of the picture
         std::atomic<bool> s_velocitySplit{ false };  // F9 again: only the right half, the picture on the left
         // F10: the vehicles' own vectors (written by their draws) join the camera's. On by default;
         // NFSMW_MV_VEHICLES=0 starts with them off. Off: every pixel has the camera's motion (from the depth).
         std::atomic<bool> s_vehicleVectors{ [] { const char* v = std::getenv("NFSMW_MV_VEHICLES"); return !v || v[0] != '0'; }() };
-        // The motion vectors are wanted: shown (F9) or blurred along (Motion Blur: Per-object).
+        void UpdateMotionVectorDemand()
+        {
+            s_generateMotionVectors = s_motionVectorsRequired || s_motionBlurSetting == settings::kMotionBlurPerObject;
+        }
+
+        // Keep the existing F9 check; blur/consumer demand is cached outside draws.
         inline bool VelocityWanted()
         {
-            return s_velocityView.load(std::memory_order_relaxed) || s_motionBlurSetting == settings::kMotionBlurPerObject;
+            return s_velocityView.load(std::memory_order_relaxed) || s_generateMotionVectors;
         }
         // The vehicles' own vectors are on (F10, or NFSMW_MV_VEHICLES=1 at launch), see s_vehicleVectors.
         inline bool VehicleVectors()
@@ -3478,6 +3489,7 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth, out bool sbExcluded, out bool sb
             }
             s_shadowResolutionSetting = settings::GetInt(settings::Id::ShadowResolution);
             s_motionBlurSetting = settings::GetInt(settings::Id::MotionBlur);
+            UpdateMotionVectorDemand();
             s_shadowScale = WantedShadowScale(s_shadowResolutionSetting);
             if (const char* v = std::getenv("NFSMW_SCALE_PITCH"))
                 sscanf(v, "%u-%u", &s_scalePitchMin, &s_scalePitchMax);
@@ -10475,6 +10487,7 @@ void main()
                     ApplyMipmaps(mips);
             }
             s_motionBlurSetting = settings::GetInt(settings::Id::MotionBlur);
+            UpdateMotionVectorDemand();
             UpdateShadowResolution();
             UpdateShadowEdges();
             if (s_scaleFixed)
@@ -10614,8 +10627,43 @@ void main()
 #endif
     }
 
+    void SetMotionVectorsRequired(bool required)
+    {
+        if (s_motionVectorsRequired == required)
+            return;
+        const bool wasGenerating = VelocityWanted();
+        s_motionVectorsRequired = required;
+        UpdateMotionVectorDemand();
+        s_motionVectorRequestPicture = required && !wasGenerating ? gpu::FrameCount() : ~0ull;
+    }
+
+    bool GetMotionVectorFrame(MotionVectorFrame& out)
+    {
+        out = {};
+        const uint64_t picture = gpu::FrameCount();
+        if (!s_motionVectorAccess || !VelocityWanted() || !s_velocityTarget || s_velocityClearedPicture != picture ||
+            s_motionVectorRequestPicture == picture)
+            return false;
+        motionvectors::CameraMotion camera;
+        if (!motionvectors::LookupCameraMotion(picture, camera))
+            return false;
+        const RenderTarget& target = *s_velocityTarget;
+        out.picture = picture;
+        out.cameraSerial = camera.serial;
+        out.cameraCut = camera.cut;
+        out.cameraReprojection = camera.reprojection;
+        out.objectImage = target.image.image;
+        out.objectView = target.image.view;
+        out.format = target.vkFormat;
+        out.layout = VK_IMAGE_LAYOUT_GENERAL;
+        out.textureExtent = { target.width, target.height };
+        out.viewportExtent = { target.scale.x.Size(1280), target.scale.y.Size(720) };
+        return true;
+    }
+
     bool Initialize(const uint32_t* regs)
     {
+        s_motionVectorAccess = false;
         s_vk = video::GetVulkan();
         if (!s_vk)
             return false;
@@ -10759,6 +10807,7 @@ void main()
         fprintf(stderr, "[renderer] ready: guest physical memory %s (%llu MB)\n",
             !s_shadowMode ? "imported" : s_shadowInVram ? "copied for the GPU, in VRAM" : "copied for the GPU, in host memory",
             (unsigned long long)(kSharedSize >> 20));
+        s_motionVectorAccess = true;
         return true;
     }
 
@@ -11825,7 +11874,8 @@ void main()
 
         // Pipeline state.
         // (The velocity view's blur pass also samples the vehicles' velocity: binding 31.)
-        const bool velocityViewDraw = VelocityWanted() && FindShaderOverride(s_ps->hash);
+        const bool velocityViewDraw = (s_velocityView.load(std::memory_order_relaxed) ||
+            s_motionBlurSetting == settings::kMotionBlurPerObject) && FindShaderOverride(s_ps->hash);
         const uint32_t extraPs2D = velocityViewDraw ? 1u << kVelocityTextureBinding : 0u;
         const TextureLayout* layoutChoice = &GetTextureLayout(*s_vs, *s_ps, extraPs2D);
         PipelineKey key{};
@@ -14677,6 +14727,7 @@ void main()
 
     void Shutdown()
     {
+        s_motionVectorAccess = false;
         if (!s_vk)
             return;
         {

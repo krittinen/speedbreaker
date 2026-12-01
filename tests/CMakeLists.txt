@@ -31,6 +31,7 @@ else()
 endif()
 
 sb_test(block_ranges_test)
+sb_test(motion_camera_test)
 sb_test(shader_patch_test SOURCES ${RT}/gpu/shader_translator.cpp ${RT}/gpu/xenos/ucode.cpp)
 sb_test(motion_exclusion_test)
 # Where guest memory and the upload ring go (gpu/memory_plan.h, header only).
