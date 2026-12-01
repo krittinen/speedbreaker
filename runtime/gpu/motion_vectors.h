@@ -1449,7 +1449,7 @@ namespace motionvectors
         // shader on a prop, a car the list does not hold) gets no vehicle vector: the matcher
         // below took trees and props for moving things. NFSMW_MV_GENERIC=1 brings it back.
         static const bool s_generic = std::getenv("NFSMW_MV_GENERIC") != nullptr;
-        static const bool s_props = [] { const char* v = std::getenv("NFSMW_MV_PROPS"); return !v || v[0] != '0'; }();
+        static const bool s_props = [] { const char* v = std::getenv("NFSMW_MV_PROPS");         return v && v[0] == '1'; }();  // off until the props' objects are found in memory
         g_propMode = !s_generic;
         if (!s_generic && !s_props)
             return DrawMotion::Static;
