@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
@@ -27,6 +28,9 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <map>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <mutex>
 #include <unordered_map>
@@ -204,13 +208,49 @@ namespace motionvectors
     inline std::mutex g_mutex;
     inline std::array<Entry, 16> g_entries;
     inline std::atomic<uint64_t> g_guestPictures{ 0 };  // VdSwaps made by the guest
-    inline std::atomic<bool> g_scanRequested{ false };  // F11: NFSMW_FIND_SMACKABLES scans the guest heap once
-    // NFSMW_FIND_SMACKABLES: the guest addresses of the matrix-shaped blocks the scan found (a block's matrix is
-    // at +0x48), compared with every draw's world matrix for a couple of pictures after the scan.
-    inline std::vector<uint32_t> g_matrixCandidates;
-    inline const uint8_t* g_guestBase = nullptr;
-    inline std::atomic<bool> g_matchPending{ false };
-    inline uint64_t g_matchFrom = 0, g_matchUntil = 0;
+    struct ExcludedGeometry
+    {
+        uint32_t indices;
+        uint32_t count;
+    };
+    // D3D's index resource address conversion (sub_82593A58), including the E/F segment bias.
+    inline uint32_t IndexPhysicalAddress(uint32_t address)
+    {
+        return (address & 0x1FFFFFFF) + (((address >> 20) + 0x200) & 0x1000);
+    }
+    struct ExcludedPicture
+    {
+        uint64_t picture = ~0ull;
+        std::vector<ExcludedGeometry> geometry;
+    };
+    inline std::array<ExcludedPicture, 16> g_excludedPictures;
+
+    inline void ExcludeGeometry(std::vector<ExcludedGeometry> geometry)
+    {
+        const uint64_t picture = g_guestPictures.load(std::memory_order_relaxed);
+        std::lock_guard lock(g_mutex);
+        auto& entry = g_excludedPictures[picture % g_excludedPictures.size()];
+        if (entry.picture != picture)
+            entry = { picture, {} };
+        entry.geometry.insert(entry.geometry.end(), geometry.begin(), geometry.end());
+    }
+
+    inline bool DrawExcluded(uint64_t picture, uint32_t indices, uint32_t count)
+    {
+        if (!count)
+            return false;
+        std::lock_guard lock(g_mutex);
+        const auto& entry = g_excludedPictures[picture % g_excludedPictures.size()];
+        if (entry.picture != picture)
+            return false;
+        for (const auto& geometry : entry.geometry)
+            if (indices >= geometry.indices && ((indices - geometry.indices) & 1) == 0 &&
+                uint64_t(indices - geometry.indices) + uint64_t(count) * 2 <= uint64_t(geometry.count) * 2)
+                return true;
+        return false;
+    }
+
+    inline std::atomic<bool> g_scanRequested{ false };  // F11: dump the actual SmackableRenderConn list once
 
     // Guest render thread, from VdSwap: the picture that was being drawn is done.
     inline void NoteGuestSwap()
@@ -462,6 +502,205 @@ namespace motionvectors
     // one. A draw that moves with the camera alone is static: the blur pass's
     // own camera reprojection covers it.
     enum class DrawMotion { NotClip, NoPrevious, Static, Moving };
+
+    inline bool SmackableVectorsEnabled()
+    {
+        static const bool enabled = [] {
+            const char* value = std::getenv("NFSMW_MV_SMACKABLES");
+            return !value || value[0] != '0';
+        }();
+        return enabled;
+    }
+
+    struct SmackableScope
+    {
+        uint64_t generation = 0, picture = 0;
+        uint32_t node = ~0u, mesh = 0, view = 0, indices = 0, count = 0, blendMatrices = 0;
+        Matrix world = Identity();
+    };
+
+    constexpr uint32_t kSmackablePacketMagic = 0x53424D56;  // 'SBMV', in a PM4 NOP
+    constexpr size_t kSmackablePayloadWords = 28;
+    using SmackablePacket = std::array<uint32_t, kSmackablePayloadWords + 1>;
+    static_assert(sizeof(SmackablePacket) < 160);
+
+    template<class Load, class Store, class Flush>
+    inline void WriteSmackablePacket(uint32_t device, const SmackablePacket& packet,
+        const Load& load, const Store& store, const Flush& flush)
+    {
+        uint32_t cursor = load(device);
+        // D3D's +8 flush trigger leaves 160 bytes of packet headroom before the +4 limit.
+        if (cursor > load(device + 8))
+        {
+            flush();
+            cursor = load(device);
+        }
+        const uint32_t limit = load(device + 4);
+        if (!cursor || (cursor & 3) || uint64_t(cursor) + sizeof(packet) >= limit)
+        {
+            fprintf(stderr, "[smackgpu] invalid command space: device %08X cursor %08X trigger %08X limit %08X packet %zu bytes\n",
+                device, cursor, load(device + 8), limit, sizeof(packet));
+            throw std::runtime_error("Smackable metadata exceeds D3D command space");
+        }
+        for (const uint32_t word : packet)
+        {
+            cursor += 4;
+            store(cursor, word);
+        }
+        store(device, cursor);
+    }
+
+    inline SmackablePacket EncodeSmackableScope(const SmackableScope& scope)
+    {
+        SmackablePacket words = {
+            (3u << 30) | (uint32_t(kSmackablePayloadWords - 1) << 16) | (0x10u << 8),
+            kSmackablePacketMagic, 1, uint32_t(scope.generation >> 32), uint32_t(scope.generation),
+            uint32_t(scope.picture >> 32), uint32_t(scope.picture), scope.node, scope.mesh, scope.view,
+            scope.indices, scope.count, scope.blendMatrices
+        };
+        for (size_t i = 0; i < scope.world.size(); ++i)
+            words[13 + i] = std::bit_cast<uint32_t>(scope.world[i]);
+        return words;
+    }
+
+    inline bool DecodeSmackableScope(std::span<const uint32_t> words, SmackableScope& scope)
+    {
+        scope = {};
+        if (words.size() != kSmackablePayloadWords || words[0] != kSmackablePacketMagic || words[1] != 1)
+            return false;
+        scope.generation = (uint64_t(words[2]) << 32) | words[3];
+        scope.picture = (uint64_t(words[4]) << 32) | words[5];
+        scope.node = words[6];
+        scope.mesh = words[7];
+        scope.view = words[8];
+        scope.indices = words[9];
+        scope.count = words[10];
+        scope.blendMatrices = words[11];
+        for (size_t i = 0; i < scope.world.size(); ++i)
+            scope.world[i] = std::bit_cast<float>(words[12 + i]);
+        return !scope.generation || (scope.mesh && scope.view && scope.count && !(scope.indices & 1) &&
+            uint64_t(scope.indices) + uint64_t(scope.count) * 2 <= 0x20000000ull &&
+            std::all_of(scope.world.begin(), scope.world.end(), [](float v) { return std::isfinite(v); }));
+    }
+
+    // Command-processor state only: begin/end packets, not guest TLS, delimit ownership.
+    inline SmackableScope g_smackableScope;
+    struct SmackableGpuStats
+    {
+        uint64_t tags = 0, draws = 0, moving = 0, stationary = 0, missing = 0, invalid = 0, unsupported = 0;
+        uint64_t wrongPicture = 0, wrongIndices = 0;
+    };
+    inline SmackableGpuStats g_smackableStats;
+
+    inline void SetSmackableScope(const SmackableScope& scope)
+    {
+        g_smackableScope = scope;
+        g_smackableStats.tags += scope.generation != 0;
+    }
+
+    inline bool SmackableScopeMatches(uint64_t picture, uint32_t indices, uint32_t count)
+    {
+        const auto& scope = g_smackableScope;
+        if (!scope.generation)
+            return false;
+        if (scope.picture != picture)
+        {
+            ++g_smackableStats.wrongPicture;
+            return false;
+        }
+        if (!count || indices < scope.indices || ((indices - scope.indices) & 1) ||
+            uint64_t(indices) + uint64_t(count) * 2 > uint64_t(scope.indices) + uint64_t(scope.count) * 2)
+        {
+            ++g_smackableStats.wrongIndices;
+            return false;
+        }
+        return true;
+    }
+
+    struct SmackableHistory
+    {
+        uint64_t picture = ~0ull;
+        Matrix clip{}, inverseClip{}, world{}, previousClip{}, previousWorld{};
+        bool valid = false, previousValid = false;
+    };
+    inline std::map<std::array<uint64_t, 7>, SmackableHistory> g_smackableHistory;
+    inline uint64_t g_smackableHistoryPicture = ~0ull;
+
+    inline DrawMotion NoteSmackableDraw(uint64_t picture, uint64_t shader, uint32_t indices, uint32_t count,
+        const Matrix& clip, Matrix& reprojection)
+    {
+        ++g_smackableStats.draws;
+        const auto& scope = g_smackableScope;
+        if (!SmackableScopeMatches(picture, indices, count))
+            return DrawMotion::NoPrevious;
+        if (scope.blendMatrices)
+        {
+            ++g_smackableStats.unsupported;
+            return DrawMotion::NoPrevious;
+        }
+        if (g_smackableHistoryPicture != picture)
+        {
+            std::erase_if(g_smackableHistory, [&](const auto& entry) {
+                return entry.second.picture > picture || picture - entry.second.picture > 2;
+            });
+            g_smackableHistoryPicture = picture;
+        }
+        const std::array<uint64_t, 7> key = { scope.generation, scope.node, scope.mesh, scope.view, shader, indices, count };
+        auto& history = g_smackableHistory[key];
+        if (history.picture != picture)
+        {
+            history.previousValid = history.valid && history.picture != ~0ull && history.picture + 1 == picture;
+            history.previousClip = history.clip;
+            history.previousWorld = history.world;
+            history.clip = clip;
+            history.world = scope.world;
+            history.picture = picture;
+            history.valid = std::all_of(clip.begin(), clip.end(), [](float v) { return std::isfinite(v); }) &&
+                Inverse(clip, history.inverseClip);
+        }
+        else if (history.clip != clip || history.world != scope.world)
+            history.valid = false;  // ambiguous repeated instance: never guess which transform belongs here
+        PictureMatrices camera;
+        if (!history.valid)
+        {
+            ++g_smackableStats.invalid;
+            return DrawMotion::NoPrevious;
+        }
+        if (!history.previousValid || !LookupPicture(picture, camera) || camera.cut)
+        {
+            ++g_smackableStats.missing;
+            return DrawMotion::NoPrevious;
+        }
+        if (history.world == history.previousWorld)
+        {
+            ++g_smackableStats.stationary;
+            return DrawMotion::Static;
+        }
+        reprojection = Multiply(history.inverseClip, history.previousClip);
+        if (!std::all_of(reprojection.begin(), reprojection.end(), [](float v) { return std::isfinite(v); }))
+        {
+            ++g_smackableStats.invalid;
+            return DrawMotion::NoPrevious;
+        }
+        ++g_smackableStats.moving;
+        return DrawMotion::Moving;
+    }
+
+    inline void NoteSmackableSwap(uint64_t picture)
+    {
+        g_smackableScope = {};
+        if (picture % 60 != 0)
+            return;
+        static const bool log = std::getenv("NFSMW_LOG_MV") != nullptr;
+        const auto& s = g_smackableStats;
+        if (log && s.tags)
+            fprintf(stderr, "[smackgpu] through picture %llu tags %llu draws %llu moving %llu stationary %llu no-history/cut %llu invalid %llu skinned %llu wrong-picture %llu wrong-indices %llu\n",
+                (unsigned long long)picture, (unsigned long long)s.tags, (unsigned long long)s.draws,
+                (unsigned long long)s.moving, (unsigned long long)s.stationary, (unsigned long long)s.missing,
+                (unsigned long long)s.invalid, (unsigned long long)s.unsupported,
+                (unsigned long long)s.wrongPicture, (unsigned long long)s.wrongIndices);
+        g_smackableStats = {};
+    }
 
     // A draw's clip matrix with the picture whose view-projection it holds (the
     // renderer's frames and the guest's pictures are not one to one: a frame
@@ -984,7 +1223,6 @@ namespace motionvectors
             float distance;
             Matrix previousViewProjection;  // the camera of the picture before, stepped back smoothly
             float center[3], half[3];  // the car's box in its own space
-            int owns;  // 1 the car's part table has the draw's buffers, -1 no table (the heuristics decide)
         };
         Candidate candidates[12];
         int candidateCount = 0;
@@ -1005,12 +1243,14 @@ namespace motionvectors
             {
                 // A car whose part table is known owns only the draws that use its parts' buffers.
                 const int owns = OwnershipGate() ? CarOwnsDraw(v) : -1;
+                if (owns != 1)
+                    continue;
                 // The draw's origin is L's translation from the car's.
                 const float d = std::hypot(w[12] - v.world[12], w[13] - v.world[13], w[14] - v.world[14]);
                 nearestAny = std::min(nearestAny, d);
-                if (d < (owns == 1 ? 8.0f : 4.0f) && candidateCount < 12)
+                if (d < 8.0f && candidateCount < 12)
                 {
-                    Candidate& c = candidates[candidateCount++] = { k, v.id, v.world, p.inverseViewProjection, e.cut, d, e.smoothedPrevious, {}, {}, owns };
+                    Candidate& c = candidates[candidateCount++] = { k, v.id, v.world, p.inverseViewProjection, e.cut, d, e.smoothedPrevious, {}, {} };
                     memcpy(c.center, v.center, sizeof(c.center));
                     memcpy(c.half, v.half, sizeof(c.half));
                 }
@@ -1057,18 +1297,12 @@ namespace motionvectors
                 other.frame = frame;
             }
             float nearestL = kPartMatch;
-            bool any = false, staticInWorld = false;
+            bool any = false;
             for (const LocalPart& p : other.before)
                 if (p.key == key)
                 {
                     const float d = std::hypot(l[12] - p.l[12], l[13] - p.l[13], l[14] - p.l[14]);
                     g_declineL = std::min(g_declineL, d);
-                    // A part that stays where it was in the world while the car moved is not attached to it: a
-                    // prop or a tree beside the car (whose place on the car changes by the car's own step, which
-                    // a part's tolerance lets through at low speeds).
-                    const float carStep = std::hypot(c.car[12] - p.carPosition[0], c.car[13] - p.carPosition[1], c.car[14] - p.carPosition[2]);
-                    if (carStep > 0.1f && std::hypot(w0[12] - p.world[0], w0[13] - p.world[1], w0[14] - p.world[2]) < 0.03f + 0.15f * carStep)
-                        staticInWorld = true;
                     if (d < nearestL)
                     {
                         nearestL = d;
@@ -1076,9 +1310,7 @@ namespace motionvectors
                     }
                 }
             // Matched ones first (the nearest L, the renderer's picture on a tie); then, for a part
-            // seen for the first time, the renderer's own picture and the nearest car, as long as it
-            // is inside the car's box (a car's parts are: the road's edge, a barrier or a sign that
-            // happens to be a few metres from it are not, and would take the car's motion).
+            // seen for the first time, the renderer's own picture and the nearest owning car.
             // The part's place in metres along the car's axes (a car's matrix may carry a scale, which
             // L's translation then has too: the box is in metres).
             float metres[3];
@@ -1101,12 +1333,8 @@ namespace motionvectors
                 memcpy(declinedWorld, &w0[12], sizeof(declinedWorld));
                 memcpy(declinedCarPosition, &c.car[12], sizeof(declinedCarPosition));
             }
-            // A car with a part table that does not list the draw's buffers may still own it (a traffic car's
-            // wheels are not in its table): only well inside its box, where scenery is not.
-            const float margin = c.owns == 0 ? 0.3f : 0.8f;
-            const float score = c.owns == 1 ? (any ? nearestL + (c.k == 0 ? 0.0f : 0.001f) : 1000.0f + (c.k == 0 ? 0.0f : 10.0f) + c.distance) :
-                staticInWorld || (c.owns == 0 && !(inBox < margin)) || (g_strictOwnership && !(inBox < 0.8f)) ? 1e8f : any ? nearestL + (c.k == 0 ? 0.0f : 0.001f) :
-                (c.distance < 3.0f && inBox < margin ? 1000.0f + (c.k == 0 ? 0.0f : 10.0f) + c.distance : 1e8f);
+            const float score = any ? nearestL + (c.k == 0 ? 0.0f : 0.001f) :
+                1000.0f + (c.k == 0 ? 0.0f : 10.0f) + c.distance;
             if (score < chosenScore)
             {
                 chosenScore = score;
@@ -1280,41 +1508,8 @@ namespace motionvectors
         return false;
     }
 
-    // NFSMW_FIND_SMACKABLES: logs the scan's candidate blocks whose matrix (at +0x48) is a draw's world matrix.
-    inline void MatchCandidates(uint64_t frame, const Matrix& clip, uint32_t vertexShader, uint32_t count)
+    inline DrawMotion NoteDraw(uint64_t frame, uint64_t key, const Matrix& clip, Matrix& reprojection)
     {
-        if (g_matchPending.exchange(false))
-        {
-            g_matchFrom = frame + 1;
-            g_matchUntil = frame + 3;
-        }
-        if (g_matrixCandidates.empty() || frame < g_matchFrom || frame >= g_matchUntil || !g_guestBase)
-            return;
-        PictureMatrices p;
-        if (!LookupPicture(frame, p))
-            return;
-        const Matrix w = Multiply(clip, p.inverseViewProjection);
-        if (!(std::fabs(w[15] - 1.0f) < 0.05f))
-            return;
-        auto flt = [&](uint32_t a) {
-            uint32_t v;
-            memcpy(&v, g_guestBase + a, 4);
-            v = __builtin_bswap32(v);
-            float f;
-            memcpy(&f, &v, 4);
-            return f;
-        };
-        static uint32_t s_lines = 0;
-        for (const uint32_t a : g_matrixCandidates)
-            if (std::fabs(flt(a + 0x78) - w[12]) < 0.02f && std::fabs(flt(a + 0x7C) - w[13]) < 0.02f && std::fabs(flt(a + 0x80) - w[14]) < 0.02f &&
-                std::fabs(flt(a + 0x48) - w[0]) < 0.02f && std::fabs(flt(a + 0x4C) - w[1]) < 0.02f && s_lines++ < 400)
-                fprintf(stderr, "[smackhit] frame %llu vs%08x i%u block %08X pos %.2f %.2f %.2f\n", (unsigned long long)frame, vertexShader, count, a, w[12], w[13], w[14]);
-    }
-
-    inline DrawMotion NoteDraw(uint64_t frame, uint64_t mesh, uint64_t looseMesh, const Matrix& clip, Matrix& reprojection)
-    {
-        static std::unordered_map<uint64_t, MeshHistory> s_meshes;
-        static uint64_t s_pruned = 0;
         // The guest may be a picture or two off the renderer's: the view-projection
         // a draw holds is found among the neighbours'. A matrix that is no world *
         // view-projection of any of them (w = clip * inverse(VP) is not a plain
@@ -1322,7 +1517,6 @@ namespace motionvectors
         static const int kOffsets[6] = { 0, -1, 1, -2, 2, 3 };
         PictureMatrices now;
         Matrix world{};
-        int offset = 0;
         bool isClip = false;
         for (const int o : kOffsets)
         {
@@ -1333,7 +1527,6 @@ namespace motionvectors
                 std::fabs(world[11]) < 0.02f)
             {
                 isClip = true;
-                offset = o;
                 break;
             }
         }
@@ -1443,107 +1636,9 @@ namespace motionvectors
         }
 
         static const bool s_noLocal = std::getenv("NFSMW_MV_NO_LOCAL") != nullptr;
-        if (!s_noLocal && VehicleLocalMotion(frame, looseMesh, clip, reprojection))
+        if (!s_noLocal && VehicleLocalMotion(frame, key, clip, reprojection))
             return DrawMotion::Moving;
-        // Only the game's listed cars are followed. A draw the car path did not take (a vehicle
-        // shader on a prop, a car the list does not hold) gets no vehicle vector: the matcher
-        // below took trees and props for moving things. NFSMW_MV_GENERIC=1 brings it back.
-        static const bool s_generic = std::getenv("NFSMW_MV_GENERIC") != nullptr;
-        static const bool s_props = [] { const char* v = std::getenv("NFSMW_MV_PROPS");         return v && v[0] == '1'; }();  // off until the props' objects are found in memory
-        g_propMode = !s_generic;
-        if (!s_generic && !s_props)
-            return DrawMotion::Static;
-        static const bool s_logUnowned = std::getenv("NFSMW_LOG_OFFSETS") != nullptr;
-        if (s_logUnowned && (frame % 10) < 3)
-        {
-            // A draw within 14 m of a listed car that the car's path did not take: which
-            // picture's list and view-projection it holds, if any (exact when the part is the body).
-            static uint64_t s_unownedFrame = ~0ull;
-            static int s_unownedLines = 0, s_unownedThisFrame = 0;
-            if (frame != s_unownedFrame)
-            {
-                s_unownedFrame = frame;
-                s_unownedThisFrame = 0;
-            }
-            Entry listed;
-            if (s_unownedThisFrame < 8 && s_unownedLines < 20000 && LookupEntry(frame, listed))
-            {
-                float nearest = 1e9f;
-                for (const Vehicle& v : listed.vehicles)
-                    nearest = std::min(nearest, std::hypot(world[12] - v.world[12], world[13] - v.world[13], world[14] - v.world[14]));
-                if (nearest < 14.0f)
-                {
-                    float bestError = 1e9f;
-                    int bestOffset = 0;
-                    uint32_t bestId = 0;
-                    for (int o = -14; o <= 2; o++)
-                    {
-                        Entry e;
-                        if (int64_t(frame) + o < 0 || !LookupEntry(frame + o, e))
-                            continue;
-                        float norm = 0.0f;
-                        for (const float x : e.viewProjection)
-                            norm += x * x;
-                        for (const Vehicle& v : e.vehicles)
-                        {
-                            Matrix inverseCar;
-                            if (!Inverse(v.world, inverseCar))
-                                continue;
-                            const Matrix used = Multiply(inverseCar, clip);
-                            float diff = 0.0f;
-                            for (int i = 0; i < 16; i++)
-                                diff += (used[i] - e.viewProjection[i]) * (used[i] - e.viewProjection[i]);
-                            const float err = std::sqrt(diff / std::max(norm, 1e-9f));
-                            if (err < bestError)
-                            {
-                                bestError = err;
-                                bestOffset = o;
-                                bestId = v.id;
-                            }
-                        }
-                    }
-                    fprintf(stderr, "[mvu] %llu near %.1f best-picture-offset %d car%08x err %.5f world %.0f %.0f %.0f\n",
-                        (unsigned long long)frame, nearest, bestOffset, bestId, bestError, world[12], world[13], world[14]);
-                    s_unownedThisFrame++;
-                    s_unownedLines++;
-                }
-            }
-        }
-
-        const uint64_t picture = frame + offset;
-        if (frame > s_pruned + 600)
-        {
-            s_pruned = frame;
-            std::erase_if(s_meshes, [&](const auto& kv) { return kv.second.frame + 2 < frame; });
-        }
-        auto roll = [&](MeshHistory& h) {
-            if (h.frame != frame)
-            {
-                std::erase_if(h.draws, [&](const MeshDraw& d) { return d.frame + 3 < frame; });
-                h.frame = frame;
-            }
-        };
-        MeshHistory& exact = s_meshes[mesh];
-        MeshHistory& loose = s_meshes[looseMesh ^ 0x5bd1e9955bd1e995ull];
-        roll(exact);
-        roll(loose);
-        // The exact key (vertex streams, index range) first; a mesh whose streams move from
-        // picture to picture (dynamic vertex data) is found again by the loose one (shaders and
-        // index count only), which has more instances to choose from.
-        DrawMotion motion = MatchDraw(exact, frame, offset, now, world, clip, reprojection);
-        if (motion == DrawMotion::NoPrevious)
-        {
-            const int reason = g_lastReason;
-            motion = MatchDraw(loose, frame, offset, now, world, clip, reprojection);
-            if (motion == DrawMotion::NoPrevious)
-                g_lastReason = reason;
-            else
-                g_looseMatches++;
-        }
-        else if (h_pushLoose(loose, frame, picture, clip))
-        {
-        }
-        return motion;
+        return DrawMotion::Static;
     }
     // The view-projection a picture was published with (false when none).
     inline bool LookupViewProjection(uint64_t picture, Matrix& out)

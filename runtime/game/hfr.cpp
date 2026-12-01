@@ -46,6 +46,7 @@
 #include "hfr_grid.h"
 #include "frame_time.h"
 #include <gpu/motion_vectors.h>
+#include <gpu/renderer.h>
 
 #include <kernel/function.h>
 #include <kernel/write_watch.h>
@@ -1534,100 +1535,390 @@ static std::shared_ptr<const std::vector<uint32_t>> CarPartBuffers(uint8_t* base
     return all;
 }
 
-// NFSMW_FIND_SMACKABLES=1: a diagnostic. Scans the guest heap for objects laid out as the decompilation's
-// SmackableRenderConn (0x8C bytes: a list node at +0x10, mRenderMatrix at +0x48 with its w column 0,0,0,1, mLOD
-// at +0x88) and logs them, with any static word that points at one's node (the list's head).
-#ifdef _WIN32
+struct SmackableDrawOrigin
+{
+    uint32_t connection = 0, worldModel = 0;
+    uint64_t generation = 0, queuedPicture = 0;
+    uint32_t node = ~0u, view = 0;
+};
+static thread_local SmackableDrawOrigin s_smackableOrigin;
+static thread_local uint32_t s_smackableNodeModel = 0, s_smackableNode = ~0u;
+static std::unordered_map<uint32_t, SmackableDrawOrigin> s_smackableOwners;
+static std::unordered_map<uint32_t, uint64_t> s_smackableGenerations;
+static std::unordered_map<uint64_t, SmackableDrawOrigin> s_smackableDrawOrigins;
+static uint64_t s_smackablePrunedPicture = ~0ull;
+static uint64_t s_smackableTracePicture = ~0ull;
+static uint64_t s_smackableTraceUntil = 0;
+static uint32_t s_smackableTraceLines = 0;
+static std::set<uint64_t> s_smackableRootLogged;
+static std::mutex s_smackableTraceMutex;
+struct SmackableTraceStats
+{
+    uint32_t roots = 0, ownedRoots = 0, models = 0, ownedModels = 0, queued = 0, sorted = 0, matched = 0;
+};
+static SmackableTraceStats s_smackableTraceStats;
+
+static bool TraceSmackables()
+{
+    static const bool enabled = std::getenv("NFSMW_FIND_SMACKABLES") != nullptr;
+    return enabled;
+}
+
+static bool TrackSmackables()
+{
+    return motionvectors::SmackableVectorsEnabled() || TraceSmackables();
+}
+
+static bool SmackableVectorsWanted()
+{
+    return motionvectors::SmackableVectorsEnabled() &&
+        (settings::GetInt(settings::Id::MotionBlur) == settings::kMotionBlurPerObject || gpu::renderer::VelocityViewOn());
+}
+
+// Trace metadata may cross guest render stages; callers hold s_smackableTraceMutex, never across guest calls.
+static bool SmackableTraceActive()
+{
+    if (!s_smackableTraceUntil)
+        return false;
+    const uint64_t picture = motionvectors::g_guestPictures.load(std::memory_order_relaxed);
+    if (s_smackableTraceUntil && picture >= s_smackableTraceUntil)
+    {
+        const auto& s = s_smackableTraceStats;
+        fprintf(stderr, "[smacktrace] pictures %llu..%llu root %u owned-root %u model %u owned-model %u queued %u sorted %u matched %u\n",
+            (unsigned long long)s_smackableTracePicture, (unsigned long long)(s_smackableTraceUntil - 1),
+            s.roots, s.ownedRoots, s.models, s.ownedModels, s.queued, s.sorted, s.matched);
+        s_smackableTraceUntil = 0;
+    }
+    return s_smackableTraceUntil && picture >= s_smackableTracePicture;
+}
+
+static SmackableDrawOrigin SmackableOrigin(uint32_t connection, uint32_t worldModel)
+{
+    const auto generation = s_smackableGenerations.find(connection);
+    if (generation == s_smackableGenerations.end())
+        fprintf(stderr, "[smacktrace] untracked connection %08X WorldModel %08X\n", connection, worldModel);
+    return { connection, worldModel, generation != s_smackableGenerations.end() ? generation->second : 0 };
+}
+
+// The Xbox constructor sub_824D9680 links node +0x10 into this list; its matrix is at +0x50.
+static uint32_t s_smackableAutoTraces = 3;
+
+static void LogSmackableLife(uint8_t* base, const char* event, uint32_t connection, uint32_t before, uint32_t after)
+{
+    static uint32_t lines = 0;
+    if (lines++ < 128)
+        fprintf(stderr, "[smacklife] %s picture %llu conn %08X id %llu hash %08X WorldModel %08X -> %08X\n",
+            event, (unsigned long long)motionvectors::g_guestPictures.load(std::memory_order_relaxed),
+            connection, (unsigned long long)SmackableOrigin(connection, after).generation,
+            PPC_LOAD_U32(connection + 24), before, after);
+    else if (lines == 129)
+        fprintf(stderr, "[smacklife] output capped at 128 lifecycle events\n");
+}
+
 static void FindSmackables(uint8_t* base, int pass)
 {
     auto word = [&](uint32_t a) { uint32_t v; memcpy(&v, base + a, 4); return __builtin_bswap32(v); };
     auto flt = [&](uint32_t a) { const uint32_t v = word(a); float f; memcpy(&f, &v, 4); return f; };
-    auto pointer = [](uint32_t p) { return p >= 0x82000000 && p < 0xC0000000 && (p & 3) == 0; };
-    std::vector<uint32_t> found, matrices;
-    uint64_t matrixOnly = 0, withLod = 0;
-    uint8_t* cursor = base + 0x40000000;
-    uint8_t* const end = base + 0xC0000000;
-    while (cursor < end)
-    {
-        MEMORY_BASIC_INFORMATION info;
-        if (!VirtualQuery(cursor, &info, sizeof(info)))
-            break;
-        uint8_t* const regionEnd = std::min(end, static_cast<uint8_t*>(info.BaseAddress) + info.RegionSize);
-        const bool readable = info.State == MEM_COMMIT && (info.Protect & (PAGE_READWRITE | PAGE_READONLY | PAGE_EXECUTE_READWRITE | PAGE_WRITECOPY)) && !(info.Protect & PAGE_GUARD);
-        if (readable)
-            for (uint32_t a = uint32_t(cursor - base); a + 0x8C <= uint32_t(regionEnd - base); a += 4)
-            {
-                if (word(a + 0x84) != 0x3F800000 || word(a + 0x54) || word(a + 0x64) || word(a + 0x74))
-                    continue;
-                bool shape = true;
-                for (uint32_t r = 0; r < 3 && shape; r++)
-                {
-                    const float x = flt(a + 0x48 + r * 16), y = flt(a + 0x4C + r * 16), z = flt(a + 0x50 + r * 16);
-                    const float length = std::sqrt(x * x + y * y + z * z);
-                    shape = length > 0.5f && length < 2.0f;
-                }
-                const float sx = flt(a + 0x78), sy = flt(a + 0x7C), sz = flt(a + 0x80);
-                if (!shape || !(std::fabs(sx) < 50000.0f && std::fabs(sy) < 50000.0f && std::fabs(sz) < 50000.0f))
-                    continue;
-                matrixOnly++;
-                matrices.push_back(a);
-                if (matrixOnly % 2000 == 1)
-                    fprintf(stderr, "[smack]   matrix-only %08X: +10 %08X +14 %08X +18 %08X +1C %08X +30 %08X +88 %08X\n", a, word(a + 0x10), word(a + 0x14), word(a + 0x18), word(a + 0x1C), word(a + 0x30), word(a + 0x88));
-                const uint32_t lod = word(a + 0x88);
-                if (lod > 4)
-                    continue;
-                withLod++;
-                if (!pointer(word(a + 0x10)) || !pointer(word(a + 0x14)))
-                    continue;
-                const uint32_t model = word(a + 0x30), hierarchy = word(a + 0x1C);
-                if ((model && !pointer(model)) || (hierarchy && !pointer(hierarchy)))
-                    continue;
-                bool sane = true;
-                for (uint32_t r = 0; r < 3 && sane; r++)
-                {
-                    const float x = flt(a + 0x48 + r * 16), y = flt(a + 0x4C + r * 16), z = flt(a + 0x50 + r * 16);
-                    const float length = std::sqrt(x * x + y * y + z * z);
-                    sane = length > 0.5f && length < 2.0f;
-                }
-                const float tx = flt(a + 0x78), ty = flt(a + 0x7C), tz = flt(a + 0x80);
-                if (!sane || !(std::fabs(tx) < 50000.0f && std::fabs(ty) < 50000.0f && std::fabs(tz) < 50000.0f))
-                    continue;
-                found.push_back(a);
-            }
-        cursor = regionEnd;
-    }
-    fprintf(stderr, "[smack] pass %d: %zu candidates (matrix shape only %llu, with lod %llu)\n", pass, found.size(),
-        (unsigned long long)matrixOnly, (unsigned long long)withLod);
-    motionvectors::g_guestBase = base;
-    motionvectors::g_matrixCandidates = std::move(matrices);
-    motionvectors::g_matchPending.store(true);
+    constexpr uint32_t head = 0x8290B2D8;
     std::set<uint32_t> nodes;
-    for (const uint32_t a : found)
-        nodes.insert(a + 0x10);
-    for (size_t i = 0; i < found.size() && i < 60; i++)
-        fprintf(stderr, "[smack]   obj %08X hash %08X next %08X prev %08X model %08X lod %u pos %.2f %.2f %.2f\n", found[i], word(found[i] + 0x18),
-            word(found[i] + 0x10), word(found[i] + 0x14), word(found[i] + 0x30), word(found[i] + 0x88), flt(found[i] + 0x78), flt(found[i] + 0x7C), flt(found[i] + 0x80));
-    // A word in the game's data that points at a candidate's node: the list's head (and tail).
-    uint32_t heads = 0;
-    for (uint32_t a = 0x82000000; a < 0x83000000 && heads < 20; a += 4)
-        if (nodes.count(word(a)))
+    s_smackableOwners.clear();
+    s_smackableTraceLines = 0;
+    s_smackableTracePicture = motionvectors::g_guestPictures.load(std::memory_order_relaxed);
+    s_smackableTraceUntil = s_smackableTracePicture + 120;
+    s_smackableTraceStats = {};
+    s_smackableRootLogged.clear();
+    uint32_t previous = head;
+    for (uint32_t node = word(head); node != head; node = word(node))
+    {
+        if (node < 16 || (node & 3) || !nodes.insert(node).second || word(node + 4) != previous)
         {
-            fprintf(stderr, "[smack] static %08X -> node %08X (next %08X)\n", a, word(a), word(word(a)));
-            heads++;
+            fprintf(stderr, "[smack] pass %d: invalid list link %08X after %08X\n", pass, node, previous);
+            s_smackableTracePicture = ~0ull;
+            s_smackableTraceUntil = 0;
+            return;
         }
+        const uint32_t a = node - 16;
+        if (const uint32_t worldModel = word(a + 48))
+            s_smackableOwners.emplace(worldModel, SmackableOrigin(a, worldModel));
+        fprintf(stderr, "[smack] obj %08X hash %08X target %08X WorldModel %08X hierarchy %08X node %u lod %u pos %.2f %.2f %.2f\n",
+            a, word(a + 24), word(a + 36), word(a + 48), word(a + 28), word(a + 52), word(a + 144),
+            flt(a + 128), flt(a + 132), flt(a + 136));
+        previous = node;
+    }
+    if (word(head + 4) != previous)
+    {
+        fprintf(stderr, "[smack] pass %d: invalid list tail %08X (expected %08X)\n", pass, word(head + 4), previous);
+        s_smackableTracePicture = ~0ull;
+        s_smackableTraceUntil = 0;
+    }
+    else
+        fprintf(stderr, "[smack] pass %d: %zu actual SmackableRenderConn objects\n", pass, nodes.size());
 }
-#endif
+
+extern "C" PPC_FUNC(__imp__sub_824D9680);
+SB_HOOK(sub_824D9680)
+{
+    const uint32_t connection = ctx.r3.u32;
+    SB_ORIGINAL(sub_824D9680)(ctx, base);
+    if (TrackSmackables())
+    {
+        std::lock_guard lock(s_smackableTraceMutex);
+        static uint64_t generation = 0;
+        s_smackableGenerations[connection] = ++generation;
+        if (TraceSmackables())
+            LogSmackableLife(base, "create", connection, 0, PPC_LOAD_U32(connection + 48));
+    }
+}
+
+extern "C" PPC_FUNC(__imp__sub_824D9908);
+SB_HOOK(sub_824D9908)
+{
+    if (!TrackSmackables())
+    {
+        SB_ORIGINAL(sub_824D9908)(ctx, base);
+        return;
+    }
+    const uint32_t connection = ctx.r3.u32, before = PPC_LOAD_U32(connection + 48);
+    SB_ORIGINAL(sub_824D9908)(ctx, base);
+    const uint32_t after = PPC_LOAD_U32(connection + 48);
+    if (before == after)
+        return;
+    std::lock_guard lock(s_smackableTraceMutex);
+    if (TraceSmackables())
+        LogSmackableLife(base, "model", connection, before, after);
+    if (before)
+        s_smackableOwners.erase(before);
+    if (after)
+    {
+        if (TraceSmackables() && !SmackableTraceActive() && s_smackableAutoTraces)
+        {
+            --s_smackableAutoTraces;
+            FindSmackables(base, 0);
+        }
+        s_smackableOwners[after] = SmackableOrigin(connection, after);
+    }
+}
+
+extern "C" PPC_FUNC(__imp__sub_824D9860);
+SB_HOOK(sub_824D9860)
+{
+    if (TrackSmackables())
+    {
+        std::lock_guard lock(s_smackableTraceMutex);
+        const uint32_t connection = ctx.r3.u32, worldModel = PPC_LOAD_U32(connection + 48);
+        if (TraceSmackables())
+            LogSmackableLife(base, "destroy", connection, worldModel, 0);
+        if (worldModel)
+            s_smackableOwners.erase(worldModel);
+        s_smackableGenerations.erase(connection);
+    }
+    SB_ORIGINAL(sub_824D9860)(ctx, base);
+}
+
+extern "C" PPC_FUNC(__imp__sub_824F9BC0);
+SB_HOOK(sub_824F9BC0)
+{
+    if (TraceSmackables())
+    {
+        std::lock_guard lock(s_smackableTraceMutex);
+        if (SmackableTraceActive())
+        {
+            ++s_smackableTraceStats.roots;
+            if (const auto owner = s_smackableOwners.find(ctx.r3.u32); owner != s_smackableOwners.end())
+            {
+                ++s_smackableTraceStats.ownedRoots;
+                if (s_smackableRootLogged.size() < 32 && s_smackableRootLogged.insert(owner->second.generation).second)
+                    fprintf(stderr, "[smackroot] picture %llu id %llu conn %08X WorldModel %08X model %08X enabled %u SpaceNode %08X flags %08X\n",
+                        (unsigned long long)motionvectors::g_guestPictures.load(std::memory_order_relaxed),
+                        (unsigned long long)owner->second.generation, owner->second.connection, ctx.r3.u32,
+                        PPC_LOAD_U32(ctx.r3.u32 + 8), PPC_LOAD_U8(ctx.r3.u32 + 40), PPC_LOAD_U32(ctx.r3.u32 + 48), ctx.r5.u32);
+            }
+        }
+    }
+    SB_ORIGINAL(sub_824F9BC0)(ctx, base);
+}
+
+// RenderNode's r5 is the hierarchy's stable node index, including recursive children.
+extern "C" PPC_FUNC(__imp__sub_824F9888);
+SB_HOOK(sub_824F9888)
+{
+    const uint32_t previousModel = s_smackableNodeModel, previousNode = s_smackableNode;
+    s_smackableNodeModel = ctx.r3.u32;
+    s_smackableNode = ctx.r5.u32;
+    SB_ORIGINAL(sub_824F9888)(ctx, base);
+    s_smackableNodeModel = previousModel;
+    s_smackableNode = previousNode;
+}
+
+// WorldModel::RenderModel retains the persistent owner while eView queues a scratch matrix.
+extern "C" PPC_FUNC(__imp__sub_824F9970);
+SB_HOOK(sub_824F9970)
+{
+    const SmackableDrawOrigin previous = s_smackableOrigin;
+    s_smackableOrigin = {};
+    if (TraceSmackables() || SmackableVectorsWanted())
+    {
+        std::lock_guard lock(s_smackableTraceMutex);
+        const bool trace = TraceSmackables() && SmackableTraceActive();
+        if (trace)
+            ++s_smackableTraceStats.models;
+        if (const auto owner = s_smackableOwners.find(ctx.r3.u32); owner != s_smackableOwners.end())
+        {
+            if (trace)
+                ++s_smackableTraceStats.ownedModels;
+            s_smackableOrigin = owner->second;
+            s_smackableOrigin.node = s_smackableNodeModel == ctx.r3.u32 ? s_smackableNode : ~0u;
+            s_smackableOrigin.view = ctx.r5.u32;
+        }
+    }
+    SB_ORIGINAL(sub_824F9970)(ctx, base);
+    s_smackableOrigin = previous;
+}
+
+// eView::Render(eModel*, ...): the arrow's own mesh index spans, before sorting/submission.
+extern "C" PPC_FUNC(__imp__sub_8243E1F0);
+SB_HOOK(sub_8243E1F0)
+{
+    const uint32_t model = ctx.r4.u32;
+    if (model && (TraceSmackables() || SmackableVectorsWanted()))
+    {
+        std::lock_guard lock(s_smackableTraceMutex);
+        const uint64_t picture = motionvectors::g_guestPictures.load(std::memory_order_relaxed);
+        if (picture / 16 != s_smackablePrunedPicture / 16)
+        {
+            std::erase_if(s_smackableDrawOrigins, [&](const auto& entry) {
+                return entry.second.queuedPicture > picture || picture - entry.second.queuedPicture > 16;
+            });
+            s_smackablePrunedPicture = picture;
+        }
+        const uint64_t key = (uint64_t(ctx.r5.u32) << 32) | PPC_LOAD_U32(model + 12);
+        if (s_smackableOrigin.connection && s_smackableOrigin.generation)
+        {
+            if (TraceSmackables() && SmackableTraceActive())
+                ++s_smackableTraceStats.queued;
+            auto origin = s_smackableOrigin;
+            origin.queuedPicture = picture;
+            s_smackableDrawOrigins[key] = origin;
+        }
+        else
+            s_smackableDrawOrigins.erase(key);
+    }
+    if ((settings::GetInt(settings::Id::MotionBlur) == settings::kMotionBlurPerObject || gpu::renderer::VelocityViewOn()) &&
+        model && PPC_LOAD_U32(model + 8) == 0x67DC1F2E)  // bStringHash("MARKER_DIRECTION_AID")
+    {
+        const uint32_t solid = PPC_LOAD_U32(model + 12);
+        const uint32_t plat = solid ? PPC_LOAD_U32(solid) : 0;
+        if (plat)
+        {
+            const uint32_t count = PPC_LOAD_U32(plat + 16), meshes = PPC_LOAD_U32(plat + 20);
+            std::vector<motionvectors::ExcludedGeometry> geometry;
+            if (meshes)
+                for (uint32_t i = 0; i < count; i++)
+                {
+                    const uint32_t mesh = meshes + i * 256;
+                    const uint32_t indices = PPC_LOAD_U32(mesh + 24), indexCount = PPC_LOAD_U16(mesh + 40);
+                    if (indices && indexCount)
+                    {
+                        const uint32_t offset = indices - PPC_LOAD_U32(plat + 24);
+                        const uint32_t buffer = PPC_LOAD_U32(plat + 44);
+                        geometry.push_back({ motionvectors::IndexPhysicalAddress(buffer + offset), indexCount });
+                    }
+                }
+            static const bool logMotion = std::getenv("NFSMW_LOG_MV") != nullptr;
+            static bool logged = false;
+            if (logMotion && !logged && !geometry.empty())
+            {
+                logged = true;
+                fprintf(stderr, "[mvgps] model %08X: %zu meshes; first index span %08X + %u indices\n",
+                    model, geometry.size(), geometry[0].indices, geometry[0].count);
+            }
+            motionvectors::ExcludeGeometry(std::move(geometry));
+        }
+    }
+    SB_ORIGINAL(sub_8243E1F0)(ctx, base);
+}
+
+static void EmitSmackableScope(PPCContext& ctx, uint8_t* base, const motionvectors::SmackableScope& scope)
+{
+    const auto packet = motionvectors::EncodeSmackableScope(scope);
+    const uint32_t device = PPC_LOAD_U32(0x82A2CF60);
+    motionvectors::WriteSmackablePacket(device, packet,
+        [base](uint32_t address) { return PPC_LOAD_U32(address); },
+        [base](uint32_t address, uint32_t word) { PPC_STORE_U32(address, word); },
+        [&ctx, base, device] {
+            PPCContext reserve = ctx;
+            reserve.r3.u64 = device;
+            g_memory.FindFunction(region::Addr(0x82597070))(reserve, base);
+        });
+}
+
+// Sorted playback: join the exact queued matrix/solid back to the owner, not to a nearby transform.
+extern "C" PPC_FUNC(__imp__sub_824525C8);
+SB_HOOK(sub_824525C8)
+{
+    motionvectors::SmackableScope scope;
+    if (TraceSmackables() || SmackableVectorsWanted())
+    {
+        std::lock_guard lock(s_smackableTraceMutex);
+        const bool trace = TraceSmackables() && SmackableTraceActive();
+        if (trace)
+            ++s_smackableTraceStats.sorted;
+        const uint64_t picture = motionvectors::g_guestPictures.load(std::memory_order_relaxed);
+        const uint32_t record = ctx.r3.u32;
+        const uint32_t solid = PPC_LOAD_U32(record + 4), matrix = PPC_LOAD_U32(record + 24);
+        const uint64_t key = (uint64_t(matrix) << 32) | solid;
+        if (const auto origin = s_smackableDrawOrigins.find(key); origin != s_smackableDrawOrigins.end())
+        {
+            if (trace)
+                ++s_smackableTraceStats.matched;
+            if (trace && s_smackableTraceLines++ < 200)
+                fprintf(stderr, "[smackdraw] picture %llu id %llu conn %08X WorldModel %08X mesh %08X solid %08X matrix %08X\n",
+                    (unsigned long long)motionvectors::g_guestPictures.load(std::memory_order_relaxed),
+                    (unsigned long long)origin->second.generation, origin->second.connection, origin->second.worldModel,
+                    PPC_LOAD_U32(record), solid, matrix);
+            else if (trace && s_smackableTraceLines == 201)
+                fprintf(stderr, "[smackdraw] output capped at 200 draws for this trace window\n");
+            if (SmackableVectorsWanted())
+            {
+                scope.generation = origin->second.generation;
+                scope.picture = picture;
+                scope.node = origin->second.node;
+                scope.mesh = PPC_LOAD_U32(record);
+                scope.view = origin->second.view;
+                scope.count = PPC_LOAD_U16(scope.mesh + 40);
+                scope.blendMatrices = PPC_LOAD_U32(record + 28);
+                const uint32_t plat = PPC_LOAD_U32(solid);
+                scope.indices = motionvectors::IndexPhysicalAddress(PPC_LOAD_U32(plat + 44) +
+                    (PPC_LOAD_U32(scope.mesh + 24) - PPC_LOAD_U32(plat + 24)));
+                for (size_t i = 0; i < scope.world.size(); ++i)
+                {
+                    const uint32_t bits = PPC_LOAD_U32(matrix + uint32_t(i) * 4);
+                    scope.world[i] = std::bit_cast<float>(bits);
+                }
+            }
+        }
+    }
+    if (scope.generation)
+        EmitSmackableScope(ctx, base, scope);
+    SB_ORIGINAL(sub_824525C8)(ctx, base);
+    if (scope.generation)
+        EmitSmackableScope(ctx, base, {});
+}
 
 // A view setup: records the camera each view of the real picture used.
 extern "C" PPC_FUNC(__imp__sub_8243EAC0);
 SB_HOOK(sub_8243EAC0)
 {
 #ifdef _WIN32
-    if (std::getenv("NFSMW_FIND_SMACKABLES"))
+    if (TraceSmackables())
     {
         static uint32_t s_scans = 0;
         if (motionvectors::g_scanRequested.exchange(false))
+        {
+            std::lock_guard lock(s_smackableTraceMutex);
+            s_smackableAutoTraces = 3;
             FindSmackables(base, int(++s_scans));
+        }
     }
 #endif
     const uint32_t view = ctx.r4.u32;

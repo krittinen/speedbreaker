@@ -146,9 +146,10 @@ experimental) uses the same vectors without F9: the same blur pass
 (`ps_d52a5eb6c17f9598`) has its own blend of eight fixed taps replaced by a
 blur sampled along each pixel's motion (the camera's from the depth; with
 `NFSMW_MV_VEHICLES=0` (or F10) turns off the vehicle's, which a vehicle's draw wrote, on
-by default (off, the scenery's blur can be judged alone). The strongest motion of a nearer
-object within 14 pixels takes over a pixel's (so a fast object's blur covers
-the edge of its silhouette), samples nearer than the pixel are not blurred into
+by default (off, the scenery's blur can be judged alone). The strongest explicitly written
+object motion within 14 pixels can take over a farther pixel's (so a fast
+vehicle's blur covers the edge of its silhouette). Camera-only scenery vectors
+cannot spread to neighboring geometry; samples nearer than the pixel are not blurred into
 it, the length is capped, and the sample positions are jittered per pixel.
 `NFSMW_MV_BLUR_SHUTTER=<0.05-2>` (default 0.6, the part of a picture's motion
 the blur spans), `NFSMW_MV_BLUR_MAX=<2-200>` (default 40, the longest blur in
@@ -157,6 +158,62 @@ object's own motion under that many pixels is not blurred, ramping in up to 2.3
 times as many; the camera's motion has no such floor) set it. The game's own radial blur is not
 applied in this mode. `NFSMW_DUMP_GLSL=<hex hash>` writes a pixel shader's
 translated GLSL to `ps_<hash>.glsl`.
+
+The GPS directional arrow is excluded by its named model's exact index-buffer
+spans, not by shader or proximity. Its visible pixels get neither camera nor
+object blur, and cannot borrow nearby vehicles' motion. F9 shows those pixels
+as stationary, including with F10 vehicle vectors disabled. `NFSMW_LOG_MV=1`
+prints `[mvgps]` once when the model is found and once when its draw is excluded.
+
+Vehicle vectors require positive vehicle-buffer ownership; proximity to a car's
+bounds never grants ownership. The bounds fallback and its setting are removed.
+The old config key `motion_blur_vehicle_bounds` and environment override
+`NFSMW_MV_BOUNDS_FALLBACK` no longer enable it. Generic/prop matching cannot
+bypass this requirement either. Unowned draws retain camera-motion fallback.
+The buffer allocation ranges remain estimated, and blur-pass neighbor borrowing
+is unchanged. `NFSMW_MV_OWNERSHIP=0` therefore disables all vehicle vectors.
+
+Per-object mode and the vector view now use deterministic rigid smackable
+vectors by default (`NFSMW_MV_SMACKABLES=0` disables them for comparison).
+The connection's creation generation, hierarchy node, mesh and view identify a
+part, not its proximity to a car or another copy of the same mesh. Sorted
+playback brackets its exact index span with tagged PM4 NOP packets containing
+the queued world transform. Begin/end packets carry ownership through command
+buffer flushes and indirect buffers; swaps also clear ownership. The metadata
+writer follows the native D3D flush trigger at device+8, which leaves 160 bytes
+of packet headroom before the command limit at device+4. It checks that actual
+limit instead of requiring an early flush to move the trigger.
+Motion uses the actual clip transforms from consecutive rendered pictures. Address reuse,
+missing history, camera cuts, ambiguous transforms and skinned draws cannot
+borrow another object's history. Stationary props retain the camera-only path
+instead of introducing new neighbor-spread sources. F10 still controls only
+vehicle vectors, independently of smackables.
+
+With `NFSMW_LOG_MV=1`, `[smackgpu]` reports tags received by the command processor,
+owned scene draws, moving/stationary draws and rejected history every 60 pictures.
+Test a collision with several identical props and inspect their vectors with
+F9. Confirm stationary props and nearby scenery remain stable, and compare with
+`NFSMW_MV_SMACKABLES=0`. The Windows USA build is validated by regression tests;
+live gameplay validation is still required. PAL Spanish/German address and
+function-name mappings for these experimental hooks are still missing; their
+region address/parity checks fail until those mappings are verified.
+
+For additional smackable investigation, `NFSMW_FIND_SMACKABLES=1` plus F11
+dumps the actual Xbox `SmackableRenderConn` list (`[smack]`), not a heap scan.
+For 120 pictures, `[smackdraw]` follows each persistent WorldModel through its
+allocated frame matrix into the sorted mesh draw (up to 200 lines per window). Shared
+meshes are distinguished by their actual queued matrix pointers, with no
+distance or approximate-transform matching. The trace option is not required
+for vectors, and tracing can continue with vectors disabled.
+The same option also logs connection creation, model attachment and
+destruction as `[smacklife]` (up to 128 events). Each creation gets a new `id`,
+so reusing either a connection or WorldModel address does not reuse its identity.
+Model attachment automatically starts a window when none is active (up to three
+windows); F11 rearms that budget. This includes rendering after the attachment
+picture, even if an earlier F11 snapshot found an empty list. `[smackroot]`
+records up to 32 owners entering WorldModel rendering. At each window's end,
+`[smacktrace]` summarizes root rendering, model rendering, queuing and sorted
+playback, including the number of owner matches at each stage.
 
 Motion vector diagnostics (all log to stderr, `NFSMW_LOG_MV=1`):
 `NFSMW_LOG_OFFSETS=1` (`[mvl]` the vehicle list, `[mvy]` how many draws of a car

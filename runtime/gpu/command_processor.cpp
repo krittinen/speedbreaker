@@ -20,6 +20,7 @@
 #include <game/frame_time.h>
 #include "renderer.h"
 #include "gpu_clock.h"
+#include "motion_vectors.h"
 #include "zpd_report.h"
 #include <kernel/write_watch.h>
 #include <debug/timeline.h>
@@ -532,8 +533,35 @@ namespace gpu
 
             switch (opcode)
             {
-            case PM4_ME_INIT:
             case PM4_NOP:
+            {
+                const uint32_t magic = r.Read();
+                if (magic != motionvectors::kSmackablePacketMagic)
+                {
+                    r.Skip(count - 1);
+                    return true;
+                }
+                motionvectors::SmackableScope scope;
+                if (count != motionvectors::kSmackablePayloadWords)
+                {
+                    r.Skip(count - 1);
+                    motionvectors::SetSmackableScope({});
+                    fprintf(stderr, "[smackgpu] invalid metadata payload length %u; ownership cleared\n", count);
+                    return true;
+                }
+                std::array<uint32_t, motionvectors::kSmackablePayloadWords> words;
+                words[0] = magic;
+                for (size_t i = 1; i < words.size(); ++i)
+                    words[i] = r.Read();
+                if (!motionvectors::DecodeSmackableScope(words, scope))
+                {
+                    scope = {};
+                    fprintf(stderr, "[smackgpu] invalid metadata payload; ownership cleared\n");
+                }
+                motionvectors::SetSmackableScope(scope);
+                return true;
+            }
+            case PM4_ME_INIT:
             case PM4_INVALIDATE_STATE:
             case PM4_CONTEXT_UPDATE:
             case PM4_WAIT_FOR_IDLE:  // we execute in order; idle is implied
@@ -565,6 +593,7 @@ namespace gpu
 
             case PM4_XE_SWAP:
             {
+                motionvectors::NoteSmackableSwap(s_frames.load(std::memory_order_relaxed));
                 r.Read();  // 'SWAP'
                 r.Read();  // front buffer (physical); also in the fetch constant
                 uint32_t width = r.Read(), height = r.Read();

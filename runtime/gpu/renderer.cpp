@@ -2228,6 +2228,7 @@ namespace gpu::renderer
             ivec2 sbTexel = min(ivec2(sbUv * vec2(float(sbSize.x), float(sbSize.y) * 0.703125)), sbSize - 1);
             vec4 sbObject = texelFetch(sbVelocityTex, sbTexel, 0);
             if (sbObject.x < 100.0) sbVelocity = sbObject.xy;
+            else if (sbObject.x > 1500.0) sbVelocity = vec2(0.0);
             if (any(isnan(sbVelocity)) || any(isinf(sbVelocity))) sbVelocity = vec2(0.0);
             vec2 sbPixels = sbVelocity * fetchSize2D(4u);
             float sbHue = atan(sbPixels.y, sbPixels.x) * 0.15915494 + 0.5;
@@ -2249,7 +2250,7 @@ namespace gpu::renderer
         // its silhouette); the picture is then sampled along that motion, as far as the shutter
         // is open, the length capped, skipping what is in front of the pixel.
         constexpr std::string_view kPerObjectBlurHelpers = R"GLSL(
-vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
+vec2 sbVelocityAt(vec2 sbUv, out float sbDepth, out bool sbExcluded, out bool sbHasObject)
 {
     sbDepth = texture(t2d_4, sbUv).x;
     // An empty depth copy (some pictures' copy is all zero) would give every pixel the near
@@ -2263,13 +2264,16 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
     ivec2 sbSize = textureSize(sbVelocityTex, 0);
     ivec2 sbTexel = min(ivec2(sbUv * vec2(float(sbSize.x), float(sbSize.y) * 0.703125)), sbSize - 1);
     vec4 sbObject = texelFetch(sbVelocityTex, sbTexel, 0);
-    if (sbObject.x < 100.0)
+    sbExcluded = sbObject.x > 1500.0;
+    sbHasObject = sbObject.x < 100.0;
+    if (sbHasObject)
     {
         // An object's own motion below a few pixels (a chased car's bounce against the camera) is no
         // blur; it ramps in over a few pixels more.
         float sbPixels = length(sbObject.xy * fetchSize2D(4u));
         sbVelocity = sbObject.xy * smoothstep(%KNEE0%, %KNEE1%, sbPixels);
     }
+    else if (sbExcluded) sbVelocity = vec2(0.0);
     if (any(isnan(sbVelocity)) || any(isinf(sbVelocity))) sbVelocity = vec2(0.0);
     return sbVelocity;
 }
@@ -2285,15 +2289,17 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
             vec2 sbUv = i_i0.xy;
             vec2 sbPictureSize = fetchSize2D(4u);
             float sbDepth0;
-            vec2 sbV = sbVelocityAt(sbUv, sbDepth0);
+            bool sbExcluded, sbObject0;
+            vec2 sbV = sbVelocityAt(sbUv, sbDepth0, sbExcluded, sbObject0);
             float sbReach = min(sbMaxPixels * 0.5, 14.0);
-            for (int sbI = 0; sbI < 8; sbI++)
+            for (int sbI = 0; !sbExcluded && sbI < 8; sbI++)
             {
                 float sbAngle = float(sbI) * 0.78539816;
                 float sbDepthN;
-                vec2 sbVn = sbVelocityAt(sbUv + vec2(cos(sbAngle), sin(sbAngle)) * sbReach / sbPictureSize, sbDepthN);
+                bool sbExcludedN, sbHasObjectN;
+                vec2 sbVn = sbVelocityAt(sbUv + vec2(cos(sbAngle), sin(sbAngle)) * sbReach / sbPictureSize, sbDepthN, sbExcludedN, sbHasObjectN);
                 vec2 sbA = sbVn * sbPictureSize, sbB = sbV * sbPictureSize;
-                if ((1.0 - sbDepthN) > (1.0 - sbDepth0) * 1.08 && dot(sbA, sbA) > dot(sbB, sbB)) sbV = sbVn;
+                if (sbHasObjectN && (1.0 - sbDepthN) > (1.0 - sbDepth0) * 1.08 && dot(sbA, sbA) > dot(sbB, sbB)) sbV = sbVn;
             }
             float sbLength = length(sbV * sbPictureSize);
             if (sbLength > sbMaxPixels)
@@ -2370,7 +2376,9 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
         // pass does for the camera.
         constexpr std::string_view kVehicleVelocityFind = "o_c3 = o_color[3];";
         constexpr std::string_view kVehicleVelocityReplace = R"GLSL({
-        if (u.drawInfo[5].x != 0u)
+        if (u.drawInfo[5].x == 2u)
+            o_c3 = vec4(2000.0, 0.0, 0.0, 0.0);
+        else if (u.drawInfo[5].x != 0u)
             o_c3 = vec4(1000.0, 0.0, 0.0, 0.0);
         else {
         vec4 sbMap = uintBitsToFloat(u.drawInfo[4]);
@@ -11312,6 +11320,7 @@ void main()
         // road beneath the vehicle its motion.
         int vehicleIndex = -1;
         bool velocityMarker = false;  // a draw that is not a vehicle's covers its pixels with "not written"
+        bool velocityExcluded = false;
         motionvectors::Matrix vehicleReprojection = motionvectors::Identity();
         // The scene's depth surface is at EDRAM tile 1024 in most pictures; at 30 fps the game also draws it at 1312 and 1328
         // (the same 1280-wide colour surface at tile 0), and, with 2x multisampling (low speeds at 30 fps), in two 640-wide tiles
@@ -11361,13 +11370,26 @@ void main()
         {
             color[3] = SceneVelocityTarget(depth->wide);
             const bool opaqueDraw = depthControl.z_write_enable && (s_regs[XE_GPU_REG_RB_BLENDCONTROL0] & 0x1FFF1FFF) == 0x00010001;
-            if (VehicleVectors() && (writeMask & 0xF) && color[0] && !(adoptedColor & 1) && (s_vs->info.constUsed[0] & 0xF) == 0xF)
+            const bool smackable = motionvectors::SmackableVectorsEnabled() &&
+                initiator.source_select == xenos::SourceSelect::kDMA && initiator.index_size == xenos::IndexFormat::kInt16 &&
+                motionvectors::SmackableScopeMatches(gpu::FrameCount(), dmaBase & 0x1FFFFFFF, count);
+            if ((writeMask & 0xF) && color[0] && !(adoptedColor & 1) &&
+                initiator.source_select == xenos::SourceSelect::kDMA && initiator.index_size == xenos::IndexFormat::kInt16 &&
+                motionvectors::DrawExcluded(gpu::FrameCount(), dmaBase & 0x1FFFFFFF, count))
+            {
+                vehicleIndex = 0;
+                velocityExcluded = true;
+                writeMask |= 0xFu << 12;
+                static const bool logMotion = std::getenv("NFSMW_LOG_MV") != nullptr;
+                if (logMotion)
+                    LogOnce(0x677073, "[mvgps] excluded GPS arrow draw: indices %08X count %u", dmaBase, count);
+            }
+            else if ((VehicleVectors() || smackable) && (writeMask & 0xF) && color[0] && !(adoptedColor & 1) && (s_vs->info.constUsed[0] & 0xF) == 0xF)
             {
                 motionvectors::Matrix drawClip;
                 for (uint32_t r = 0; r < 4; r++)
                     for (uint32_t k = 0; k < 4; k++)
                         memcpy(&drawClip[k * 4 + r], &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + r * 4 + k], 4);
-                uint64_t mesh = (s_vs->hash * 0x9E3779B97F4A7C15ull) ^ (uint64_t(count) << 32) ^ (dmaBase & 0x1FFFFFFF);
                 motionvectors::g_drawBufferCount = 0;
                 motionvectors::g_drawBuffers[motionvectors::g_drawBufferCount++] = uint32_t(dmaBase & 0x1FFFFFFC);
                 for (uint32_t word = 0; word < 3; word++)
@@ -11376,7 +11398,6 @@ void main()
                         const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + (word * 32 + uint32_t(__builtin_ctz(bits))) * 2];
                         if (motionvectors::g_drawBufferCount < 10)
                             motionvectors::g_drawBuffers[motionvectors::g_drawBufferCount++] = vf[0] & 0x1FFFFFFC;
-                        mesh = (mesh ^ (vf[0] & 0x1FFFFFFC)) * 0x100000001B3ull;
                     }
                 motionvectors::Matrix reprojection;
                 // Only a vehicle part's vertex shader can give a draw a vehicle's vector. The wheel
@@ -11399,16 +11420,16 @@ void main()
                     return v;
                 }();
                 const uint32_t vertexShaderId = uint32_t(s_vs->hash >> 32);
-                if (!motionvectors::g_matrixCandidates.empty() || motionvectors::g_matchPending.load())
-                    motionvectors::MatchCandidates(gpu::FrameCount(), drawClip, vertexShaderId, count);
-                const bool ownedByACar = motionvectors::OwnershipGate() && motionvectors::AnyCarOwnsDraw(gpu::FrameCount());
+                const bool ownedByACar = !smackable && motionvectors::OwnershipGate() && motionvectors::AnyCarOwnsDraw(gpu::FrameCount());
                 const bool vehiclePart = ownedByACar || std::find(vehicleShaders.begin(), vehicleShaders.end(), vertexShaderId) != vehicleShaders.end();
                 motionvectors::g_strictOwnership = vertexShaderId == 0x580d1cb7 || vertexShaderId == 0x4ad5b44a || vertexShaderId == 0xabfb2daf;
                 const auto noteStart = std::chrono::steady_clock::now();
-                const motionvectors::DrawMotion motion = !vehiclePart ? motionvectors::DrawMotion::Static : motionvectors::NoteDraw(gpu::FrameCount(), mesh,
+                const motionvectors::DrawMotion motion = smackable ?
+                    motionvectors::NoteSmackableDraw(gpu::FrameCount(), s_vs->hash, dmaBase & 0x1FFFFFFF, count, drawClip, reprojection) :
+                    !vehiclePart ? motionvectors::DrawMotion::Static : motionvectors::NoteDraw(gpu::FrameCount(),
                     (s_vs->hash * 0x9E3779B97F4A7C15ull) ^ (s_ps->hash << 1) ^ (uint64_t(count) << 32), drawClip, reprojection);
                 static uint64_t s_noteNs = 0, s_noteDraws = 0;
-                if (std::getenv("NFSMW_LOG_DECLINED") && motion != motionvectors::DrawMotion::Moving && (gpu::FrameCount() % 4) == 0)
+                if (!smackable && std::getenv("NFSMW_LOG_DECLINED") && motion != motionvectors::DrawMotion::Moving && (gpu::FrameCount() % 4) == 0)
                 {
                     // Draws near a listed car that got no vector: of a vehicle shader the local path declined, or of a shader off the list.
                     static uint32_t s_declinedLines = 0;
@@ -11423,13 +11444,16 @@ void main()
                             vehiclePart ? motionvectors::g_declineL : 0.0f, opaqueDraw ? 0 : 1, motionvectors::g_declineScale);
                     }
                 }
-                s_noteNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - noteStart).count());
-                s_noteDraws++;
+                if (!smackable)
+                {
+                    s_noteNs += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - noteStart).count());
+                    s_noteDraws++;
+                }
                 static const bool logMotion = std::getenv("NFSMW_LOG_MV") != nullptr;
                 static uint64_t s_logFrame = ~0ull;
                 static uint32_t s_counts[4] = {}, s_dev[5] = {}, s_offsets[6] = {}, s_reasons[4] = {};
                 static uint32_t s_lines = 0;
-                if (logMotion)
+                if (logMotion && !smackable)
                 {
                     const uint64_t f = gpu::FrameCount();
                     if (f != s_logFrame)
@@ -11553,7 +11577,7 @@ void main()
                     // The camera's own vector under the draw's own picture, so a distant tree's false
                     // vector left underneath is covered; nothing else is touched.
                     motionvectors::PictureMatrices pm;
-                    if (motionvectors::LookupPicture(gpu::FrameCount() + motionvectors::g_lastOffset, pm) && !pm.cut)
+                    if (motionvectors::LookupPicture(smackable ? gpu::FrameCount() : gpu::FrameCount() + motionvectors::g_lastOffset, pm) && !pm.cut)
                     {
                         vehicleReprojection = pm.reprojection;
                         vehicleIndex = 0;
@@ -12349,10 +12373,10 @@ void main()
                 memset(c + kDrawInfoSlot * 16, 0, 8 * 16);
                 if (vehicleIndex >= 0)
                     memcpy(c + kDrawInfoSlot * 16, vehicleReprojection.data(), sizeof(motionvectors::Matrix));
-                if (velocityMarker)
+                if (velocityMarker || velocityExcluded)
                 {
-                    const uint32_t one = 1;
-                    memcpy(c + (kDrawInfoSlot + 5) * 16, &one, sizeof(one));
+                    const uint32_t marker = velocityExcluded ? 2 : 1;
+                    memcpy(c + (kDrawInfoSlot + 5) * 16, &marker, sizeof(marker));
                 }
                 s_lastConstantsOffset = at;
                 s_lastConstantsSubmission = s_submissionCounter;
