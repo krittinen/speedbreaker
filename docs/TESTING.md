@@ -186,3 +186,12 @@ a vehicle's world matrix, its world-view-projection, the view-projection or a
 vehicle's position sits in the vertex shader constants (`[cardraw]` lines; the
 vehicles' matrices come from the render list read at the view setup, per
 picture). It is the first step of per-vehicle motion vectors.
+
+## Motion blur integration
+
+Check Graphics > Motion Blur in Original, Off and Per-object modes after a
+renderer update. Change Internal Resolution, Shadow Edges, Sharper UI and Movie
+Upscaling without changing the blur mode: their shader variants must coexist.
+The motion variants keep their velocity texture and sample count while other
+variants compile. `shader_patch_test` covers blur statement replacement with
+both array registers and the AMD driver workaround's scalar registers.
