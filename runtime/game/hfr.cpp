@@ -47,6 +47,7 @@
 #include "frame_time.h"
 #include <gpu/motion_vectors.h>
 #include <gpu/renderer.h>
+#include <gpu/motion_blur_profile.h>
 
 #include <kernel/function.h>
 #include <kernel/write_watch.h>
@@ -1941,6 +1942,7 @@ SB_HOOK(sub_8243EAC0)
     // view +0, projection +64, view-projection +128 (16 floats each).
     if (matrices && PPC_LOAD_U32(view + 4) == 1)
     {
+        gpu::motionprofile::CpuTimer profile(gpu::motionprofile::Phase::Capture);
         motionvectors::Matrix v, vp;
         Load(base, matrices, v.data());
         Load(base, matrices + 128, vp.data());
