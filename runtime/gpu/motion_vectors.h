@@ -203,6 +203,7 @@ namespace motionvectors
         // the picture before it goes to.
         Matrix smoothedReprojection = Identity();
         Matrix smoothedPrevious = Identity();
+        bool nitrous = false;  // the camera anchor's engaged nitrous, not the input button
     };
 
     inline std::mutex g_mutex;
@@ -261,7 +262,7 @@ namespace motionvectors
     // Guest render thread, after a view setup of the player's view: its view
     // and view-projection matrices. A jump of the camera since the last
     // picture (a cut) shows no motion.
-    inline void Publish(const Matrix& view, const Matrix& viewProjection, std::vector<Vehicle> vehicles)
+    inline void Publish(const Matrix& view, const Matrix& viewProjection, std::vector<Vehicle> vehicles, bool nitrous)
     {
         // The picture before is the last one's final view; a picture that sets
         // its view up more than once compares each with that same one.
@@ -414,7 +415,7 @@ namespace motionvectors
         std::lock_guard lock(g_mutex);
         static uint64_t s_serial = 0;
         g_entries[picture % g_entries.size()] = { picture, reprojection, viewProjection, cut, std::move(vehicles), ++s_serial,
-            smoothedReprojection, smoothedPrevious };
+            smoothedReprojection, smoothedPrevious, nitrous };
     }
 
     // Command processor: the reprojection of the picture whose draws are being
@@ -468,13 +469,18 @@ namespace motionvectors
         return true;
     }
 
-    // The pixel shader constants the velocity view reads, from the slot of
-    // the reprojection matrix (kSlots of them): the camera's reprojection.
-    constexpr int kSlots = 4;
+    // The pixel shader constants the blur and velocity view read, from the slot of the
+    // reprojection matrix (four slots), followed by the anchor's nitrous state.
+    constexpr int kSlots = 5;
     inline void VelocityConstants(uint64_t picture, float* out)
     {
-        const Matrix m = LookupSmoothed(picture);
+        std::lock_guard lock(g_mutex);
+        const Entry& e = g_entries[picture % g_entries.size()];
+        const bool found = e.picture == picture;
+        const Matrix m = found ? e.smoothedReprojection : Identity();
         memcpy(out, m.data(), sizeof(Matrix));
+        out[16] = found && e.nitrous ? 1.0f : 0.0f;
+        out[17] = out[18] = out[19] = 0.0f;
     }
 
     // A picture's matrices as the command processor needs them.

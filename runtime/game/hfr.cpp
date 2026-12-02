@@ -1948,6 +1948,19 @@ SB_HOOK(sub_8243EAC0)
         Load(base, matrices + 128, vp.data());
         // The vehicle render list (the same one hfr_diag reads): render objects, count.
         std::vector<motionvectors::Vehicle> vehicles;
+        // eView::GetCameraMover (sub_820EA630) uses the first link at +68.
+        // Its virtual GetAnchor (+16) identifies the followed car by world id:
+        // anchor +148, VehicleRenderConn +48 (as in RenderFlares, sub_824E6220).
+        uint32_t anchor = 0;
+        const uint32_t moverLink = PPC_LOAD_U32(view + 68);
+        if (moverLink && moverLink != view + 68)
+        {
+            const uint32_t mover = moverLink - 4;
+            const uint32_t vtable = PPC_LOAD_U32(mover);
+            anchor = GuestToHostFunction<uint32_t>(PPC_LOAD_U32(vtable + 16), mover);
+        }
+        const uint32_t anchorId = anchor ? PPC_LOAD_U32(anchor + 148) : 0;
+        bool nitrous = false;
         const uint32_t items = PPC_LOAD_U32(0x82C84D3C), count = PPC_LOAD_U32(0x82C84D44);
         if (items && count < 64)
             for (uint32_t i = 0; i < count; i++)
@@ -1999,6 +2012,9 @@ SB_HOOK(sub_8243EAC0)
                     memcpy(car.wheels, wheels, sizeof(wheels));
                     car.hasWheels = true;
                     car.radius = radius;
+                    if (anchor && PPC_LOAD_U32(object + 48) == anchorId)
+                        if (const uint32_t info = PPC_LOAD_U32(object + kCarInfo))
+                            nitrous = PPC_LOAD_U32(info + 4492) != 0;  // CarRenderInfo::NOSstate, also used by light trails
                     vehicles.push_back(car);
                     // NFSMW_LOG_CAR_MODELS=1: the car's part model table (CarRenderInfo + 0xB78, as the decompilation
                     // lays it out) and the words of each model and of what it points to, to find where a model keeps
@@ -2060,7 +2076,7 @@ SB_HOOK(sub_8243EAC0)
                             scan("info", info, 2048);
                     }
                 }
-        motionvectors::Publish(v, vp, std::move(vehicles));
+        motionvectors::Publish(v, vp, std::move(vehicles), nitrous);
     }
 }
 
