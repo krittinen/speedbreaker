@@ -37,7 +37,7 @@ static void TestVehicleBufferOwnership()
         const uint64_t frame = PrepareVehicle(owns);
         const Matrix clip = g_entries[frame % g_entries.size()].vehicles[0].world;
         Matrix reprojection;
-        assert(!VehicleLocalMotion(frame, 42, clip, reprojection));
+        assert(!VehicleLocalMotion(frame, 42, clip, reprojection, LookupPictures(frame)));
     }
     for (const float partOffset : { 0.0f, 5.0f })
     {
@@ -45,10 +45,11 @@ static void TestVehicleBufferOwnership()
         Matrix clip = g_entries[frame % g_entries.size()].vehicles[0].world;
         clip[12] += partOffset;
         Matrix reprojection;
-        assert(VehicleLocalMotion(frame, 42, clip, reprojection));
+        const PictureCache& pictures = LookupPictures(frame);
+        assert(VehicleLocalMotion(frame, 42, clip, reprojection, pictures));
         assert(std::fabs(reprojection[12] + 0.25f) < 1e-5f);
         g_drawBuffers[0] = 0x2000;
-        assert(!VehicleLocalMotion(frame, 42, clip, reprojection));
+        assert(!VehicleLocalMotion(frame, 42, clip, reprojection, pictures));
     }
 
 #ifdef _WIN32
@@ -61,7 +62,7 @@ static void TestVehicleBufferOwnership()
         const uint64_t frame = PrepareVehicle(owns);
         const Matrix clip = g_entries[frame % g_entries.size()].vehicles[0].world;
         Matrix reprojection;
-        assert(NoteDraw(frame, 42, clip, reprojection) == DrawMotion::Static);
+        assert(NoteDraw(frame, 42, clip, reprojection, LookupPictures(frame)) == DrawMotion::Static);
     }
 }
 

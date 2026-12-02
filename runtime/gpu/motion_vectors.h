@@ -483,7 +483,80 @@ namespace motionvectors
         out[17] = out[18] = out[19] = 0.0f;
     }
 
-    // A picture's matrices as the command processor needs them.
+    struct VehicleTransform
+    {
+        Matrix inverseWorld;
+        float axisLengths[3];
+        bool valid;
+    };
+
+    struct PictureSnapshot
+    {
+        Entry entry;
+        Matrix inverseViewProjection = Identity();
+        bool valid = false;
+        std::vector<VehicleTransform> vehicles;
+    };
+
+    struct PictureCache
+    {
+        std::array<PictureSnapshot, 16> pictures;
+
+        const PictureSnapshot* Find(uint64_t picture) const
+        {
+            if (picture == ~0ull)
+                return nullptr;
+            const PictureSnapshot& p = pictures[picture % pictures.size()];
+            return p.entry.picture == picture ? &p : nullptr;
+        }
+    };
+
+    // Command processor only: take one coherent snapshot for a draw, copying only pictures
+    // republished since the last draw. Inverses and axis lengths are computed once per serial,
+    // outside the guest's lock; ownership and part matching use this same snapshot throughout.
+    inline const PictureCache& LookupPictures(uint64_t frame)
+    {
+        static PictureCache cache;
+        PictureSnapshot* changed[6];
+        size_t changedCount = 0;
+        {
+            std::lock_guard lock(g_mutex);
+            for (const int offset : { 0, -1, 1, -2, 2, 3 })
+            {
+                if (int64_t(frame) + offset < 0)
+                    continue;
+                const uint64_t picture = frame + offset;
+                const Entry& e = g_entries[picture % g_entries.size()];
+                PictureSnapshot& p = cache.pictures[picture % cache.pictures.size()];
+                if (e.picture != picture)
+                {
+                    p.entry.picture = ~0ull;
+                    p.valid = false;
+                }
+                else if (p.entry.picture != picture || p.entry.serial != e.serial)
+                {
+                    p.entry = e;
+                    changed[changedCount++] = &p;
+                }
+            }
+        }
+        for (size_t i = 0; i < changedCount; i++)
+        {
+            PictureSnapshot& p = *changed[i];
+            p.valid = Inverse(p.entry.viewProjection, p.inverseViewProjection);
+            p.vehicles.resize(p.entry.vehicles.size());
+            for (size_t j = 0; j < p.vehicles.size(); j++)
+            {
+                const Matrix& world = p.entry.vehicles[j].world;
+                VehicleTransform& v = p.vehicles[j];
+                v.valid = !p.entry.cut && Inverse(world, v.inverseWorld);
+                for (int a = 0; a < 3; a++)
+                    v.axisLengths[a] = std::max(std::hypot(world[a * 4], world[a * 4 + 1], world[a * 4 + 2]), 1e-4f);
+            }
+        }
+        return cache;
+    }
+
     struct PictureMatrices
     {
         uint64_t picture = ~0ull, serial = ~0ull;
@@ -493,23 +566,10 @@ namespace motionvectors
 
     inline bool LookupPicture(uint64_t picture, PictureMatrices& out)
     {
-        static PictureMatrices s_cache[8];
-        std::lock_guard lock(g_mutex);
-        const Entry& e = g_entries[picture % g_entries.size()];
-        if (e.picture != picture)
+        const PictureSnapshot* p = LookupPictures(picture).Find(picture);
+        if (!p || !p->valid)
             return false;
-        PictureMatrices& c = s_cache[picture % 8];
-        if (c.picture != picture || c.serial != e.serial)
-        {
-            c.picture = ~0ull;
-            if (!Inverse(e.viewProjection, c.inverseViewProjection))
-                return false;
-            c.picture = picture;
-            c.serial = e.serial;
-            c.reprojection = e.reprojection;
-            c.cut = e.cut;
-        }
-        out = c;
+        out = { p->entry.picture, p->entry.serial, p->inverseViewProjection, p->entry.reprojection, p->entry.cut };
         return true;
     }
 
@@ -1221,7 +1281,7 @@ namespace motionvectors
     }
     inline float g_lastMetres[3], g_lastDistance;  // the chosen part's place along the car's axes in metres, and its distance from the car
 
-    inline bool VehicleLocalMotion(uint64_t frame, uint64_t key, const Matrix& clip, Matrix& reprojection)
+    inline bool VehicleLocalMotion(uint64_t frame, uint64_t key, const Matrix& clip, Matrix& reprojection, const PictureCache& pictures)
     {
         g_declineKind = 0;
         // How far a part's place on its car may move between pictures and still be the same part (wheel hop,
@@ -1242,12 +1302,10 @@ namespace motionvectors
         struct Candidate
         {
             int k;
-            uint32_t id;
-            Matrix car, inverseViewProjection;
-            bool cut;
+            const PictureSnapshot* picture;
+            size_t vehicle;
+            Matrix world;
             float distance;
-            Matrix previousViewProjection;  // the camera of the picture before, stepped back smoothly
-            float center[3], half[3];  // the car's box in its own space
         };
         Candidate candidates[12];
         int candidateCount = 0;
@@ -1256,16 +1314,13 @@ namespace motionvectors
         {
             if (int64_t(frame) + k < 0)
                 continue;
-            PictureMatrices p;
-            if (!LookupPicture(frame + k, p))
+            const PictureSnapshot* p = pictures.Find(frame + k);
+            if (!p || !p->valid)
                 continue;
-            const Matrix w = Multiply(clip, p.inverseViewProjection);
-            std::lock_guard lock(g_mutex);
-            const Entry& e = g_entries[(frame + k) % g_entries.size()];
-            if (e.picture != frame + k)
-                continue;
-            for (const Vehicle& v : e.vehicles)
+            const Matrix w = Multiply(clip, p->inverseViewProjection);
+            for (size_t i = 0; i < p->entry.vehicles.size(); i++)
             {
+                const Vehicle& v = p->entry.vehicles[i];
                 // A car whose part table is known owns only the draws that use its parts' buffers.
                 const int owns = OwnershipGate() ? CarOwnsDraw(v) : -1;
                 if (owns != 1)
@@ -1275,9 +1330,7 @@ namespace motionvectors
                 nearestAny = std::min(nearestAny, d);
                 if (d < 8.0f && candidateCount < 12)
                 {
-                    Candidate& c = candidates[candidateCount++] = { k, v.id, v.world, p.inverseViewProjection, e.cut, d, e.smoothedPrevious, {}, {} };
-                    memcpy(c.center, v.center, sizeof(c.center));
-                    memcpy(c.half, v.half, sizeof(c.half));
+                    candidates[candidateCount++] = { k, p, i, w, d };
                 }
             }
         }
@@ -1306,12 +1359,14 @@ namespace motionvectors
         for (int i = 0; i < candidateCount; i++)
         {
             const Candidate& c = candidates[i];
-            Matrix inverseCandidate;
-            if (c.cut || !Inverse(c.car, inverseCandidate))
+            const Vehicle& vehicle = c.picture->entry.vehicles[c.vehicle];
+            const VehicleTransform& transform = c.picture->vehicles[c.vehicle];
+            if (!transform.valid)
                 continue;
-            const Matrix w0 = Multiply(clip, c.inverseViewProjection);
-            const Matrix l = Multiply(w0, inverseCandidate);
-            LocalCar& other = g_localCars[c.id];
+            const Matrix& carWorld = vehicle.world;
+            const Matrix& w0 = c.world;
+            const Matrix l = Multiply(w0, transform.inverseWorld);
+            LocalCar& other = g_localCars[vehicle.id];
             if (other.frame != frame)
             {
                 if (other.frame + 1 == frame)
@@ -1341,22 +1396,21 @@ namespace motionvectors
             float metres[3];
             for (int a = 0; a < 3; a++)
             {
-                const float* row = &c.car[a * 4];
-                const float length = std::max(std::hypot(row[0], row[1], row[2]), 1e-4f);
-                metres[a] = ((w0[12] - c.car[12]) * row[0] + (w0[13] - c.car[13]) * row[1] + (w0[14] - c.car[14]) * row[2]) / length;
+                const float* row = &carWorld[a * 4];
+                metres[a] = ((w0[12] - carWorld[12]) * row[0] + (w0[13] - carWorld[13]) * row[1] + (w0[14] - carWorld[14]) * row[2]) / transform.axisLengths[a];
             }
-            const float inBox = std::max({ std::fabs(metres[0] - c.center[0]) - c.half[0], std::fabs(metres[1] - c.center[1]) - c.half[1],
-                std::fabs(metres[2] - c.center[2]) - c.half[2] });
+            const float inBox = std::max({ std::fabs(metres[0] - vehicle.center[0]) - vehicle.half[0], std::fabs(metres[1] - vehicle.center[1]) - vehicle.half[1],
+                std::fabs(metres[2] - vehicle.center[2]) - vehicle.half[2] });
             g_declineDistance = std::min(g_declineDistance, c.distance);
-            g_declineScale = std::hypot(c.car[0], c.car[1], c.car[2]);
+            g_declineScale = std::hypot(carWorld[0], carWorld[1], carWorld[2]);
             g_declineBox = std::min(g_declineBox, inBox);
             if (c.k == 0 && c.distance < declinedDistance)
             {
                 declinedDistance = c.distance;
-                declinedId = c.id;
+                declinedId = vehicle.id;
                 declinedLocal = l;
                 memcpy(declinedWorld, &w0[12], sizeof(declinedWorld));
-                memcpy(declinedCarPosition, &c.car[12], sizeof(declinedCarPosition));
+                memcpy(declinedCarPosition, &carWorld[12], sizeof(declinedCarPosition));
             }
             const float score = any ? nearestL + (c.k == 0 ? 0.0f : 0.001f) :
                 1000.0f + (c.k == 0 ? 0.0f : 10.0f) + c.distance;
@@ -1366,7 +1420,7 @@ namespace motionvectors
                 chosen = i;
                 local = l;
                 memcpy(chosenWorld, &w0[12], sizeof(chosenWorld));
-                memcpy(chosenCarPosition, &c.car[12], sizeof(chosenCarPosition));
+                memcpy(chosenCarPosition, &carWorld[12], sizeof(chosenCarPosition));
                 memcpy(g_lastMetres, metres, sizeof(metres));
                 g_lastDistance = c.distance;
             }
@@ -1392,23 +1446,23 @@ namespace motionvectors
             return false;
         }
         const int bestK = candidates[chosen].k;
-        const uint32_t bestId = candidates[chosen].id;
-        const Matrix bestCar = candidates[chosen].car;
+        const Candidate& best = candidates[chosen];
+        const uint32_t bestId = best.picture->entry.vehicles[best.vehicle].id;
+        const Matrix& bestCar = best.picture->entry.vehicles[best.vehicle].world;
         Matrix carBefore{}, viewProjectionBefore{};
         bool haveBefore = false;
         {
-            std::lock_guard lock(g_mutex);
             const uint64_t before = frame + bestK - 1;
-            const Entry& e = g_entries[before % g_entries.size()];
-            if (e.picture == before)
-                for (const Vehicle& v : e.vehicles)
+            const PictureSnapshot* p = pictures.Find(before);
+            if (p)
+                for (const Vehicle& v : p->entry.vehicles)
                     if (v.id == bestId)
                     {
                         carBefore = v.world;
                         // The camera of that picture as it was: a car that moves with the camera (a chase
                         // camera's) has a relative motion of nearly nothing, and a smoothed camera step
                         // (scaled by up to 4) put its error there as a vector (up to 0.1 NDC in one picture).
-                        viewProjectionBefore = e.viewProjection;
+                        viewProjectionBefore = p->entry.viewProjection;
                         haveBefore = true;
                         break;
                     }
@@ -1517,13 +1571,12 @@ namespace motionvectors
     }
 
     // True when a listed car of the picture has a part with one of the draw's buffers (g_drawBuffers).
-    inline bool AnyCarOwnsDraw(uint64_t frame)
+    inline bool AnyCarOwnsDraw(uint64_t frame, const PictureCache& pictures)
     {
-        std::lock_guard lock(g_mutex);
-        const Entry& e = g_entries[frame % g_entries.size()];
-        if (e.picture != frame)
+        const PictureSnapshot* p = pictures.Find(frame);
+        if (!p)
             return false;
-        for (const Vehicle& v : e.vehicles)
+        for (const Vehicle& v : p->entry.vehicles)
             if (CarOwnsDraw(v) == 1)
             {
                 g_ownedDraws++;
@@ -1533,21 +1586,23 @@ namespace motionvectors
         return false;
     }
 
-    inline DrawMotion NoteDraw(uint64_t frame, uint64_t key, const Matrix& clip, Matrix& reprojection)
+    inline DrawMotion NoteDraw(uint64_t frame, uint64_t key, const Matrix& clip, Matrix& reprojection, const PictureCache& pictures)
     {
         // The guest may be a picture or two off the renderer's: the view-projection
         // a draw holds is found among the neighbours'. A matrix that is no world *
         // view-projection of any of them (w = clip * inverse(VP) is not a plain
         // transform) is not a clip matrix.
         static const int kOffsets[6] = { 0, -1, 1, -2, 2, 3 };
-        PictureMatrices now;
         Matrix world{};
         bool isClip = false;
         for (const int o : kOffsets)
         {
-            if (int64_t(frame) + o < 0 || !LookupPicture(frame + o, now))
+            if (int64_t(frame) + o < 0)
                 continue;
-            world = Multiply(clip, now.inverseViewProjection);
+            const PictureSnapshot* now = pictures.Find(frame + o);
+            if (!now || !now->valid)
+                continue;
+            world = Multiply(clip, now->inverseViewProjection);
             if (std::fabs(world[15] - 1.0f) < 0.05f && std::fabs(world[3]) < 0.02f && std::fabs(world[7]) < 0.02f &&
                 std::fabs(world[11]) < 0.02f)
             {
@@ -1557,7 +1612,6 @@ namespace motionvectors
         }
         if (!isClip)
             return DrawMotion::NotClip;
-
 
         static const bool s_logOffsets = std::getenv("NFSMW_LOG_OFFSETS") != nullptr;
         static int s_offsetLines = 0;
@@ -1661,7 +1715,7 @@ namespace motionvectors
         }
 
         static const bool s_noLocal = std::getenv("NFSMW_MV_NO_LOCAL") != nullptr;
-        if (!s_noLocal && VehicleLocalMotion(frame, key, clip, reprojection))
+        if (!s_noLocal && VehicleLocalMotion(frame, key, clip, reprojection, pictures))
             return DrawMotion::Moving;
         return DrawMotion::Static;
     }
