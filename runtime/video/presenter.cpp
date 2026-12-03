@@ -4082,6 +4082,7 @@ void main()
         std::vector<VkExtensionProperties> avail(extAvail);
         vkEnumerateDeviceExtensionProperties(s_physical, nullptr, &extAvail, avail.data());
         bool presentId = false, presentWait = false, hostImport = false, shadingRate = false, displayTiming = false;
+        bool barycentric = false;
         bool pciBusInfo = false;  // (a property query only: not enabled)
         bool hdrMetadata = false;
         bool checkpoints = false, deviceFault = false;  // GPU markers' helpers (gpu/gpu_markers.h)
@@ -4095,6 +4096,7 @@ void main()
                 devExts.push_back("VK_KHR_portability_subset");
             hostImport |= strcmp(e.extensionName, VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME) == 0;
             shadingRate |= strcmp(e.extensionName, VK_KHR_FRAGMENT_SHADING_RATE_EXTENSION_NAME) == 0;
+            barycentric |= strcmp(e.extensionName, VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME) == 0;
             presentId |= strcmp(e.extensionName, VK_KHR_PRESENT_ID_EXTENSION_NAME) == 0;
             presentWait |= strcmp(e.extensionName, VK_KHR_PRESENT_WAIT_EXTENSION_NAME) == 0;
             hdrMetadata |= kHdrOffered && strcmp(e.extensionName, VK_EXT_HDR_METADATA_EXTENSION_NAME) == 0;
@@ -4119,6 +4121,17 @@ void main()
         }
         if (hostImport)
             devExts.push_back(VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME);
+        VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR barycentricFeatures{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FRAGMENT_SHADER_BARYCENTRIC_FEATURES_KHR };
+        if (barycentric)
+        {
+            VkPhysicalDeviceFeatures2 features2{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+            features2.pNext = &barycentricFeatures;
+            vkGetPhysicalDeviceFeatures2(s_physical, &features2);
+            barycentric = barycentricFeatures.fragmentShaderBarycentric == VK_TRUE;
+            if (barycentric)
+                devExts.push_back(VK_KHR_FRAGMENT_SHADER_BARYCENTRIC_EXTENSION_NAME);
+        }
         // GPU markers (NFSMW_GPU_MARKERS; gpu/gpu_markers.h): where the GPU
         // was when it stopped (GitHub #57, #99, #101). With them, the
         // driver's own reports where the device has them: checkpoints
@@ -4204,6 +4217,7 @@ void main()
         features.independentBlend = supported.independentBlend;
         features.dualSrcBlend = supported.dualSrcBlend;
         features.depthClamp = supported.depthClamp;
+        features.fillModeNonSolid = supported.fillModeNonSolid;
         features.samplerAnisotropy = supported.samplerAnisotropy;
         features.textureCompressionBC = supported.textureCompressionBC;
         features.shaderInt16 = supported.shaderInt16;
@@ -4266,6 +4280,11 @@ void main()
         {
             faultFeatures.pNext = const_cast<void*>(dci.pNext);
             dci.pNext = &faultFeatures;
+        }
+        if (barycentric)
+        {
+            barycentricFeatures.pNext = const_cast<void*>(dci.pNext);
+            dci.pNext = &barycentricFeatures;
         }
         dci.pEnabledFeatures = &features;
         dci.queueCreateInfoCount = 1;
@@ -4359,8 +4378,16 @@ void main()
         s_context = { s_instance, s_physical, s_device, s_queueFamily, s_queue, &s_queueMutex,
             hostImport ? (PFN_vkGetMemoryHostPointerPropertiesEXT)vkGetDeviceProcAddr(s_device, "vkGetMemoryHostPointerPropertiesEXT") : nullptr,
             (PFN_vkCmdBeginRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdBeginRenderingKHR"),
-            (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdEndRenderingKHR"), rateW, rateH, occlusionCounting,
+            (PFN_vkCmdEndRenderingKHR)vkGetDeviceProcAddr(s_device, "vkCmdEndRenderingKHR"), rateW, rateH,
+            false, false, occlusionCounting,
             hostQueryReset.hostQueryReset ? (PFN_vkResetQueryPool)vkGetDeviceProcAddr(s_device, "vkResetQueryPool") : nullptr };
+        VkFormatProperties wireFormat{};
+        vkGetPhysicalDeviceFormatProperties(s_physical, VK_FORMAT_R32_UINT, &wireFormat);
+        s_context.wireframeSupported = supported.fillModeNonSolid && supported.fragmentStoresAndAtomics &&
+            (wireFormat.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT);
+        s_context.wireframeBarycentric = s_context.wireframeSupported && barycentric;
+        fprintf(stderr, "[wireframe] distance-weighted edges %s\n",
+            s_context.wireframeBarycentric ? "available" : "unavailable; using one-pixel lines");
 #ifdef _WIN32
         s_context.integratedGpuDefaults = integratedGpuDefaults;
 #endif

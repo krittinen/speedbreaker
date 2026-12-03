@@ -37,6 +37,8 @@ namespace gpu::renderer
     // false (and every other call is then a no-op) when running headless.
     bool Initialize(const uint32_t* regs);
     bool Enabled();
+    // Main thread: advance the debug view, or return -1 when unsupported.
+    int CycleWireframe();
 
     // NFSMW_LOG_COVERS=1 (gpu/covers.h): the lines logged so far (each a new
     // place).
@@ -113,6 +115,7 @@ namespace gpu::renderer
     {
         uint64_t draws, skipped, resolves, submits, pipelines, uploads, gpuBusyUs, passes, constantUploads, gpuExecUs, tileSkips, snapshotBytes, shadowWaits, shaderCacheHits, pipelineSkips, lateFrames;
         uint64_t narrowedRanges;  // HFR M3: large vertex ranges copied or guarded as the draw's vertices only
+        uint64_t recordedDraws;  // Vulkan graphics draws recorded by the guest renderer
     };
     Stats GetStats();
     // The scaled data path (internal resolution above 1x), totals so far:

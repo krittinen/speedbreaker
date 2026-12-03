@@ -148,6 +148,8 @@ namespace video
         // as foveation would do at the edges, could save at most): the game's
         // draws shade once per w x h pixels. 0x0: off or unsupported.
         uint32_t shadingRateW = 0, shadingRateH = 0;
+        bool wireframeSupported = false;
+        bool wireframeBarycentric = false;
         // NFSMW_OCCLUSION=1 on a device with precise occlusion queries: the
         // game's occlusion queries (the sun glare) are counted on the GPU
         // (gpu/renderer.cpp). resetQueryPool: host query reset (nullptr: the

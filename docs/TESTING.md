@@ -94,6 +94,33 @@ beta `[build] SpeedBreaker v<version> Windows beta <date> (<commit>): built
 is new since the last run (`[version] updated from v<a> to v<b>`, or `first
 run`), and describe the machine (`[system] ...`).
 
+The experimental `[draw-count]` line uses the performance overlay's 30-swap
+interval. It reports guest draw commands and Vulkan graphics draws recorded by
+the guest renderer, as totals and averages per swap. The guest count includes
+copy-mode draws; the Vulkan count includes extra edge-fill and wireframe replay
+draws but excludes presenter draws and compute dispatches. These are recorded
+commands, not GPU completion counts; HFR in-between swaps are included.
+
+On the `performance-experiments` branch, F9 cycles through normal rendering,
+white wireframe over the picture, and white wireframe on black. Replayed
+wireframes ignore depth, so overlapping selected geometry remains visible. This
+is a diagnostic mode and can substantially increase draw and GPU costs; its
+first use can also stall while pipelines compile. It requires Vulkan non-solid
+fill, fragment stores and atomics, and R32_UINT storage-image atomics. An
+unsupported device displays a notification.
+
+With `VK_KHR_fragment_shader_barycentric`, scene triangle edges become thinner
+with projected distance using subpixel coverage; front-end and non-triangle
+draws retain one-pixel lines. Without it, all edges use one-pixel lines. The
+distance-weighted path rasterizes whole triangles and may be considerably more
+expensive than line rasterization.
+
+The current selection covers recognized main-scene depth draws and front-end
+geometry, not every submitted draw: depth-disabled non-front-end geometry and
+off-screen targets are excluded along with post-processing. Geometry culled by
+the game cannot be shown. Verify coverage in both races and menus before
+relying on the view for a geometry survey.
+
 ## Motion blur integration
 
 Check Graphics > Motion Blur in Original, Off and Per-object modes after a

@@ -23,6 +23,7 @@
 #include "pipeline_cache_header.h"
 #include "shader_translator.h"
 #include "zpd_report.h"
+#include "wireframe.h"
 #include "depth24_glsl.h"
 #include "depth_only.h"
 #include "render_scale.h"
@@ -44,6 +45,7 @@
 #include <game/hfr.h>
 #include <user/paths.h>
 #include <user/settings.h>
+#include <ui/ui.h>
 #include <game/cover_callers.h>
 #include <game/split_screen.h>
 #include <game/ultrawide.h>
@@ -424,6 +426,61 @@ namespace gpu::renderer
             ImageBlock* block = nullptr;  // bound at `offset` in this block, if any
             VkDeviceSize offset = 0;
         };
+
+        std::atomic<int> s_wireRequested{ 0 };
+        std::atomic<bool> s_wireAvailable{ false };
+        int s_wireMode = 0;
+        Image s_wireMask;
+        uint32_t s_wireWidth = 0, s_wireHeight = 0;
+        bool s_wireWritten = false, s_wireNeedsClear = true;
+        VkPipeline s_wireCompositePipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_wireCompositeLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_wireCompositeSetLayout = VK_NULL_HANDLE;
+
+        const char* kWireFragmentGlsl = R"(#version 460
+layout(set = 1, binding = 127, r32ui) uniform uimage2D wireMask;
+void main()
+{
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    if (all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, imageSize(wireMask))))
+        imageAtomicMax(wireMask, p, 255u);
+}
+)";
+
+        const char* kWireDistanceFragmentGlsl = R"(#version 460
+#extension GL_EXT_fragment_shader_barycentric : require
+layout(set = 1, binding = 127, r32ui) uniform uimage2D wireMask;
+void main()
+{
+    vec3 bary = gl_BaryCoordNoPerspEXT;
+    vec3 gradient = sqrt(dFdx(bary) * dFdx(bary) + dFdy(bary) * dFdy(bary));
+    // Clipped triangles can have negative screen-space barycentrics.
+    vec3 edge = abs(bary) / max(gradient, vec3(1e-8));
+    float distance = min(edge.x, min(edge.y, edge.z));
+    float width = mix(0.15, 1.0, sqrt(clamp(20.0 * gl_FragCoord.w, 0.0, 1.0)));
+    uint coverage = uint(round(clamp(width + 0.5 - distance, 0.0, 1.0) * 255.0));
+    ivec2 p = ivec2(gl_FragCoord.xy);
+    if (coverage != 0u && all(greaterThanEqual(p, ivec2(0))) && all(lessThan(p, imageSize(wireMask))))
+        imageAtomicMax(wireMask, p, coverage);
+}
+)";
+
+        const char* kWireCompositeGlsl = R"(#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, rgba8) uniform image2D frontImage;
+layout(set = 0, binding = 1, r32ui) readonly uniform uimage2D wireMask;
+layout(push_constant) uniform P { uint width, height, maskWidth, maskHeight, mode, written; } p;
+void main()
+{
+    uvec2 g = gl_GlobalInvocationID.xy;
+    if (g.x >= p.width || g.y >= p.height) return;
+    uint coverage = p.written != 0u
+        ? imageLoad(wireMask, ivec2(g * uvec2(p.maskWidth, p.maskHeight) / uvec2(p.width, p.height))).r : 0u;
+    vec4 color = p.mode == 2u ? vec4(0.0, 0.0, 0.0, 1.0) : imageLoad(frontImage, ivec2(g));
+    color.rgb = mix(color.rgb, vec3(1.0), float(coverage) / 255.0);
+    imageStore(frontImage, ivec2(g), color);
+}
+)";
 
         // A depth image that a texture can sample in place (deferred shadow
         // resolves, see ShadowLend): an EDRAM depth target's, shared by the
@@ -2614,6 +2671,23 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
             return module;
         }
 
+        VkShaderModule WireFragmentModule(bool distanceWeighted)
+        {
+            static std::once_flag once[2];
+            static VkShaderModule modules[2] = {};
+            const unsigned index = distanceWeighted ? 1 : 0;
+            std::call_once(once[index], [index, distanceWeighted] {
+                std::string log;
+                auto spirv = CompileGlsl(distanceWeighted ? kWireDistanceFragmentGlsl : kWireFragmentGlsl,
+                    GLSLANG_STAGE_FRAGMENT, log);
+                if (spirv.empty())
+                    fprintf(stderr, "[wireframe] fragment shader failed:\n%s\n", log.c_str());
+                else
+                    modules[index] = CreateModule(spirv);
+            });
+            return modules[index];
+        }
+
         // A pixel shader variant: colour outputs only for bound attachments
         // (Metal rejects others), inputs only for interpolators the vertex
         // shader writes, and the alpha test compiled in only when enabled.
@@ -4088,7 +4162,7 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
             uint32_t blend[4];       // RB_BLENDCONTROL, or ~0u when blending is off
             uint32_t colorMask;      // 4 bits per target
             uint32_t depthControl;   // RB_DEPTHCONTROL (0 without a depth target, or one attached for the pass only)
-            uint32_t raster;         // cull | front CW << 2 | depth clamp << 3 | depth bias << 4
+            uint32_t raster;         // cull | front CW << 2 | depth clamp << 3 | depth bias << 4 | wire << 6 | distance wire << 7
             uint32_t pad;            // bits 0-1: Sharper UI's gpu::sharp_ui::Mode (0: the plain pixel shader); 2-3: its UI mask kind;
                                      // 4: Shadow Edges' Classic (a sun shadow receiver's translation without PCF);
                                      // 5: four samples a pixel (NFSMW_CUBE_AA=msaa: the cube's 4-sample images);
@@ -4153,6 +4227,8 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
         // locked modules and the (internally synchronized) pipeline cache.
         VkPipeline BuildPipeline(const PipelineKey& key, VkPipelineLayout layout, Shader& vs, Shader& ps)
         {
+            const bool wire = (key.raster & 64u) != 0;
+            const bool distanceWire = (key.raster & 128u) != 0;
             VkShaderModule vsModule = VertexModule(vs);
             if (!vsModule)
                 return VK_NULL_HANDLE;
@@ -4165,8 +4241,9 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
                     outputs |= 1u << i;
             uint32_t psRegs = std::min(16u, ps.info.registerCount);
             uint32_t inputs = vs.info.interpolatorMask & ((1u << psRegs) - 1);
-            VkShaderModule psModule = PixelVariant(ps, outputs, inputs, (key.raster >> 5) & 1, gpu::sharp_ui::Mode(key.pad & 3), (key.pad >> 2) & 3,
-                (key.pad >> 8) & ((1u << gpu::bloom::kSlotBits) - 1), (key.pad >> 4) & 1, (key.pad >> kPipelineMotionShift) & 0x1F);
+            VkShaderModule psModule = wire ? WireFragmentModule(distanceWire) :
+                PixelVariant(ps, outputs, inputs, (key.raster >> 5) & 1, gpu::sharp_ui::Mode(key.pad & 3), (key.pad >> 2) & 3,
+                    (key.pad >> 8) & ((1u << gpu::bloom::kSlotBits) - 1), (key.pad >> 4) & 1, (key.pad >> kPipelineMotionShift) & 0x1F);
             if (!psModule)
                 return VK_NULL_HANDLE;
             stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -4182,10 +4259,10 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
 
             VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
             rs.depthClampEnable = (key.raster >> 3) & 1;
-            rs.polygonMode = VK_POLYGON_MODE_FILL;
-            rs.cullMode = key.raster & 3;
+            rs.polygonMode = wire && !distanceWire ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL;
+            rs.cullMode = wire ? VK_CULL_MODE_NONE : key.raster & 3;
             rs.frontFace = (key.raster >> 2) & 1 ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-            rs.depthBiasEnable = (key.raster >> 4) & 1;
+            rs.depthBiasEnable = !wire && ((key.raster >> 4) & 1);
             rs.lineWidth = 1.0f;
 
             VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
@@ -4193,7 +4270,7 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
             ms.rasterizationSamples = (key.pad >> 5) & 1 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
 
             VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
-            if (key.depthFormat != 0)
+            if (key.depthFormat != 0 && !wire)
             {
                 reg::RB_DEPTHCONTROL dc{};
                 dc.value = key.depthControl;
@@ -4217,8 +4294,8 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
                 formats[i] = VkFormat(key.colorFormats[i]);
                 if (key.colorFormats[i] == 0)
                     continue;
-                att[i].colorWriteMask = (key.colorMask >> (4 * i)) & 0xF;
-                if (key.blend[i] != ~0u)
+                att[i].colorWriteMask = wire ? 0 : (key.colorMask >> (4 * i)) & 0xF;
+                if (!wire && key.blend[i] != ~0u)
                 {
                     reg::RB_BLENDCONTROL bc{};
                     bc.value = key.blend[i];
@@ -4252,7 +4329,7 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
             VkPipelineFragmentShadingRateStateCreateInfoKHR rate{ VK_STRUCTURE_TYPE_PIPELINE_FRAGMENT_SHADING_RATE_STATE_CREATE_INFO_KHR };
             if (s_vk->shadingRateW)
             {
-                rate.fragmentSize = { s_vk->shadingRateW, s_vk->shadingRateH };
+                rate.fragmentSize = wire ? VkExtent2D{ 1, 1 } : VkExtent2D{ s_vk->shadingRateW, s_vk->shadingRateH };
                 rate.combinerOps[0] = rate.combinerOps[1] = VK_FRAGMENT_SHADING_RATE_COMBINER_OP_KEEP_KHR;
                 rci.pNext = &rate;
             }
@@ -4353,7 +4430,7 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
 
         // The pipeline for `key`; VK_NULL_HANDLE with `pending` set while a
         // worker still compiles it (the caller skips the draw).
-        VkPipeline GetPipeline(const PipelineKey& key, VkPipelineLayout layout, bool& pending)
+        VkPipeline GetPipeline(const PipelineKey& key, VkPipelineLayout layout, bool& pending, bool waitForCompile = false)
         {
             pending = false;
             static PipelineKey lastKey{};
@@ -4418,7 +4495,7 @@ vec2 sbVelocityAt(vec2 sbUv, out float sbDepth)
                 // Waits share one budget a frame (cache hits make it); once it
                 // is spent, draws just check. A per-draw wait made a pipeline
                 // used by 13 draws cost 47 ms a frame while it compiled.
-                if (!settings::GetBool(settings::Id::AsyncShaders) || s_frame < s_waitPipelinesUntil)
+                if (waitForCompile || !settings::GetBool(settings::Id::AsyncShaders) || s_frame < s_waitPipelinesUntil)
                     job->cv.wait(lock, [&] { return job->done; });
                 else
                 {
@@ -9272,6 +9349,61 @@ void main()
             width = height = 0;
         }
 
+        void DisableWireframe(const char* reason)
+        {
+            fprintf(stderr, "[wireframe] disabled: %s\n", reason);
+            ui::Toast(std::string("Wireframe disabled: ") + reason);
+            s_wireRequested.store(0, std::memory_order_relaxed);
+            s_wireMode = 0;
+        }
+
+        bool PrepareWireMask(const gpu::RenderScale& scale)
+        {
+            const uint32_t width = scale.x.Size(1280), height = scale.y.Size(720);
+            if (s_wireWritten && (width != s_wireWidth || height != s_wireHeight))
+            {
+                DisableWireframe("mixed scene resolutions in one picture");
+                return false;
+            }
+            if (!s_wireMask.image || width != s_wireWidth || height != s_wireHeight)
+            {
+                VkPhysicalDeviceProperties props{};
+                vkGetPhysicalDeviceProperties(s_vk->physical, &props);
+                if (!width || !height || width > props.limits.maxImageDimension2D || height > props.limits.maxImageDimension2D)
+                {
+                    DisableWireframe("mask exceeds GPU image limits");
+                    return false;
+                }
+                Flush();
+                DestroyImage(s_wireMask);
+                s_wireMask = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { width, height, 1 }, 1,
+                    VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT,
+                    0, 1, nullptr, nullptr, true);
+                if (!s_wireMask.image)
+                {
+                    DisableWireframe("mask image creation failed");
+                    return false;
+                }
+                s_wireWidth = width;
+                s_wireHeight = height;
+                Begin();
+                ToGeneral(s_wireMask.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                s_wireNeedsClear = true;
+            }
+            if (s_wireNeedsClear)
+            {
+                EndPass();
+                Begin();
+                FullBarrier();
+                VkClearColorValue zero{};
+                VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                vkCmdClearColorImage(s_cmd, s_wireMask.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+                FullBarrier();
+                s_wireNeedsClear = false;
+            }
+            return true;
+        }
+
 #ifdef _WIN32
         // (See BlackCheck.) Per 8x8 group, then one atomic add per group that
         // saw any light.
@@ -10686,6 +10818,7 @@ void main()
             !s_shadowMode ? "imported" : s_shadowInVram ? "copied for the GPU, in VRAM" : "copied for the GPU, in host memory",
             (unsigned long long)(kSharedSize >> 20));
         s_motionVectorAccess = true;
+        s_wireAvailable.store(s_vk->wireframeSupported, std::memory_order_release);
         return true;
     }
 
@@ -10697,6 +10830,18 @@ void main()
     bool Enabled()
     {
         return s_vk != nullptr;
+    }
+
+    int CycleWireframe()
+    {
+        if (!s_wireAvailable.load(std::memory_order_acquire))
+            return -1;
+        int previous = s_wireRequested.load(std::memory_order_relaxed);
+        int next;
+        do
+            next = (previous + 1) % 3;
+        while (!s_wireRequested.compare_exchange_weak(previous, next, std::memory_order_relaxed));
+        return next;
     }
 
     void LoadShader(uint32_t type, const uint32_t* words, uint32_t dwords)
@@ -11675,6 +11820,39 @@ void main()
         if (pipeline == VK_NULL_HANDLE)
             return skip(5, "pipeline creation failed");
         const TextureLayout& layout = *layoutChoice;
+        gpu::wireframe::DrawKind wireKind = gpu::wireframe::DrawKind::None;
+        if (s_wireMode)
+        {
+            const bool sceneDepth = depth && !adoptedDepth &&
+                gpu::wireframe::SceneDepth(depth->base, depth->pitch, surface.msaa_samples != xenos::MsaaSamples::k1X);
+            const bool hasColor = color[0] && !(adoptedColor & 1);
+            const bool mainColor = hasColor &&
+                gpu::wireframe::MainColor(color[0]->base, color[0]->pitch);
+            wireKind = gpu::wireframe::Classify(sceneDepth, mainColor && IsFrontEndDraw(), hasColor, mainColor);
+        }
+        VkPipeline wirePipeline = VK_NULL_HANDLE;
+        const TextureLayout* wireLayout = nullptr;
+        if (wireKind != gpu::wireframe::DrawKind::None)
+        {
+            const gpu::RenderScale& wireScale = wireKind == gpu::wireframe::DrawKind::Scene ? depth->scale : color[0]->scale;
+            if (PrepareWireMask(wireScale))
+            {
+                wireLayout = &GetUiMaskTextureLayout(*s_vs, *s_ps, extraPs2D);
+                PipelineKey wireKey = key;
+                const bool triangles = topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+                    topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+                const bool distanceWire = s_vk->wireframeBarycentric && triangles &&
+                    wireKind == gpu::wireframe::DrawKind::Scene;
+                wireKey.raster = (key.raster & 8u) | 64u | (distanceWire ? 128u : 0u);
+                wireKey.colorMask = 0;
+                wireKey.depthControl = 0;
+                std::fill(std::begin(wireKey.blend), std::end(wireKey.blend), ~0u);
+                bool pending = false;
+                wirePipeline = GetPipeline(wireKey, wireLayout->pipeline, pending, true);
+                if (!wirePipeline)
+                    DisableWireframe("wireframe pipeline creation failed");
+            }
+        }
         // UI-C: the accumulator this draw's variant writes (binding 127).
         VkDescriptorImageInfo uiMaskInfo{ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL };
         if ((key.pad >> 2) & 3)
@@ -13295,6 +13473,7 @@ void main()
             }
         }
         s_submissions[s_slot].draws++;
+        s_stats.recordedDraws++;
         if (s_markers.level)
             StepDraw(s_vs->hash, s_ps->hash, vertexCount, uint32_t(initiator.prim_type));
         if (useIndices)
@@ -13343,11 +13522,57 @@ void main()
             {
                 const gpu::bars::Rect& r = barPlan.rects[i];
                 setScissor(VkRect2D{ { r.x0, r.y0 }, { uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0) } });
+                s_stats.recordedDraws++;
                 if (useIndices)
                     vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
                 else
                     vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
             }
+        }
+        if (wirePipeline && wireLayout)
+        {
+            ZpdEndSegment();
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wirePipeline);
+            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wireLayout->pipeline, 0, 1, &set0, 1, &dynamicOffset);
+            VkDescriptorImageInfo wireInfo{ VK_NULL_HANDLE, s_wireMask.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet wireWrites[97];
+            uint32_t wireWriteCount = 0;
+            for (uint32_t i = 0; i < writeCount; i++)
+                if (writes[i].dstBinding != 127)
+                    wireWrites[wireWriteCount++] = writes[i];
+            wireWrites[wireWriteCount] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            wireWrites[wireWriteCount].dstBinding = 127;
+            wireWrites[wireWriteCount].descriptorCount = 1;
+            wireWrites[wireWriteCount].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wireWrites[wireWriteCount++].pImageInfo = &wireInfo;
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, wireLayout->pipeline, 1, wireWriteCount, wireWrites);
+            vkCmdPushConstants(s_cmd, wireLayout->pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(pc), &pc);
+            vkCmdSetScissor(s_cmd, 0, 1, &scissor);
+            s_stats.recordedDraws++;
+            if (useIndices)
+                vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+            else
+                vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
+            if (barPlan.rectCount && barPlan.fill != gpu::bars::Fill::Backdrop)
+            {
+                DrawConstants fill = pc;
+                memcpy(fill.posScale, barPlan.posScale, sizeof(barPlan.posScale));
+                vkCmdPushConstants(s_cmd, wireLayout->pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0,
+                    sizeof(fill), &fill);
+                for (uint32_t i = 0; i < barPlan.rectCount; i++)
+                {
+                    const gpu::bars::Rect& r = barPlan.rects[i];
+                    VkRect2D rect{ { r.x0, r.y0 }, { uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0) } };
+                    vkCmdSetScissor(s_cmd, 0, 1, &rect);
+                    s_stats.recordedDraws++;
+                    if (useIndices)
+                        vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+                    else
+                        vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
+                }
+            }
+            s_wireWritten = true;
+            s_stateEpoch++;
         }
         if (s_submitAfterDraw)
         {
@@ -13705,6 +13930,29 @@ void main()
         vkCmdDispatch(s_cmd, (outW + 7) / 8, (outH + 7) / 8, 1);
         GuardGpu(pc.base, frontBytes, false, "front buffer");
         FullBarrier();
+        if (s_wireMode)
+        {
+            if (!s_wireCompositePipeline)
+            {
+                VkDescriptorSetLayoutBinding bindings[2] = {
+                    { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                CreateComputePipeline(kWireCompositeGlsl, bindings, 2, 6 * sizeof(uint32_t), s_wireCompositeSetLayout,
+                    s_wireCompositeLayout, s_wireCompositePipeline);
+            }
+            VkDescriptorImageInfo wireInfo{ VK_NULL_HANDLE, s_wireWritten ? s_wireMask.view : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet wireWrites[2] = {
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ii, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &wireInfo, nullptr, nullptr },
+            };
+            const uint32_t wireConstants[6] = { outW, outH, s_wireWidth, s_wireHeight, uint32_t(s_wireMode), uint32_t(s_wireWritten) };
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_wireCompositePipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_wireCompositeLayout, 0, 2, wireWrites);
+            vkCmdPushConstants(s_cmd, s_wireCompositeLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(wireConstants), wireConstants);
+            vkCmdDispatch(s_cmd, (outW + 7) / 8, (outH + 7) / 8, 1);
+            FullBarrier();
+        }
         // UI-C: this frame's UI weights for the presenter, the accumulator
         // cleared for the next (a real picture's only; in-between pictures
         // keep none).
@@ -13908,6 +14156,9 @@ void main()
 
     void OnSwap(uint64_t frame)
     {
+        s_wireMode = s_wireRequested.load(std::memory_order_relaxed);
+        s_wireWritten = false;
+        s_wireNeedsClear = true;
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
         ShadowAbOnSwap();
         if (s_vk)
@@ -14148,6 +14399,7 @@ void main()
 
     void Shutdown()
     {
+        s_wireAvailable.store(false, std::memory_order_release);
         s_motionVectorAccess = false;
         if (!s_vk)
             return;

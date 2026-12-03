@@ -629,7 +629,7 @@ namespace gpu
                 }
                 if (frame % 30 == 0)
                 {
-                    static uint64_t overlayBusyNs = 0, overlayDraws = 0, overlayGpuUs = 0;
+                    static uint64_t overlayBusyNs = 0, overlayDraws = 0, overlayRecordedDraws = 0, overlayGpuUs = 0;
                     // GPU: execution time from timestamps where the device has them.
                     auto st = renderer::GetStats();
                     uint64_t gpuUs = st.gpuExecUs ? st.gpuExecUs : st.gpuBusyUs, draws = s_draws.load();
@@ -637,8 +637,13 @@ namespace gpu
                     float gpuMs = float(double(gpuUs - overlayGpuUs) / 1000.0 / 30);
                     float drawsPerFrame = float(double(draws - overlayDraws) / 30);
                     renderer::PublishPerfNumbers({ cpMs, gpuMs, drawsPerFrame });
+                    fprintf(stderr, "[draw-count] swaps %llu..%llu: guest %llu (%.2f/swap), renderer Vulkan %llu (%.2f/swap)\n",
+                        (unsigned long long)(frame - 29), (unsigned long long)frame,
+                        (unsigned long long)(draws - overlayDraws), double(draws - overlayDraws) / 30,
+                        (unsigned long long)(st.recordedDraws - overlayRecordedDraws), double(st.recordedDraws - overlayRecordedDraws) / 30);
                     overlayBusyNs = renderer::g_cpBusyNs;
                     overlayDraws = draws;
+                    overlayRecordedDraws = st.recordedDraws;
                     overlayGpuUs = gpuUs;
                     // The same numbers, with the game time they took, for
                     // Frame Rate's Auto (every half second at 60).

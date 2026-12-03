@@ -788,6 +788,13 @@ namespace ui
                 ToggleSettings();
                 return;
             }
+            if (e.key.key == SDLK_F9 && !e.key.repeat && !s_modal && !s_settingsOpen)
+            {
+                const int mode = gpu::renderer::CycleWireframe();
+                Toast(mode < 0 ? "Wireframe unavailable on this GPU"
+                    : mode == 0 ? "Wireframe: off" : mode == 1 ? "Wireframe: overlay" : "Wireframe: black background");
+                return;
+            }
             if (s_settingsOpen && SettingsMenuTakesKey(e.key))
                 return;  // a Controls row took it: ImGui doesn't act on it too
             break;
