@@ -19,6 +19,7 @@
 #include "motion_blur_profile.h"
 #include "motion_vector_frame.h"
 #include "motion_vectors.h"
+#include "motion_blur_pause.h"
 #include "command_processor.h"
 #include "pipeline_cache_header.h"
 #include "shader_translator.h"
@@ -2279,9 +2280,16 @@ namespace gpu::renderer
         // F10: the vehicles' own vectors (written by their draws) join the camera's. On by default;
         // NFSMW_MV_VEHICLES=0 starts with them off. Off: every pixel has the camera's motion (from the depth).
         std::atomic<bool> s_vehicleVectors{ [] { const char* v = std::getenv("NFSMW_MV_VEHICLES"); return !v || v[0] != '0'; }() };
+        void ResetBlurPause(const char* reason);
         void UpdateMotionVectorDemand()
         {
             s_generateMotionVectors = s_motionVectorsRequired || s_motionBlurSetting == settings::kMotionBlurPerObject;
+            const bool perObject = s_motionBlurSetting == settings::kMotionBlurPerObject;
+            if (game::g_pauseMenuSignal.Enabled() != perObject)
+            {
+                game::g_pauseMenuSignal.SetEnabled(perObject);
+                ResetBlurPause("blur-mode");
+            }
         }
 
         uint32_t MotionProfileMode()
@@ -7407,9 +7415,50 @@ void main()
         std::unique_ptr<RenderTarget> s_velocityTarget;
         uint64_t s_velocityClearedPicture = ~0ull;
         uint32_t s_velocityClears = 0, s_velocityDrawsSinceClear = 0, s_velocityDrawsAtBlur = 0;
+        motionvectors::BlurPause s_blurPause;
+
+        void ResetBlurPause(const char* reason)
+        {
+            if (s_blurPause.Holding() && std::getenv("NFSMW_LOG_MV"))
+                fprintf(stderr, "[mvhold] picture %llu hold 0 source %llu reason %s\n",
+                    (unsigned long long)gpu::FrameCount(), (unsigned long long)s_blurPause.Snapshot().picture, reason);
+            s_blurPause.Reset();
+        }
+
+        bool HoldSceneVelocity()
+        {
+            const uint64_t picture = gpu::FrameCount();
+            if (s_blurPause.Picture() == picture)
+                return s_blurPause.Holding();
+            static bool vehicleVectors = VehicleVectors();
+            if (vehicleVectors != VehicleVectors())
+            {
+                vehicleVectors = VehicleVectors();
+                ResetBlurPause("vehicle-vectors");
+            }
+            motionvectors::BlurMotion motion;
+            const bool have = motionvectors::LookupBlurMotion(picture, motion);
+            const bool wasHolding = s_blurPause.Holding();
+            const uint64_t source = s_blurPause.Snapshot().picture;
+            const char* reason = s_blurPause.BeginPicture(picture, have ? &motion : nullptr,
+                s_velocityClearedPicture, s_motionVectorsRequired);
+            static const bool log = std::getenv("NFSMW_LOG_MV") != nullptr;
+            static uint64_t reportedEvent = ~0ull;
+            if (log && reason && (wasHolding || s_blurPause.Holding() ||
+                (have && motion.pauseMenu.paused && reportedEvent != motion.pauseMenu.event)))
+            {
+                fprintf(stderr, "[mvhold] picture %llu hold %d source %llu event %llu target %llu reason %s\n",
+                    (unsigned long long)picture, s_blurPause.Holding() ? 1 : 0, (unsigned long long)source,
+                    (unsigned long long)motion.pauseMenu.event, (unsigned long long)s_velocityClearedPicture, reason);
+                reportedEvent = motion.pauseMenu.event;
+            }
+            return s_blurPause.Holding();
+        }
 
         RenderTarget* SceneVelocityTarget(bool wide)
         {
+            if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+                s_blurPause.NoteWrite();
             if (!s_velocityTarget)
             {
                 s_velocityTarget = CreateTarget(0, 0, false, 1280, wide, VK_FORMAT_R16G16_SFLOAT, 1024);
@@ -10338,6 +10387,8 @@ void main()
             Flush();
             s_renderScale = scale;
             BloomAuto();
+            if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+                ResetBlurPause("render-scale");
             if (s_velocityTarget)
             {
                 std::erase_if(s_pendingClears, [&](const PendingClear& pc) { return pc.rt == s_velocityTarget.get(); });
@@ -10745,6 +10796,8 @@ void main()
             return;
         const bool wasGenerating = VelocityWanted();
         s_motionVectorsRequired = required;
+        if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+            ResetBlurPause("raw-consumer");
         UpdateMotionVectorDemand();
         s_motionVectorRequestPicture = required && !wasGenerating ? gpu::FrameCount() : ~0ull;
     }
@@ -11552,7 +11605,9 @@ void main()
                     color[3] ? "yes" : "no", color[3] && color[3] != s_velocityTarget.get() ? " OWN" : "", writeMask, int(surface.msaa_samples))]++;
         }
         // (see the surfaces above)
-        if (VelocityWanted() && sceneSurfaces && (!color[3] || color[3] == s_velocityTarget.get()) && (writeMask >> 12) == 0)
+        const bool velocityFrozen = s_motionBlurSetting == settings::kMotionBlurPerObject &&
+            sceneSurfaces && HoldSceneVelocity();
+        if (VelocityWanted() && !velocityFrozen && sceneSurfaces && (!color[3] || color[3] == s_velocityTarget.get()) && (writeMask >> 12) == 0)
         {
             motionprofile::CpuTimer vectorProfile(motionprofile::Phase::Vectors);
             color[3] = SceneVelocityTarget(depth->wide);
@@ -11818,7 +11873,7 @@ void main()
                 }
             }
         }
-        else if (VelocityWanted() && depth)
+        else if (VelocityWanted() && !velocityFrozen && depth)
         {
             static const bool logMotionView = std::getenv("NFSMW_LOG_MV") != nullptr;
             if (logMotionView)
@@ -12067,6 +12122,8 @@ void main()
         const bool velocityDraw = (motionVariants & (kPipelineVariantVelocityView | kPipelineVariantPerObjectBlur)) != 0;
         if (velocityDraw)
         {
+            if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+                HoldSceneVelocity();
             // NFSMW_LOG_MV: what the blur pass reads each picture: whether the camera's record for the
             // picture is there, whether it is a cut, and the camera's step as it was and as smoothed.
             static const bool logBlurInput = std::getenv("NFSMW_LOG_MV") != nullptr;
@@ -12083,9 +12140,18 @@ void main()
                     const float pw = 0.99f * m[11] + m[15];
                     return std::fabs(pw) > 1e-6f ? std::hypot((0.99f * m[8] + m[12]) / pw, (0.99f * m[9] + m[13]) / pw) : 0.0f;
                 };
-                fprintf(stderr, "[mvb] %llu record %d cut %d step %.5f smoothed %.5f guest pictures %llu\n", (unsigned long long)inputFrame,
+                fprintf(stderr, "[mvb] %llu record %d cut %d step %.5f smoothed %.5f guest pictures %llu paused %d event %llu", (unsigned long long)inputFrame,
                     have ? 1 : 0, have && e.cut ? 1 : 0, have ? step(e.reprojection) : -1.0f, have ? step(e.smoothedReprojection) : -1.0f,
-                    (unsigned long long)motionvectors::g_guestPictures.load(std::memory_order_relaxed));
+                    (unsigned long long)motionvectors::g_guestPictures.load(std::memory_order_relaxed),
+                    have ? int(e.pauseMenu.paused) : -1, (unsigned long long)e.pauseMenu.event);
+                if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+                {
+                    const bool held = s_blurPause.Holding();
+                    fprintf(stderr, " hold %d source %llu velocity-picture %llu nitrous %d",
+                        held ? 1 : 0, (unsigned long long)(held ? s_blurPause.Snapshot().picture : inputFrame),
+                        (unsigned long long)s_velocityClearedPicture, int(held ? s_blurPause.Snapshot().nitrous : have && e.nitrous));
+                }
+                fprintf(stderr, "\n");
             }
             static const bool logBlur = std::getenv("NFSMW_LOG_MV") != nullptr;
             static uint64_t s_lastBlur = ~0ull;
@@ -12097,7 +12163,7 @@ void main()
                     fprintf(stderr, "[mv] blur view drawn at frame %llu, previous at %llu\n", (unsigned long long)f, (unsigned long long)s_lastBlur);
                 s_lastBlur = f;
             }
-            if (logBlur && s_velocityClearedPicture != f)
+            if (logBlur && !s_blurPause.Holding() && s_velocityClearedPicture != f)
             {
                 static uint32_t s_staleLines = 0;
                 if (s_staleLines++ < 200)
@@ -12552,7 +12618,21 @@ void main()
                 {
                     // The velocity view's constants: slots the shader's packed constants leave free.
                     float velocity[motionvectors::kSlots * 4];
-                    motionvectors::VelocityConstants(gpu::FrameCount(), velocity);
+                    if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+                    {
+                        if (s_blurPause.Holding())
+                            motionvectors::VelocityConstants(s_blurPause.Snapshot(), velocity);
+                        else
+                        {
+                            motionvectors::BlurMotion motion;
+                            motionvectors::LookupBlurMotion(gpu::FrameCount(), motion);
+                            motionvectors::VelocityConstants(motion, velocity);
+                            if (!s_motionVectorsRequired)
+                                s_blurPause.Capture(motion, s_velocityClearedPicture);
+                        }
+                    }
+                    else
+                        motionvectors::VelocityConstants(gpu::FrameCount(), velocity);
                     memcpy(c + (256 + kVelocityConstants) * 16, velocity, sizeof(velocity));
                 }
                 s_lastConstLayoutVs = constLayoutVs;

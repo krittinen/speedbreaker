@@ -593,6 +593,24 @@ namespace gpu
 
             case PM4_XE_SWAP:
             {
+                static const bool logPause = std::getenv("NFSMW_LOG_MV") != nullptr;
+                if (logPause && game::g_pauseMenuSignal.Enabled())
+                {
+                    const uint64_t picture = s_frames.load(std::memory_order_relaxed);
+                    game::PauseMenuState pauseMenu;
+                    const bool have = motionvectors::LookupPauseMenu(picture, pauseMenu);
+                    static bool initialized = false, previousHave = false;
+                    static game::PauseMenuState previous;
+                    if (!initialized || have != previousHave || (have && pauseMenu != previous))
+                    {
+                        fprintf(stderr, "[mvpausegpu] picture %llu record %d paused %d event %llu\n",
+                            (unsigned long long)picture, have ? 1 : 0, have ? int(pauseMenu.paused) : -1,
+                            (unsigned long long)pauseMenu.event);
+                        initialized = true;
+                        previousHave = have;
+                        previous = pauseMenu;
+                    }
+                }
                 motionvectors::NoteSmackableSwap(s_frames.load(std::memory_order_relaxed));
                 r.Read();  // 'SWAP'
                 r.Read();  // front buffer (physical); also in the fetch constant

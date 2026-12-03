@@ -45,6 +45,7 @@
 #include "hfr_blend.h"
 #include "hfr_grid.h"
 #include "frame_time.h"
+#include "pause_menu_signal.h"
 #include <gpu/motion_vectors.h>
 #include <gpu/renderer.h>
 #include <gpu/motion_blur_profile.h>
@@ -1209,6 +1210,88 @@ namespace hfr
     }
 }
 
+namespace
+{
+    constexpr uint32_t kFrontendPauseRequests = 0x82A2C5CC;
+
+    void PauseMenuHook(void (*original)(PPCContext&, uint8_t*), PPCContext& ctx, uint8_t* base,
+        bool openingMenu, const char* source)
+    {
+        const game::PauseMenuState signalBefore = game::g_pauseMenuSignal.Snapshot();
+        if (!signalBefore.event)
+        {
+            original(ctx, base);
+            return;
+        }
+        const int32_t before = int32_t(PPC_LOAD_U32(kFrontendPauseRequests));
+        original(ctx, base);
+        const int32_t after = int32_t(PPC_LOAD_U32(kFrontendPauseRequests));
+        if (before < 0 || after < 0)
+        {
+            fprintf(stderr, "[mvpause] invalid frontend pause requests %d -> %d from %s\n", before, after, source);
+            return;
+        }
+        if (!game::g_pauseMenuSignal.Apply(openingMenu, before, after, signalBefore.event))
+            return;
+        static const bool log = std::getenv("NFSMW_LOG_MV") != nullptr;
+        if (log)
+        {
+            const game::PauseMenuState state{ after != 0, signalBefore.event + 1 };
+            fprintf(stderr, "[mvpause] %s source %s requests %d -> %d guest pictures %llu event %llu\n",
+                state.paused ? "begin" : "end", source, before, after,
+                (unsigned long long)motionvectors::g_guestPictures.load(std::memory_order_relaxed),
+                (unsigned long long)state.event);
+        }
+    }
+}
+
+// Package push/switch inline the frontend pause request, including D-pad menus.
+// The frontend also inlines RequestUnPauseSimulation in several release paths.
+SB_HOOK(sub_82284698)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284698), ctx, base, true, "QueuePackagePush");
+}
+
+SB_HOOK(sub_82284910)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284910), ctx, base, true, "QueuePackageSwitch");
+}
+
+SB_HOOK(sub_82284800)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284800), ctx, base, false, "QueuePackagePop");
+}
+
+SB_HOOK(sub_82284040)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284040), ctx, base, false, "PopErrorPackage");
+}
+
+SB_HOOK(sub_822840D0)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_822840D0), ctx, base, false, "PopErrorPackage(port)");
+}
+
+SB_HOOK(sub_82285B90)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82285B90), ctx, base, false, "RequestUnPauseSimulation");
+}
+
+SB_HOOK(sub_82285D50)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82285D50), ctx, base, false, "FrontendReset");
+}
+
+SB_HOOK(sub_822B1B58)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_822B1B58), ctx, base, false, "FrontendUpdate");
+}
+
+SB_HOOK(sub_823B5300)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_823B5300), ctx, base, false, "LoadingBar");
+}
+
 // The frame's render entry (sub_823AFC68: skips while [0x82A2CC08] > 0, else
 // times and calls the render frame sub_82441050). Called from the frame
 // (sub_823AFE20) after the world steps and the cameras' and cars' updates.
@@ -2076,7 +2159,7 @@ SB_HOOK(sub_8243EAC0)
                             scan("info", info, 2048);
                     }
                 }
-        motionvectors::Publish(v, vp, std::move(vehicles), nitrous);
+        motionvectors::Publish(v, vp, std::move(vehicles), nitrous, game::g_pauseMenuSignal.Snapshot());
     }
 }
 

@@ -218,6 +218,68 @@ records up to 32 owners entering WorldModel rendering. At each window's end,
 playback, including the number of owner matches at each stage.
 
 Motion vector diagnostics (all log to stderr, `NFSMW_LOG_MV=1`):
+Pause signaling, picture pause diagnostics and blur holding are enabled only in
+**Per-object** mode. In Original/Off the guest hooks call their originals without
+reading pause counters or updating signals; no pause lookups or hold checks run
+in the renderer. F9 can still show live vectors in those modes, without freezing.
+Mode changes discard held data and reset the signal at the next renderer
+settings boundary. Enabling Per-object while already in a menu does not invent a
+pause event: resume driving and open the menu again to test holding.
+
+`[mvpause] begin/end` records explicit guest frontend-menu pause signals. Begin
+is sent only when the shared Xbox `QueuePackagePush`/`QueuePackageSwitch` paths
+actually add a frontend pause request. This covers the pause menu, D-pad map,
+reputation/SMS screens, contextual results and event-entry dialogs, and other
+screens using these paths. Suppressed/out-of-game operations and operations
+that leave the request count unchanged cannot start it; standalone loading/error
+pause requests cannot start it either.
+End is sent when frontend release/reset handlers remove the last request, so
+nested menus do not resume it early. Check Start/Back/Resume, Options/Tuning and
+back, D-pad Left/Down/Right open/back, contextual Up results/event dialogs,
+restart, quit, and a controller-disconnect overlay while paused. Accepting an
+event or entering a location can change scenes rather than just resume; the
+signal does not imply the old scene remains valid for blur preservation. The
+`guest pictures` value is the swap count when the event is handled, **not** a
+GPU-picture tag. Each transition also has an `event` number.
+
+`[mvpausepic] picture P paused S event E` records the state latched on a
+picture's first player-view setup. Repeated setups keep that state, even if a
+newer frontend event has arrived. `[mvpausegpu]` reports it when the command
+processor reaches that same picture's swap; `[mvb]` includes it at the blur
+draw. Match picture/event numbers, not log-line order or a fixed CPU/GPU lag.
+`record 0 paused -1` means the exact picture record is missing or overwritten,
+not an unpause signal. Pause metadata shares the existing 16-picture motion
+history; a long pause continues publishing its state on every new picture.
+`[mvhold] picture P hold 1 source Q ... reason begin` retains the last adjacent
+unpaused picture's object-velocity image and matching camera/nitrous constants.
+The Per-object `[mvb]` suffix reports `hold`, `source`, `velocity-picture` and
+the selected `nitrous` state; held source and velocity-picture must agree.
+The image stays in place: paused scene draws skip the velocity attachment and
+matching work, with no velocity clears, extra image, copy, pass or wait added.
+This is blur-only presentation state, not current-picture temporal motion.
+While held, F9 shows that same field. F10 changes invalidate it on the next
+picture; shutter-length changes still apply, using the retained nitrous state.
+
+`hold 0` records resume or invalidation. Missing picture metadata, picture/event
+gaps, camera cuts (including cumulative view changes across a hold), render-scale
+or blur-mode changes discard the snapshot. A raw motion-vector consumer disables
+holding so its vectors remain current. Unavailable holds use the existing live
+vector path; they never resurrect an older nonzero field mid-pause.
+
+Test a moving car and camera, stationary pauses (must remain zero motion), and
+pausing during nitrous then releasing its button. Hold a pause longer than the
+16-picture ring and check that `source Q` stays unchanged, with zero velocity
+clears/writes during the hold. Resume must clear/rebuild vectors for the current
+picture without a streak. Repeat at 30 fps and with HFR, and exercise the menu
+paths above, scene changes, resolution changes, F9/F10, and Per-object -> Off ->
+Original -> Per-object. Original/Off must retain their normal blur behavior and
+emit no new pause/hold records. Compare `[motion-profile-*]` CPU/GPU timings with
+the preceding diagnostic build, without GPU readback probes. Structural cost is
+one small motion snapshot lookup per Per-object scene picture plus cached checks
+per draw; runtime overhead and visual alignment still require in-game validation.
+Only the USA Windows build has been validated; the experimental PAL hook
+address tables still need regeneration from the corresponding disc surveys.
+
 `NFSMW_LOG_OFFSETS=1` (`[mvl]` the vehicle list, `[mvy]` how many draws of a car
 hold its matrix exactly, `[mvu]` draws near a car that its path did not take),
 `NFSMW_LOG_JUMPS=1` (`[mvj]` parts whose movement changed visibly from the
