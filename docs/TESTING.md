@@ -183,7 +183,7 @@ reprojection and ownership after repeated publication, singular-matrix recovery
 and snapshot-ring overwrite. Re-run the same profiling race to measure gains;
 a successful build does not establish a performance improvement.
 
-### Paused per-object blur (USA; PAL port pending)
+### Paused per-object blur
 
 Per-object mode retains the last adjacent unpaused picture's object-velocity
 image together with its camera reprojection and engaged-nitrous state. The
@@ -216,11 +216,8 @@ survive that transition. Check 30 fps/HFR, resolution changes, resume without a
 streak, and Per-object -> Off -> Original -> Per-object. The PR build excludes
 the experimental F9/F10 and pause tracing; use visual checks and the normal
 performance overlay. The USA desktop experimental build passed a user play-test;
-the PR port still needs its own visual check, and overhead is not yet measured.
-The nine new hooks and frontend pause-counter address lack verified mappings
-for both PAL releases. The two regional address checks and regional parity
-check fail for those entries; PAL-enabled builds are not ready. This port is
-published as work in progress until the regional survey inputs are available.
+a quick user play-test of the PAL PR build also passed. Overhead is not yet
+measured.
 
 ## Reusing motion vectors
 
