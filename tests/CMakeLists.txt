@@ -308,6 +308,12 @@ sb_test(front_end_matrix_test)
 # own rows' bytes, and when the row is offered (game/quick_race_cops.h, header
 # part only).
 sb_test(quick_race_cops_test)
+# Direct race launch: the NFSMW_SKIPFE* launch values against the disc's
+# defaults (game/skip_fe.h, header only).
+sb_test(skip_fe_test)
+# Player 1's input recorded per world step and played back (hid/input_record.h):
+# the file format, playback across the stepper's restarts, the environment.
+sb_test(input_record_test SOURCES ${RT}/hid/input_record.cpp)
 # Settings > Display > Fullscreen against the window's own state
 # (video/fullscreen_policy.h, header only): the green button and other system
 # changes never change the saved setting, the menu does; presenter.cpp is read

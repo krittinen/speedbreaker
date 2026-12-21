@@ -6,6 +6,7 @@
 // missing here is a build error: rerun survey/region_map.py table --region pal-de.
 #pragma once
 
+#define SB_PAL_DE_sub_820FFCC8 sub_820FFCC8
 #define SB_PAL_DE_sub_82134608 sub_82134608
 #define SB_PAL_DE_sub_82148818 sub_82148818
 #define SB_PAL_DE_sub_8214B758 sub_8214B758
@@ -40,8 +41,10 @@
 #define SB_PAL_DE_sub_822BCE58 sub_822BCE60
 #define SB_PAL_DE_sub_822C4FB8 sub_822C4FC0
 #define SB_PAL_DE_sub_8239D8F0 sub_8239D8C8
-// INFERRED (no German disc here): the Spanish disc's function, as pal_de_addresses.inc says.
 #define SB_PAL_DE_sub_8239DB08 sub_8239DAE0
+#define SB_PAL_DE_sub_8239F140 sub_8239F118
+#define SB_PAL_DE_sub_823A2F90 sub_823A2F68
+#define SB_PAL_DE_sub_823AF308 sub_823AF468
 #define SB_PAL_DE_sub_823AFC68 sub_823AFDC8
 #define SB_PAL_DE_sub_823BCA60 sub_823BCBC8
 #define SB_PAL_DE_sub_8243B0B0 sub_8243B218

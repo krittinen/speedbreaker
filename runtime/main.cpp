@@ -40,6 +40,7 @@
 #include <game/fixes.h>
 #include <game/language.h>
 #include <game/black_edition.h>
+#include <game/skip_fe.h>
 
 #include <SDL3/SDL.h>
 #if defined(__APPLE__) && TARGET_OS_IOS
@@ -664,6 +665,8 @@ int main(int argc, char** argv)
     report::LogSystemSummary();
     // Black Edition (#100): the game's own flag, once, before any guest code runs.
     game::black_edition::ApplyAtLaunch();
+    // Direct race launch: the game's SkipFE globals from NFSMW_SKIPFE*, before any guest code runs.
+    game::skip_fe::ApplyAtLaunch();
 
     // Downloaded mod sets move in before the game indexes mods (mods/mods.h).
     mods::StartSession(GetUserPath());
