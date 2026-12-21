@@ -17,6 +17,13 @@ Ghidra project, not this reference.
   **`boot-to-race`** (worktree `D:\Rafael\Repositories\speedbreaker-boot-to-race`, tip
   `6dd5691`, one commit on `upstream/main` `35aba39` v0.2.8; only the boot-to-race code, tests and
   docs, no motion blur). It builds and `skip_fe_test` / `input_record_test` pass.
+- Installed build (2026-12-21 16:53): **`SpeedBreaker-boot.exe`** in the game folder (boot-to-race
+  code commit `3c3216a`, exe SHA-256 50225af2…), beside `SpeedBreaker.exe` (motion-blur-pr) and
+  `SpeedBreaker-debug.exe` (motion-blur-experiments). Boot-to-race batch files there (all: race
+  3.1.1, track 2000, 2 laps, car bmwm3gtre46, seed 0x12345678): `run_ai4_no_input.bat` (4 AI cars,
+  no player input: `NFSMW_SKIPFE_AI=3` + `NFSMW_SKIPFE_PLAYER_AI=1`), `record_input_solo.bat`
+  (1 player, no AI: `NFSMW_SKIPFE_AI=0` + `NFSMW_INPUT_RECORD` -> `race_input_solo.txt`) and
+  `play_input_solo.bat` (`NFSMW_SKIPFE_AI=0` + `NFSMW_INPUT_PLAY` <- `race_input_solo.txt`).
 - `motion-blur-experiments` (experiments, F9 view, debugging, docs) and `motion-blur-pr` (clean PR)
   do not carry any boot-to-race code. `mvd-diag` (worktree `speedbreaker-motion-blur-pr`) is the
   old all-in-one archive: the motion blur code there is behind the PR, so build boot-to-race from
