@@ -10,6 +10,21 @@ copied in the session files folder `nfsmw-reference/`); the paths below are rela
 `Speed/Indep/Src/`. These are the GameCube symbols; the Xbox 360 addresses would come from the
 Ghidra project, not this reference.
 
+## Where this work lives (2026-12-21 branch cleanup)
+
+- The boot-to-race experiments (SkipFE direct race launch, fixed `bRandom` seed, input record/playback,
+  per-step input update, `NFSMW_INPUT_TRACE`, `NFSMW_SKIPFE_PLAYER_AI`) are on their own branch
+  **`boot-to-race`** (worktree `D:\Rafael\Repositories\speedbreaker-boot-to-race`, tip
+  `6dd5691`, one commit on `upstream/main` `35aba39` v0.2.8; only the boot-to-race code, tests and
+  docs, no motion blur). It builds and `skip_fe_test` / `input_record_test` pass.
+- `motion-blur-experiments` (experiments, F9 view, debugging, docs) and `motion-blur-pr` (clean PR)
+  do not carry any boot-to-race code. `mvd-diag` (worktree `speedbreaker-motion-blur-pr`) is the
+  old all-in-one archive: the motion blur code there is behind the PR, so build boot-to-race from
+  the `boot-to-race` branch.
+- The notes below are the history of the experiments (addresses, findings, builds); the branch and
+  build names they cite are the `mvd-diag` builds of 2026-12-18..21 (see motion-blur.instructions.md
+  for the installed exes).
+
 ## The built-in path: `SkipFE` ("skip frontend")
 
 The game can boot straight into a fully parameterised race, skipping the frontend:
