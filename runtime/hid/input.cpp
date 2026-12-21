@@ -4,6 +4,8 @@
 #include "input.h"
 #include "input_sources.h"
 #include "key_map.h"
+#include "input_record.h"
+#include "input_step.h"
 #include "last_pad.h"
 #include "player_slots.h"
 #include "rumble_note.h"
@@ -39,12 +41,9 @@ namespace
     constexpr uint32_t ERROR_DEVICE_NOT_CONNECTED = 0x48F;
 #endif
 
-    struct Pad
-    {
-        uint16_t buttons = 0;
-        uint8_t leftTrigger = 0, rightTrigger = 0;
-        int16_t lx = 0, ly = 0, rx = 0, ry = 0;
-    };
+    // The pad's fields are hid/input_record.h's: the recorder writes them and
+    // playback returns them.
+    using Pad = hid::inputrecord::Pad;
 
     std::mutex s_mutex;
     Pad s_pad;                      // latest sample (devices only)
@@ -246,6 +245,17 @@ namespace
             return -1;
         const uint32_t stepper = PPC_LOAD_U32(0x82A2CB6C);
         return stepper ? double(PPC_LOAD_U32(stepper + 40)) : -1.0;
+    }
+
+    // The same as a whole number, for hid/input_record.h (-1: no world). While a recorded drive
+    // is recorded or played back, an input update the runtime injects after a step of a
+    // multi-step frame (hid/input_step.h) polls for the step after it, not the stepper's count.
+    int64_t WorldStepCount()
+    {
+        if (const int64_t polling = hid::inputstep::PollingStep(); polling >= 0)
+            return polling;
+        const double steps = WorldSteps();
+        return steps < 0 ? -1 : int64_t(steps);
     }
 
     int16_t ToShort(float v)
@@ -1264,6 +1274,7 @@ namespace hid
 
     void Shutdown()
     {
+        inputrecord::Shutdown();
         wheel::Shutdown();
         if (s_gamepad)
         {
@@ -1557,11 +1568,47 @@ namespace
     // s_mutex. `taps`: the buttons the script pressed.
     Pad CurrentPadLocked(uint16_t* taps = nullptr)
     {
+        // NFSMW_INPUT_TRACE=1 (hid/input_step.cpp's itrace): every poll of player 1's pad, with
+        // the step it is for.
+        static const bool trace = [] {
+            const char* v = std::getenv("NFSMW_INPUT_TRACE");
+            return v && v[0] == '1';
+        }();
+        const int64_t step = WorldStepCount();
+        const auto log = [&](const Pad& pad) {
+            static thread_local bool logged = false;
+            static thread_local int64_t lastStep = 0, lastPolling = 0;
+            static thread_local Pad lastPad{};
+            const int64_t polling = hid::inputstep::PollingStep();
+            if (trace && (!logged || step != lastStep || polling != lastPolling || !hid::inputrecord::Same(pad, lastPad)))
+            {
+                fprintf(stderr, "[input] ipoll step=%lld polling=%lld pad=%04X %u %u %d %d %d %d\n", (long long)step, (long long)polling,
+                    unsigned(pad.buttons), unsigned(pad.leftTrigger), unsigned(pad.rightTrigger), int(pad.lx), int(pad.ly), int(pad.rx),
+                    int(pad.ry));
+                logged = true;
+                lastStep = step;
+                lastPolling = polling;
+                lastPad = pad;
+            }
+            return pad;
+        };
+        // NFSMW_INPUT_PLAY: the recorded pad for this world step instead of
+        // the devices' (hid/input_record.h).
+        if (hid::inputrecord::Playing())
+        {
+            if (taps)
+                *taps = 0;
+            return log(hid::inputrecord::Read(step, Pad{}));
+        }
         Pad p = s_pad;
         const uint16_t pressed = s_scriptSuppressed ? 0 : ApplyScript(p);
         if (taps)
             *taps = pressed;
-        return p;
+        // NFSMW_INPUT_RECORD: the pad the game gets, written per world step
+        // when it changed (the script's taps included).
+        if (hid::inputrecord::Recording())
+            p = hid::inputrecord::Read(step, p);
+        return log(p);
     }
 
     // Keystrokes (XamInputGetKeystroke[Ex]): edges of buttons, triggers and
@@ -1616,7 +1663,7 @@ namespace
     uint32_t NextKeystroke(Keystroke* out)
     {
         std::lock_guard lock(s_mutex);
-        if (!(s_deviceConnected || !s_script.empty()))
+        if (!(s_deviceConnected || !s_script.empty() || hid::inputrecord::Playing()))
             return ERROR_DEVICE_NOT_CONNECTED;
         Pad p = CurrentPadLocked();
         int64_t now = guesttime::NowNs();
@@ -1670,7 +1717,7 @@ uint32_t XamInputGetCapabilities(uint32_t userIndex, uint32_t flags, XAMINPUT_CA
     else
     {
         std::lock_guard lock(s_mutex);
-        if ((userIndex != 0 && userIndex != 0xFF) || !(s_deviceConnected || scripted))
+        if ((userIndex != 0 && userIndex != 0xFF) || !(s_deviceConnected || scripted || hid::inputrecord::Playing()))
             return ERROR_DEVICE_NOT_CONNECTED;
     }
     memset(caps, 0, sizeof(*caps));
@@ -1712,16 +1759,26 @@ uint32_t XamInputGetState(uint32_t userIndex, uint32_t flags, XAMINPUT_STATE* st
     else
     {
         std::lock_guard lock(s_mutex);
-        if ((userIndex != 0 && userIndex != 0xFF) || !(s_deviceConnected || !s_script.empty()))
+        const bool playing = hid::inputrecord::Playing();
+        if ((userIndex != 0 && userIndex != 0xFF) || !(s_deviceConnected || !s_script.empty() || playing))
             return ERROR_DEVICE_NOT_CONNECTED;
         uint16_t taps = 0;
         p = CurrentPadLocked(&taps);
-        // Which of this state is the keyboard's or a wheel's, as of this
-        // read (the game reads a map's values from it on this thread:
-        // game/controller_split.h); the script's taps are the controller's.
-        t_readSources = s_sources;
-        if (!t_readSources.wheel)
-            t_readSources.padButtons |= taps;
+        if (playing)
+        {
+            // A played-back pad is the controller's own (no keyboard or wheel held it).
+            t_readSources = {};
+            t_readSources.padButtons = p.buttons;
+        }
+        else
+        {
+            // Which of this state is the keyboard's or a wheel's, as of this
+            // read (the game reads a map's values from it on this thread:
+            // game/controller_split.h); the script's taps are the controller's.
+            t_readSources = s_sources;
+            if (!t_readSources.wheel)
+                t_readSources.padButtons |= taps;
+        }
         static Pad last;
         if (memcmp(&p, &last, sizeof(p)) != 0)
         {
@@ -1754,7 +1811,7 @@ uint32_t XamInputSetState(uint32_t userIndex, uint32_t flags, XAMINPUT_VIBRATION
         ou.rumbleDirty = true;
         return ERROR_SUCCESS;
     }
-    if ((userIndex != 0 && userIndex != 0xFF) || !(s_deviceConnected || !s_script.empty()))
+    if ((userIndex != 0 && userIndex != 0xFF) || !(s_deviceConnected || !s_script.empty() || hid::inputrecord::Playing()))
         return ERROR_DEVICE_NOT_CONNECTED;
     s_rumbleLow = ByteSwap(vibration->wLeftMotorSpeed);
     s_rumbleHigh = ByteSwap(vibration->wRightMotorSpeed);

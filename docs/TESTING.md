@@ -93,3 +93,91 @@ beta `[build] SpeedBreaker v<version> Windows beta <date> (<commit>): built
 ...`, also shown at the bottom of Settings > Advanced), whether this version
 is new since the last run (`[version] updated from v<a> to v<b>`, or `first
 run`), and describe the machine (`[system] ...`).
+
+## Booting straight into a race (developers)
+
+For repeatable comparisons (motion blur A/B tests and the like), a run can skip the frontend and
+boot into a race through the game's own developer **SkipFE** path. It is off unless the environment
+variable `NFSMW_SKIPFE=1` is set; the log then starts with a `[skipfe] direct race launch on: ...`
+line naming the values written before the game's first frame.
+
+- `NFSMW_SKIPFE_RACE`: the race to run, by its id from the game's race list (an event id such as
+  `16.2.1` or `3.1.1`, at most 15 characters). Without it no race is built: the game loads the
+  city in free roam instead.
+- `NFSMW_SKIPFE_TRACK`: the game's track number (default `2000`, the disc's own value)
+- `NFSMW_SKIPFE_LAPS`: laps in the race (default `2`)
+- `NFSMW_SKIPFE_AI`: AI opponents (default `0`)
+- `NFSMW_SKIPFE_CAR`: a car key from the game's car list, e.g. `bmwm3gtre46` (default the disc's own)
+- `NFSMW_SKIPFE_SEED`: what the game's random-number generator is seeded with instead of the clock
+  (decimal, or `0x` hex; default `0x12345678`), so that opponent cars and AI choices are the same
+  on every run. Change it to get a different (still repeatable) set of opponents.
+- `NFSMW_SKIPFE_PLAYER_AI=1`: the player's car is driven by the game's own AI driver instead of
+  the pad (the game's `AIVehicleHuman` AI-control switch), so with `NFSMW_SKIPFE_AI=3` the race
+  is four AI cars; nothing reads the controller. The switch is flipped once the race world has
+  run `NFSMW_SKIPFE_PLAYER_AI_STEP` steps (default `630`, about 10 s in, just after the staged
+  start). The log gets `[skipfe] player car handed to the game's AI driver at world step N`.
+
+Unset variables keep the disc's default; a value that isn't an integer is ignored. On Windows, in
+`cmd`:
+
+```bat
+set NFSMW_SKIPFE=1
+set NFSMW_SKIPFE_RACE=3.1.1
+set NFSMW_SKIPFE_LAPS=2
+set NFSMW_SKIPFE_AI=3
+set NFSMW_SKIPFE_CAR=bmwm3gtre46
+set NFSMW_SKIPFE_SEED=0x12345678
+"C:\Program Files\Need for Speed Most Wanted Speedbreaker\SpeedBreaker.exe"
+```
+
+On Linux and SteamOS, prefix the launch: `NFSMW_SKIPFE=1 NFSMW_SKIPFE_RACE=3.1.1 %command%` (Steam
+shortcut launch options).
+
+### Recording and replaying a drive (developers)
+
+Player 1's controller input can be recorded to a file and played back on a later run, so a race
+is driven the same way every time (with `NFSMW_SKIPFE_SEED`, even the AI gets the same input on the
+same simulation step).
+
+- `NFSMW_INPUT_RECORD=<file>`: while you drive, the pad the game reads (buttons, triggers, sticks,
+  after the deadzones, the keyboard and `NFSMW_INPUT_SCRIPT`) is written to `<file>` whenever it
+  changes, each line tagged with the world's simulation step count (the 60 Hz step; a load starts it
+  over). The log says `[input] NFSMW_INPUT_RECORD: ...` and at exit `[input] recording to ...: N
+  changes`.
+- `NFSMW_INPUT_PLAY=<file>`: on a later run, the game gets the recorded pad for the current
+  simulation step instead of the live pad (keyboard, gamepad and `NFSMW_INPUT_SCRIPT` are ignored
+  while it plays). The log says `[input] NFSMW_INPUT_PLAY: N recorded changes in M world(s) ...`.
+  Playback wins if both variables are set.
+
+While recording or playing back, the game's input update runs once per simulation step instead of
+once a frame (`hid/input_step.h`). The 360 polls the pad in its input update at the start of a
+frame (`sub_823A2F90`), before the world stepper runs the frame's steps: a frame that runs two or
+more steps (a hitch, or Frame Rate 30, which normally runs two steps a frame) runs them all on the
+one sample. The runtime runs that input update again after every step that another step follows in
+the same frame, polling for the next step, so the pad tagged with step S is the pad step S runs
+with, whatever the frame rate or a hitch: recording and playback do not desync when frame pacing
+changes, and the game keeps its normal pacing (no steps are dropped).
+
+The file is text, one line per change, a line holding until the next one:
+
+```text
+# SpeedBreaker input recording v1
+<world step> <buttons, hex> <LT> <RT> <LX> <LY> <RX> <RY>
+```
+
+The step being below the previous line's is a new world (the stepper restarted), and playback
+follows the same restarts; before a segment's first line the pad is neutral. Only player 1 (XInput
+user 0) is recorded. To record, set `NFSMW_INPUT_RECORD` with the `NFSMW_SKIPFE_*` variables, start
+the race, drive it through, and quit; to replay, set `NFSMW_INPUT_PLAY` to that file with the same
+`NFSMW_SKIPFE_*` (and `NFSMW_SKIPFE_SEED`) values instead.
+
+`NFSMW_INPUT_TRACE=1` (a diagnostic, for a replay that still does not match its recording) writes
+to the log: `[input] itrace f|i|s` with the frame, world step and the game's random-number states
+(bRandom, SimRandom) at the start of each frame's input update (`f`), inside an injected step
+update (`i`) and after each step's tasks (`s`); and `[input] ipoll` with the pad each poll
+returned and the step it was for. Comparing a recording's log with its playback's shows whether
+the pads matched, whether the per-step updates ran, and the first step at which the random
+streams part (within the step, or between steps in the frame's other services). Each `f` and `s`
+line is followed by an `[input] itrace v` line with every listed vehicle's world id, position and
+third axis row (raw hex floats, from its body matrix), so the two runs can be compared to the
+step the simulation itself parts.
