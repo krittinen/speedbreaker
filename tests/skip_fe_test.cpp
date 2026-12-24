@@ -33,9 +33,14 @@ namespace
         SetEnv("NFSMW_SKIPFE_TRACK", nullptr);
         SetEnv("NFSMW_SKIPFE_LAPS", nullptr);
         SetEnv("NFSMW_SKIPFE_AI", nullptr);
+        SetEnv("NFSMW_SKIPFE_TRAFFIC", nullptr);
+        SetEnv("NFSMW_SKIPFE_DIFFICULTY", nullptr);
+        SetEnv("NFSMW_SKIPFE_COPS", nullptr);
+        SetEnv("NFSMW_SKIPFE_HEAT", nullptr);
         SetEnv("NFSMW_SKIPFE_CAR", nullptr);
         SetEnv("NFSMW_SKIPFE_RACE", nullptr);
         SetEnv("NFSMW_SKIPFE_SEED", nullptr);
+        SetEnv("NFSMW_BENCHMARK_MODE", nullptr);
     }
 }
 
@@ -131,6 +136,118 @@ int main()
     CHECK(FromEnvironment().seed == kDefaultSeed, "negative keeps the default");
     SetEnv("NFSMW_SKIPFE_SEED", "12z");
     CHECK(FromEnvironment().seed == kDefaultSeed, "trailing junk keeps the default");
+    ClearEnv();
+
+    // Traffic and difficulty: the other two globals the 360 SkipFE race builder reads.
+    ClearEnv();
+    SetEnv("NFSMW_SKIPFE", "1");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(l.trafficDensity == 0 && l.difficulty == 0, "no traffic, easy by default: %d, %d", l.trafficDensity, l.difficulty);
+    }
+    SetEnv("NFSMW_SKIPFE_TRAFFIC", "35");
+    SetEnv("NFSMW_SKIPFE_DIFFICULTY", "2");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(l.trafficDensity == 35, "traffic %d", l.trafficDensity);
+        CHECK(l.difficulty == 2, "difficulty %d", l.difficulty);
+    }
+    SetEnv("NFSMW_SKIPFE_TRAFFIC", "100");
+    SetEnv("NFSMW_SKIPFE_DIFFICULTY", "1");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(l.trafficDensity == 100, "traffic 100%%: %d", l.trafficDensity);
+        CHECK(l.difficulty == 1, "medium %d", l.difficulty);
+    }
+    // Out of range values are clamped; a value that isn't an integer is ignored.
+    SetEnv("NFSMW_SKIPFE_TRAFFIC", "250");
+    SetEnv("NFSMW_SKIPFE_DIFFICULTY", "9");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(l.trafficDensity == 100, "traffic clamped to 100, got %d", l.trafficDensity);
+        CHECK(l.difficulty == 2, "difficulty clamped to 2, got %d", l.difficulty);
+    }
+    SetEnv("NFSMW_SKIPFE_TRAFFIC", "-4");
+    SetEnv("NFSMW_SKIPFE_DIFFICULTY", "-1");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(l.trafficDensity == 0, "traffic clamped to 0, got %d", l.trafficDensity);
+        CHECK(l.difficulty == 0, "difficulty clamped to 0, got %d", l.difficulty);
+    }
+    SetEnv("NFSMW_SKIPFE_TRAFFIC", "40x");
+    SetEnv("NFSMW_SKIPFE_DIFFICULTY", "");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(l.trafficDensity == 0 && l.difficulty == 0, "bad values keep the defaults: %d, %d", l.trafficDensity, l.difficulty);
+    }
+    // Parameters alone don't turn a direct launch on; with it off they don't apply.
+    ClearEnv();
+    SetEnv("NFSMW_SKIPFE_TRAFFIC", "40");
+    SetEnv("NFSMW_SKIPFE_DIFFICULTY", "2");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(!l.enabled, "traffic and difficulty alone don't enable");
+        CHECK(l.trafficDensity == 0 && l.difficulty == 0, "off keeps the defaults: %d, %d", l.trafficDensity, l.difficulty);
+    }
+    ClearEnv();
+
+    // Cops and heat: off and heat 1 by default; NFSMW_SKIPFE_COPS turns cops on, NFSMW_SKIPFE_HEAT sets the heat level.
+    ClearEnv();
+    SetEnv("NFSMW_SKIPFE", "1");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(!l.copsEnabled, "cops off by default");
+        CHECK(l.heatLevel == 1, "heat %d", l.heatLevel);
+    }
+    SetEnv("NFSMW_SKIPFE_COPS", "1");
+    SetEnv("NFSMW_SKIPFE_HEAT", "3");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(l.copsEnabled, "NFSMW_SKIPFE_COPS=1 enables");
+        CHECK(l.heatLevel == 3, "heat %d", l.heatLevel);
+    }
+    SetEnv("NFSMW_SKIPFE_HEAT", "7");
+    CHECK(FromEnvironment().heatLevel == 7, "heat 7 (the Black Edition challenge's heat)");
+    SetEnv("NFSMW_SKIPFE_HEAT", "9");
+    CHECK(FromEnvironment().heatLevel == 7, "heat clamped to 7, got %d", FromEnvironment().heatLevel);
+    SetEnv("NFSMW_SKIPFE_HEAT", "0");
+    CHECK(FromEnvironment().heatLevel == 1, "heat clamped to 1, got %d", FromEnvironment().heatLevel);
+    SetEnv("NFSMW_SKIPFE_HEAT", "-2");
+    CHECK(FromEnvironment().heatLevel == 1, "negative heat clamped to 1, got %d", FromEnvironment().heatLevel);
+    SetEnv("NFSMW_SKIPFE_HEAT", "hot");
+    CHECK(FromEnvironment().heatLevel == 1, "bad heat keeps the default, got %d", FromEnvironment().heatLevel);
+    SetEnv("NFSMW_SKIPFE_COPS", "0");
+    CHECK(!FromEnvironment().copsEnabled, "NFSMW_SKIPFE_COPS=0 is off");
+    SetEnv("NFSMW_SKIPFE_COPS", "");
+    CHECK(!FromEnvironment().copsEnabled, "empty NFSMW_SKIPFE_COPS is off");
+    // Parameters alone don't turn a direct launch on; with it off they don't apply.
+    ClearEnv();
+    SetEnv("NFSMW_SKIPFE_COPS", "1");
+    SetEnv("NFSMW_SKIPFE_HEAT", "5");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(!l.enabled, "cops and heat alone don't enable");
+        CHECK(!l.copsEnabled && l.heatLevel == 1, "off keeps the defaults: %d, %d", l.copsEnabled, l.heatLevel);
+    }
+    ClearEnv();
+
+    // Benchmark mode: off by default; NFSMW_BENCHMARK_MODE turns it on, only with NFSMW_SKIPFE on.
+    ClearEnv();
+    SetEnv("NFSMW_SKIPFE", "1");
+    CHECK(!FromEnvironment().benchmarkMode, "benchmark mode off by default");
+    SetEnv("NFSMW_BENCHMARK_MODE", "1");
+    CHECK(FromEnvironment().benchmarkMode, "NFSMW_BENCHMARK_MODE=1 enables");
+    SetEnv("NFSMW_BENCHMARK_MODE", "0");
+    CHECK(!FromEnvironment().benchmarkMode, "NFSMW_BENCHMARK_MODE=0 is off");
+    SetEnv("NFSMW_BENCHMARK_MODE", "");
+    CHECK(!FromEnvironment().benchmarkMode, "empty NFSMW_BENCHMARK_MODE is off");
+    ClearEnv();
+    SetEnv("NFSMW_BENCHMARK_MODE", "1");
+    {
+        const Launch l = FromEnvironment();
+        CHECK(!l.enabled, "benchmark mode alone doesn't enable SkipFE");
+        CHECK(!l.benchmarkMode, "benchmark mode is off without NFSMW_SKIPFE");
+    }
     ClearEnv();
 
     // bSetRandomSeed's step (bRandom(1) on the seed value), as sub_823AF308 does it.
