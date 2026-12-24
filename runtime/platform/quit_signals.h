@@ -99,11 +99,21 @@ namespace quitsignals
         return detail::g_requested.load(std::memory_order_relaxed);
     }
 
+    // A quit the runtime asks for itself, not a signal: NFSMW_BENCHMARK_MODE's race-end exit
+    // (game/skip_fe.cpp). The same clean path as a signal's; the first request is kept.
+    inline constexpr int kRuntimeRequest = 0x7FFF0001;
+    inline void Request()
+    {
+        int none = 0;
+        detail::g_requested.compare_exchange_strong(none, kRuntimeRequest, std::memory_order_relaxed);
+    }
+
     // For the log line.
     inline const char* Name(int sig)
     {
         switch (sig)
         {
+        case kRuntimeRequest: return "benchmark mode (race finished)";
         case SIGTERM: return "SIGTERM";
         case SIGINT: return "SIGINT";
 #ifdef _WIN32

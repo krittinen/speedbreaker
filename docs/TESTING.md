@@ -107,6 +107,18 @@ line naming the values written before the game's first frame.
 - `NFSMW_SKIPFE_TRACK`: the game's track number (default `2000`, the disc's own value)
 - `NFSMW_SKIPFE_LAPS`: laps in the race (default `2`)
 - `NFSMW_SKIPFE_AI`: AI opponents (default `0`)
+- `NFSMW_SKIPFE_TRAFFIC`: the race's traffic, in percent `0`-`100` (clamped; default `0`, no
+  traffic). The game's own quick-race presets use 10 (light), 30 (medium) and 50 (heavy).
+- `NFSMW_SKIPFE_DIFFICULTY`: the opponent AI level: `0` easy, `1` medium, `2` hard (clamped;
+  default `0`). The game's race builder turns it into its `DifficultyLevel` attribute: 33, 66, 100.
+- `NFSMW_SKIPFE_COPS=1`: the race has cops. The game's own SkipFE race builder always turns cops
+  off; with this the runtime does to the SkipFE race what the normal Quick Race path does for a
+  race with cops on (`CopsInRace`, the race's heat level and `ForceHeatLevel`) and re-enables the
+  cop manager. The log gets `[skipfe] cops on, heat N: ...`.
+- `NFSMW_SKIPFE_HEAT`: the base heat level with cops, `1`-`7` (clamped; default `1`). `7` is the
+  heat of the Black Edition challenge (event `19.9.70`), whose police are supercharged Rhino SUVs.
+  The pursuit's base heat is set to it and its ceiling raised to at least it (heat 1-5 keeps the
+  normal 5 ceiling), so heat 7 stays 7 instead of dropping to 5.
 - `NFSMW_SKIPFE_CAR`: a car key from the game's car list, e.g. `bmwm3gtre46` (default the disc's own)
 - `NFSMW_SKIPFE_SEED`: what the game's random-number generator is seeded with instead of the clock
   (decimal, or `0x` hex; default `0x12345678`), so that opponent cars and AI choices are the same
@@ -116,6 +128,21 @@ line naming the values written before the game's first frame.
   is four AI cars; nothing reads the controller. The switch is flipped once the race world has
   run `NFSMW_SKIPFE_PLAYER_AI_STEP` steps (default `630`, about 10 s in, just after the staged
   start). The log gets `[skipfe] player car handed to the game's AI driver at world step N`.
+- `NFSMW_BENCHMARK_MODE=1`: quits the game 5 seconds after the player's racer finishes the race
+  (for unattended benchmark runs: run with `NFSMW_SKIPFE=1 ... NFSMW_BENCHMARK_MODE=1`, the
+  process exits with code 0 through the normal window-close path; the 5 s delay leaves the race
+  over screen up first). It only applies while SkipFE is on (`NFSMW_SKIPFE` set); the log gets
+  `[skipfe] NFSMW_BENCHMARK_MODE: the player finished the race, quitting in 5 s`, then
+  `[skipfe] NFSMW_BENCHMARK_MODE: 5 s after the finish, quitting` and the normal `window closed`
+  shutdown lines. Hook: `GRacerInfo::FinishRace` (`sub_82335150`), which the race's
+  `NotifyRaceFinished` and the internal finish path both call; only the player's `GRacerInfo`
+  (`GRaceStatus::fObj + 0x20`) triggers it, not AI racers.
+
+The race ids and their track names are listed in [TRACK_IDS.md](TRACK_IDS.md): `NFSMW_SKIPFE_RACE`
+is a race event id such as `3.1.1` (Omega & Industries) or `14.2.3` (Rockridge & Union), and
+`NFSMW_SKIPFE_TRACK` is a TrackInfo number — `2000` (Most Wanted World) is the only map whose
+region data is on the disc. Each event's track map image (the city with the route in white) is
+in `docs/track_maps/<event id>.png`, extracted as described in [TRACK_IDS.md](TRACK_IDS.md).
 
 Unset variables keep the disc's default; a value that isn't an integer is ignored. On Windows, in
 `cmd`:
