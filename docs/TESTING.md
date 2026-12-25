@@ -208,3 +208,28 @@ streams part (within the step, or between steps in the frame's other services). 
 line is followed by an `[input] itrace v` line with every listed vehicle's world id, position and
 third axis row (raw hex floats, from its body matrix), so the two runs can be compared to the
 step the simulation itself parts.
+
+## JFA object motion blur and the A/B switch (developers)
+
+This branch carries the JFA (jump-flood) object motion blur: the per-object blur reads a
+640x360 dilation map of the picture's object velocities (a compute pass before the combine draw;
+trail reach 1.0 picture intervals, sideways cone 0.3, capped at 40 picture pixels, 5 flood
+passes). A non-object pixel a covering object's trail reaches takes the object's colour along its
+motion, and object pixels blend the static background behind them over their own gather (faked
+transparency, 0.5).
+
+`NFSMW_MV_JFA=0` disables it for A/B runs: the per-object blur then draws the shader variant it
+had before the JFA work (the same SPIR-V and pipeline, binding 31 only) and no dilation pass is
+recorded, so a timed run with the variable set costs the same as a pre-JFA build. The log prints
+one line at the first combine draw: `[jfa] object motion blur: on` (default) or `... off
+(NFSMW_MV_JFA=0 disables the JFA dilation for A/B runs)`. With the boot-to-race variables a
+fixed, repeatable run is e.g. (cmd):
+
+```bat
+set NFSMW_SKIPFE=1
+set NFSMW_SKIPFE_RACE=3.1.1
+set NFSMW_SKIPFE_TRACK=2000
+set NFSMW_SKIPFE_LAPS=2
+set NFSMW_BENCHMARK_MODE=1
+set NFSMW_MV_JFA=0
+```
