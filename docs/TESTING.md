@@ -208,3 +208,35 @@ streams part (within the step, or between steps in the frame's other services). 
 line is followed by an `[input] itrace v` line with every listed vehicle's world id, position and
 third axis row (raw hex floats, from its body matrix), so the two runs can be compared to the
 step the simulation itself parts.
+
+### Measuring the GPU cost of the motion blur (developers)
+
+`NFSMW_MV_GPU_TIME=1` prints a `[mvtime]` line every 120 frames with the GPU time, per frame, of
+the motion blur's own work on the picture just rendered:
+
+- **blur shader (race combine)** — the render pass that draws the race picture's combine
+  (`ps_d52a5eb6`): on this branch that is the game's original motion blur shader, unpatched (the
+  branch has no Motion Blur setting, per-object blur or JFA dilation), so its time is the whole
+  combine shader;
+- **world passes** — the render passes drawing the world (the scene's depth surface): the
+  scene's rendering time in the same window, to compare frames with (this branch writes no
+  velocity target, so there is no vector cost to subtract);
+- **GPU executing** — the whole frame's GPU execution time from the renderer's timestamps.
+
+Each line names the mode in force, always `original` on this branch. The timestamps are read a
+picture or two later without waiting for the GPU (nothing is flushed), so the measurement leaves
+frame pacing as it is; `pictures not read in time` should stay 0 (a picture whose reads are not
+ready after four swaps is dropped and counted). The tool forces the renderer's GPU timestamps on
+(`NFSMW_GPU_TIMING=1` is implied) and rotates the pass profiler's pairs through four halves of
+its query pool (4 x 1024 queries); `NFSMW_PASS_PROFILE` is unchanged when the tool is off
+(512 queries). Run a race (for example the `NFSMW_SKIPFE` + `NFSMW_BENCHMARK_MODE=1` run above)
+with `NFSMW_MV_GPU_TIME=1` and read the `[mvtime]` lines of `last-run.log`:
+
+```text
+[mvtime] frame 3600, 120 frames: motion blur original | blur shader (race combine) 315.4 us/frame in 1.00 passes/frame | world passes 2837.9 us/frame in 7.72 passes/frame | GPU executing 10.92 ms/frame
+```
+
+`[mvtime]`'s `GPU executing` and the `[perf]` line's `executing` give the whole-frame figure for
+the same windows. The `motion-blur-JFA-benchmark` branch's version of the tool breaks the line
+further into shot combine, JFA dilation and velocity clear; this branch's line has only the
+fields above (no Motion Blur setting, per-object blur or JFA here).

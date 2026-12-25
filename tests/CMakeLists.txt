@@ -86,6 +86,10 @@ sb_test(split_views_test ARGS ${RT}/gpu/renderer.cpp)
 # the whole target's at every internal resolution; renderer.cpp is read to check
 # BeginPass and ClearRect use the rules.
 sb_test(pass_area_test ARGS ${RT}/gpu/renderer.cpp)
+# NFSMW_MV_GPU_TIME=1: the motion blur's GPU time per 120-frame [mvtime] window (the race combine
+# pass, the world passes, the frame) from four rotating halves of the pass profiler's pool, read
+# without flushing; renderer.cpp is read to check the tool has only this branch's categories.
+sb_test(mv_gpu_time_test ARGS ${RT}/gpu/renderer.cpp)
 # The car's environment cube with the samples the game asks for
 # (gpu/cube_aa.h, header only; NFSMW_CUBE_AA, issue #89's rear-view mirror):
 # its target's size, the occlusion weight, the pixels each mode shades;
