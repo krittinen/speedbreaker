@@ -871,12 +871,52 @@ namespace gpu::renderer
         // writes ("Disabling LRZ write for the rest of the RP because 'Depth
         // write + blending'").
         struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0;
-            int32_t lrzAlways = -1, lrzBlend = -1; };
+            int32_t lrzAlways = -1, lrzBlend = -1; uint8_t cat = 0; };
         struct GapCounters { uint64_t resolves = 0, uploads = 0, submits = 0, shadowBytes = 0; } s_gapLast;
         std::vector<PassInfo> s_passInfos;
         bool s_profiling = false;
         uint32_t s_passQueryNext = 0;
         std::atomic<uint64_t> s_gpuExecNs{ 0 };
+
+        // NFSMW_MV_GPU_TIME=1 (benchmark branch): the GPU time the motion blur costs, per frame,
+        // printed every 120 frames in a [mvtime] line. Pass timestamps (the pass profiler's pool,
+        // every frame) are summed for the passes that run the motion blur shader (the race
+        // combine, ps_d52a5eb6, and the cutscene shot combine) and for the world's passes (the
+        // scene depth target: in Per-object mode the vehicles' and props' draws there also write
+        // the object velocity target, so its time across the Motion Blur settings is the motion
+        // vectors' cost). Timestamp pairs written around the JFA velocity dilation's compute
+        // dispatches and around the velocity target's clear add those. A frame's results are read
+        // a picture or two later (its submission has to have finished), from four rotating halves
+        // of the pool; a read not ready yet is retried, then dropped and counted.
+        const bool s_mvTime = [] { const char* v = std::getenv("NFSMW_MV_GPU_TIME"); return v && v[0] && v[0] != '0'; }();
+        enum : uint8_t { kMvPassOther = 0, kMvPassCombine = 1, kMvPassShot = 2, kMvPassScene = 3 };
+        constexpr uint32_t kMvHalves = 4;             // pool: 4 x 1024 queries with s_mvTime
+        constexpr uint32_t kMvHalfQueries = 1024;     // a half: pass pairs from its base, the extras at the end
+        constexpr uint32_t kMvPassQueries = 1008;     // pass pairs (504 passes between two swaps at most)
+        constexpr uint32_t kMvJfaBase = 1008;         // 1008..1015: up to 4 JFA pairs
+        constexpr uint32_t kMvClearBase = 1016;       // 1016..1023: up to 4 velocity clear pairs
+        constexpr uint32_t kMvExtraSlots = 4;
+        uint32_t s_passQueryLimit = 512;              // pass pairs stay below this query index
+        uint32_t s_mvArmedHalf = 0;                   // the half the picture being recorded writes
+        uint32_t s_mvJfaUsed = 0, s_mvClearUsed = 0;  // extra pairs used by it
+        struct MvPendingFrame
+        {
+            bool valid = false;
+            uint32_t half = 0, jfaUsed = 0, clearUsed = 0;
+            std::vector<std::pair<uint32_t, uint8_t>> passes;  // (query index, category)
+        };
+        MvPendingFrame s_mvPending[kMvHalves];
+        struct MvTimeTotals
+        {
+            uint64_t attempts = 0, frames = 0, dropped = 0;
+            uint64_t combineUs = 0, combinePasses = 0;
+            uint64_t shotUs = 0, shotPasses = 0;
+            uint64_t sceneUs = 0, scenePasses = 0;
+            uint64_t jfaUs = 0, jfaRuns = 0;
+            uint64_t clearUs = 0, clearRuns = 0;
+        } s_mvTotals;
+        uint64_t s_mvLastGpuExecNs = 0;
+        bool s_mvGpuInit = false;
         std::chrono::steady_clock::time_point s_lastCompletion;
         VkCommandPool s_commandPool = VK_NULL_HANDLE;
         Submission s_submissions[kSlots];
@@ -4632,7 +4672,7 @@ vec4 sbVehicleInfo(uint i)
                 st.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
                 ri.pStencilAttachment = &st;
             }
-            if (s_profiling && s_passQueryNext + 2 <= 512)
+            if (s_profiling && s_passQueryNext + 2 <= s_passQueryLimit)
             {
                 char desc[256];
                 int n = snprintf(desc, sizeof(desc), "area %ux%u@%d,%d", s_passArea.extent.width, s_passArea.extent.height,
@@ -4662,8 +4702,15 @@ vec4 sbVehicleInfo(uint i)
                 vkCmdResetQueryPool(s_cmd, s_passQueries, s_passQueryNext, 2);
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_passQueries, s_passQueryNext);
                 GapCounters now{ s_stats.resolves, s_stats.uploads, s_stats.submits, writewatch::GetGuardStats().uploadBytes };
+                // NFSMW_MV_GPU_TIME: the world's passes, as Draw's scene-surface test has them (the
+                // scene depth target under the main colour target); a combine draw in the pass
+                // overrides it with kMvPassCombine / kMvPassShot in Draw.
+                const bool scenePass = depth && depth->pitch == 1280 &&
+                    (depth->base == 1024 || depth->base == 1312 || depth->base == 1328) &&
+                    (!color[0] || (!color[0]->depth && color[0]->base == 0 && color[0]->pitch == depth->pitch));
                 s_passInfos.push_back({ std::string(desc) + clears, 0, s_slot, s_passQueryNext, uint32_t(now.resolves - s_gapLast.resolves),
-                    uint32_t(now.uploads - s_gapLast.uploads), uint32_t(now.submits - s_gapLast.submits), (now.shadowBytes - s_gapLast.shadowBytes) / 1024 });
+                    uint32_t(now.uploads - s_gapLast.uploads), uint32_t(now.submits - s_gapLast.submits), (now.shadowBytes - s_gapLast.shadowBytes) / 1024,
+                    -1, -1, uint8_t(scenePass ? kMvPassScene : kMvPassOther) });
                 s_gapLast = now;
                 s_passQueryNext += 2;
             }
@@ -8170,12 +8217,23 @@ void main()
                 s_velocityClearedPicture = picture;
                 EndPass();
                 Begin();
+                // NFSMW_MV_GPU_TIME: the clear's own GPU time (a pair at the end of the armed half).
+                const uint32_t mvQuery = s_profiling && s_mvTime && s_passQueries && s_mvClearUsed < kMvExtraSlots
+                    ? s_mvArmedHalf * kMvHalfQueries + kMvClearBase + s_mvClearUsed * 2 : UINT32_MAX;
+                if (mvQuery != UINT32_MAX)
+                {
+                    s_mvClearUsed++;
+                    vkCmdResetQueryPool(s_cmd, s_passQueries, mvQuery, 2);
+                    vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_passQueries, mvQuery);
+                }
                 StepBegin(gpu::markers::Kind::Clear, "object velocity target cleared for picture %llu", (unsigned long long)picture);
                 VkClearColorValue none{};
                 none.float32[0] = 1000.0f;
                 VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
                 vkCmdClearColorImage(s_cmd, rt->image.image, VK_IMAGE_LAYOUT_GENERAL, &none, 1, &range);
                 FullBarrier();
+                if (mvQuery != UINT32_MAX)
+                    vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_passQueries, mvQuery + 1);
             }
             return rt;
         }
@@ -12096,13 +12154,16 @@ void main()
             // HFR (game/hfr.h) needs the GPU's execution time for its load
             // check: the busy time (submit to seen done) counts the queue's
             // waits too, and read 9-12 ms a frame where execution took 5-8.
-            if (const char* v = std::getenv("NFSMW_GPU_TIMING"); (v && v[0] == '1') || (!(v && v[0] == '0') && hfr::Enabled()))
+            if (const char* v = std::getenv("NFSMW_GPU_TIMING"); s_mvTime || (v && v[0] == '1') || (!(v && v[0] == '0') && hfr::Enabled()))
                 if (vkCreateQueryPool(s_dev, &qpci, nullptr, &s_timestamps) != VK_SUCCESS)
                     s_timestamps = VK_NULL_HANDLE;
-            if (s_profileFrame >= 0)
+            if (s_profileFrame >= 0 || s_mvTime)
             {
-                qpci.queryCount = 512;
+                // NFSMW_MV_GPU_TIME rotates the pass profiler's pairs through four halves of the pool.
+                qpci.queryCount = s_mvTime ? kMvHalves * kMvHalfQueries : 512;
                 Check(vkCreateQueryPool(s_dev, &qpci, nullptr, &s_passQueries), "pass query pool");
+                if (s_mvTime)
+                    s_passQueryLimit = kMvHalfQueries;
             }
         }
         // NFSMW_OCCLUSION=1: a pool of occlusion queries per slot, so a reset
@@ -12799,6 +12860,15 @@ void main()
         push.reach = kJfaReach;
         push.perp = kJfaPerp;
         push.maxTrail = kJfaMaxTrail;
+        // NFSMW_MV_GPU_TIME: the dispatches' GPU time (a pair at the end of the armed half).
+        const uint32_t mvQuery = s_profiling && s_mvTime && s_passQueries && s_mvJfaUsed < kMvExtraSlots
+            ? s_mvArmedHalf * kMvHalfQueries + kMvJfaBase + s_mvJfaUsed * 2 : UINT32_MAX;
+        if (mvQuery != UINT32_MAX)
+        {
+            s_mvJfaUsed++;
+            vkCmdResetQueryPool(s_cmd, s_passQueries, mvQuery, 2);
+            vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_passQueries, mvQuery);
+        }
         StepBegin(gpu::markers::Kind::Compute, "JFA velocity dilation: picture %llu (%ux%u, %u passes)", (unsigned long long)picture, w, h,
             s_dilation.passes);
         push.mode = 0;
@@ -12820,6 +12890,8 @@ void main()
         push.step = 0;
         dispatch(push, s_dilation.buffer[src], s_dilation.buffer[dst], s_dilation.output);
         FullBarrier();
+        if (mvQuery != UINT32_MAX)
+            vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_passQueries, mvQuery + 1);
     }
 
     void Draw(uint32_t initiatorValue, uint32_t dmaBase, uint32_t dmaSizeValue)
@@ -14145,6 +14217,12 @@ void main()
         if (s_profiling && !s_passInfos.empty())
         {
             PassInfo& pi = s_passInfos.back();
+            // NFSMW_MV_GPU_TIME: the pass that draws the picture's combine (the motion blur shader,
+            // ps_d52a5eb6, patched by the Motion Blur setting) or the cutscene shot's combine.
+            if (s_ps->hash == gpu::bloom::kShotCombinePs)
+                pi.cat = kMvPassShot;
+            else if (FindShaderOverride(s_ps->hash))
+                pi.cat = kMvPassCombine;
             // (PassInfo's lrz fields, from this draw's pipeline key.)
             if (key.depthFormat)
             {
@@ -15941,6 +16019,89 @@ void main()
         }
     }
 
+    // NFSMW_MV_GPU_TIME: reads one pending picture's timestamps without waiting. A picture whose
+    // reads are not ready yet stays pending (retried on the next swap); once read, its times are
+    // added to the window's totals. False: not ready, nothing added.
+    bool MvTimeHarvest(MvPendingFrame& f)
+    {
+        auto read = [&](uint32_t query, uint64_t& us) -> bool {
+            uint64_t ts[2] = {};
+            if (vkGetQueryPoolResults(s_dev, s_passQueries, query, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) != VK_SUCCESS)
+                return false;
+            us = ts[1] > ts[0] ? uint64_t(double(ts[1] - ts[0]) * s_timestampPeriod / 1000.0) : 0;
+            return true;
+        };
+        uint64_t combineUs = 0, combineN = 0, shotUs = 0, shotN = 0, sceneUs = 0, sceneN = 0, jfaUs = 0, jfaN = 0, clearUs = 0, clearN = 0;
+        uint64_t us = 0;
+        for (const auto& [query, cat] : f.passes)
+        {
+            if (!read(query, us))
+                return false;
+            if (cat == kMvPassCombine) { combineUs += us; combineN++; }
+            else if (cat == kMvPassShot) { shotUs += us; shotN++; }
+            else if (cat == kMvPassScene) { sceneUs += us; sceneN++; }
+        }
+        for (uint32_t i = 0; i < f.jfaUsed; i++)
+        {
+            if (!read(f.half * kMvHalfQueries + kMvJfaBase + i * 2, us))
+                return false;
+            jfaUs += us;
+            jfaN++;
+        }
+        for (uint32_t i = 0; i < f.clearUsed; i++)
+        {
+            if (!read(f.half * kMvHalfQueries + kMvClearBase + i * 2, us))
+                return false;
+            clearUs += us;
+            clearN++;
+        }
+        s_mvTotals.frames++;
+        s_mvTotals.combineUs += combineUs;
+        s_mvTotals.combinePasses += combineN;
+        s_mvTotals.shotUs += shotUs;
+        s_mvTotals.shotPasses += shotN;
+        s_mvTotals.sceneUs += sceneUs;
+        s_mvTotals.scenePasses += sceneN;
+        s_mvTotals.jfaUs += jfaUs;
+        s_mvTotals.jfaRuns += jfaN;
+        s_mvTotals.clearUs += clearUs;
+        s_mvTotals.clearRuns += clearN;
+        return true;
+    }
+
+    // NFSMW_MV_GPU_TIME: the window's totals as one [mvtime] line (averages per frame over the
+    // pictures read), then the totals start again. Not calling Flush: the CPU is never made to
+    // wait for the GPU, so the measurement leaves the frame pacing as it is.
+    void MvTimePrint(uint64_t frame)
+    {
+        MvTimeTotals& t = s_mvTotals;
+        if (t.frames == 0)
+        {
+            t = {};
+            return;
+        }
+        const double n = double(t.frames);
+        const uint64_t gpuNs = s_gpuExecNs.load(std::memory_order_relaxed);
+        const double execMs = double(gpuNs - s_mvLastGpuExecNs) / 1e6 / n;
+        s_mvLastGpuExecNs = gpuNs;
+        std::string label;
+        if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+            label = std::format("per-object, {} shutter, JFA {}", s_longMotionBlurShutter ? "long" : "short", JfaBlurEnabled() ? "on" : "off");
+        else if (s_motionBlurSetting == settings::kMotionBlurOff)
+            label = "off";
+        else if (s_motionBlurSetting == settings::kMotionBlurOriginal)
+            label = "original";
+        else
+            label = "?";
+        fprintf(stderr, "[mvtime] frame %llu, %llu frames: motion blur %s | blur shader (race combine) %.1f us/frame in %.2f passes/frame | shot combine %.1f us/frame in %.2f passes/frame | world passes %.1f us/frame in %.2f passes/frame | JFA dilation %.1f us/frame in %.2f dispatches/frame | velocity clear %.1f us/frame in %.2f clears/frame | GPU executing %.2f ms/frame%s%s\n",
+            (unsigned long long)frame, (unsigned long long)t.frames, label.c_str(),
+            double(t.combineUs) / n, double(t.combinePasses) / n, double(t.shotUs) / n, double(t.shotPasses) / n,
+            double(t.sceneUs) / n, double(t.scenePasses) / n, double(t.jfaUs) / n, double(t.jfaRuns) / n,
+            double(t.clearUs) / n, double(t.clearRuns) / n, execMs, s_timestamps ? "" : " (no GPU timestamps: set NFSMW_GPU_TIMING=1)",
+            t.dropped ? std::format(" ({} pictures not read in time)", t.dropped).c_str() : "");
+        t = {};
+    }
+
     void OnSwap(uint64_t frame)
     {
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
@@ -16161,6 +16322,45 @@ void main()
             loggedDraws = true;
             s_logDrawsNow = true;
             fprintf(stderr, "[draws] frame %llu\n", (unsigned long long)frame);
+        }
+        if (s_mvTime && s_vk)
+        {
+            // NFSMW_MV_GPU_TIME: read the pictures still pending, hand over the one just recorded,
+            // print every 120 frames, and arm the next half of the pool for the next picture.
+            for (MvPendingFrame& f : s_mvPending)
+                if (f.valid && MvTimeHarvest(f))
+                    f.valid = false;
+            if (s_profiling)
+            {
+                MvPendingFrame& f = s_mvPending[s_mvArmedHalf];
+                if (f.valid)
+                    s_mvTotals.dropped++;  // its half is needed again before its reads were ready
+                f.valid = true;
+                f.half = s_mvArmedHalf;
+                f.jfaUsed = s_mvJfaUsed;
+                f.clearUsed = s_mvClearUsed;
+                f.passes.clear();
+                for (const PassInfo& pi : s_passInfos)
+                    if (pi.cat != kMvPassOther)
+                        f.passes.push_back({ pi.query, pi.cat });
+            }
+            if (frame % 120 == 0)
+                MvTimePrint(frame);
+            if (!s_mvGpuInit)
+            {
+                s_mvLastGpuExecNs = s_gpuExecNs.load(std::memory_order_relaxed);
+                s_mvGpuInit = true;
+            }
+            s_mvArmedHalf = (s_mvArmedHalf + 1) % kMvHalves;
+            s_passQueryNext = s_mvArmedHalf * kMvHalfQueries;
+            s_passQueryLimit = s_passQueryNext + kMvPassQueries;
+            s_mvJfaUsed = 0;
+            s_mvClearUsed = 0;
+            s_profiledFrame = frame;
+            s_profiling = true;
+            s_passInfos.clear();
+            s_gapLast = { s_stats.resolves, s_stats.uploads, s_stats.submits, writewatch::GetGuardStats().uploadBytes };
+            return;
         }
         if (!s_vk || s_profileFrame < 0)
             return;

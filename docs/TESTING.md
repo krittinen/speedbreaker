@@ -233,3 +233,37 @@ set NFSMW_SKIPFE_LAPS=2
 set NFSMW_BENCHMARK_MODE=1
 set NFSMW_MV_JFA=0
 ```
+
+### Measuring the GPU cost of the motion blur (developers)
+
+`NFSMW_MV_GPU_TIME=1` prints a `[mvtime]` line every 120 frames with the GPU time, per frame, of
+the motion blur's own work on the picture just rendered:
+
+- **blur shader (race combine)** — the render pass that draws the race picture's combine
+  (`ps_d52a5eb6`, patched by the Motion Blur setting: the game's blur in Original, no blur in
+  Off, the per-object blur in Per-object): its time is the motion blur shader's cost;
+- **shot combine** — the same for a cutscene camera shot's composite;
+- **world passes** — the render passes drawing the world (the scene depth target): in Per-object
+  mode the vehicles' and props' draws there also write the object velocity target and run the
+  velocity shader variants, so this number against the Motion Blur settings is the motion
+  vectors' GPU cost;
+- **JFA dilation** — the compute dispatches of the jump-flood dilation (Per-object with JFA on);
+- **velocity clear** — clearing the object velocity target once per picture (Per-object);
+- **GPU executing** — the whole frame's GPU execution time from the renderer's timestamps.
+
+Each line names the Motion Blur setting in force (with the shutter and whether JFA is on). The
+timestamps are read a picture or two later without waiting for the GPU (nothing is flushed), so
+the measurement leaves frame pacing as it is. Compare the four configurations on the same drive
+(`NFSMW_SKIPFE` + `NFSMW_INPUT_PLAY`, or `NFSMW_BENCHMARK_MODE=1`), one run each:
+
+| configuration | Motion Blur setting | extra |
+|---|---|---|
+| Original Motion Blur | Original | |
+| Motion Blur off | Off | |
+| Per-Object (No JFA) | Per-object | `NFSMW_MV_JFA=0` |
+| Per-Object (JFA) | Per-object | (default) |
+
+Then: the blur shader's cost = blur shader (race combine) minus the Off value; the motion vectors'
+cost = world passes (Per-object) minus world passes (Off), the same passes' time; the JFA's cost =
+JFA dilation + (blur shader with JFA minus blur shader with `NFSMW_MV_JFA=0`). `[mvtime]`'s `GPU
+executing` and the `[perf]` line's `executing` give the whole-frame figure for the same windows.

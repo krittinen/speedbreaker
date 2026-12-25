@@ -1001,6 +1001,32 @@ static void CheckRendererPausedVelocity(const char* path)
     assert(all.find("floatsbBehind=clamp(10.0*(sbDepthS-sbDepth0)/(1.0-sbDepth0),0.0,1.0);") != std::string::npos);
     assert(all.find("sbBackSum+=textureLod(t2d_0,sbS,fetchLodBias(0u)).xyz*sbBehind;sbBackWeight+=sbBehind;") != std::string::npos);
     assert(all.find("if(sbBackWeight>0.0)vres.xyz=mix(vres.xyz,sbBackSum/sbBackWeight,sbTrans*sbBackWeight/float(sbN));") != std::string::npos);
+    // NFSMW_MV_GPU_TIME=1 (benchmark): GPU time of the motion blur's work per [mvtime] window: the
+    // passes holding the race combine (the blur shader) and the cutscene's, the world's passes
+    // (the scene depth target; the motion-vector writes happen in them), the JFA dispatches and
+    // the velocity clear, from timestamp pairs in four rotating halves of the pass profiler's
+    // pool (passes up to 1008 queries, the JFA and clear pairs after them), read without waiting.
+    assert(all.find("constbools_mvTime=[]{constchar*v=std::getenv(\"NFSMW_MV_GPU_TIME\");returnv&&v[0]&&v[0]!='0';}();") != std::string::npos);
+    assert(all.find("constexpruint32_tkMvHalves=4;constexpruint32_tkMvHalfQueries=1024;constexpruint32_tkMvPassQueries=1008;constexpruint32_tkMvJfaBase=1008;constexpruint32_tkMvClearBase=1016;constexpruint32_tkMvExtraSlots=4;") != std::string::npos);
+    assert(all.find("qpci.queryCount=s_mvTime?kMvHalves*kMvHalfQueries:512;") != std::string::npos);
+    assert(all.find("if(s_profiling&&s_passQueryNext+2<=s_passQueryLimit)") != std::string::npos);
+    assert(all.find("if(s_ps->hash==gpu::bloom::kShotCombinePs)pi.cat=kMvPassShot;elseif(FindShaderOverride(s_ps->hash))pi.cat=kMvPassCombine;") != std::string::npos);
+    assert(all.find("constboolscenePass=depth&&depth->pitch==1280&&(depth->base==1024||depth->base==1312||depth->base==1328)&&(!color[0]||(!color[0]->depth&&color[0]->base==0&&color[0]->pitch==depth->pitch));") != std::string::npos);
+    assert(all.find("if(mvQuery!=UINT32_MAX){s_mvJfaUsed++;vkCmdResetQueryPool(s_cmd,s_passQueries,mvQuery,2);vkCmdWriteTimestamp(s_cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,s_passQueries,mvQuery);}") != std::string::npos);
+    assert(all.find("if(mvQuery!=UINT32_MAX){s_mvClearUsed++;vkCmdResetQueryPool(s_cmd,s_passQueries,mvQuery,2);vkCmdWriteTimestamp(s_cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,s_passQueries,mvQuery);}") != std::string::npos);
+    assert(all.find("if(s_mvTime&&s_vk)") != std::string::npos);
+    assert(all.find("if(frame%120==0)MvTimePrint(frame);") != std::string::npos);
+    assert(all.find("boolMvTimeHarvest(MvPendingFrame&f)") != std::string::npos && all.find("voidMvTimePrint(uint64_tframe)") != std::string::npos);
+    assert(all.find("[mvtime]frame%llu,%lluframes:motionblur%s|blurshader(racecombine)%.1fus/framein%.2fpasses/frame|shotcombine%.1fus/framein%.2fpasses/frame|worldpasses%.1fus/framein%.2fpasses/frame|JFAdilation%.1fus/framein%.2fdispatches/frame|velocityclear%.1fus/framein%.2fclears/frame|GPUexecuting%.2fms/frame%s%s\\n") != std::string::npos);
+    // The measurement never flushes (the CPU is not made to wait for the GPU): it reads what is
+    // ready and retries the rest on the next swap.
+    assert(all.find("MvTimeHarvest(MvPendingFrame") != std::string::npos);
+    {
+        const size_t mv = all.find("boolMvTimeHarvest(MvPendingFrame");
+        const size_t mvEnd = all.find("voidOnSwap(uint64_tframe)", mv);
+        assert(mv != std::string::npos && mvEnd != std::string::npos);
+        assert(all.substr(mv, mvEnd - mv).find("Flush()") == std::string::npos);
+    }
     // Shutters: Short 0.4 (0.6 nitrous), Long 0.6 (1.0 nitrous), in both the per-object blur and shot blur.
     assert(all.find("constfloatshutter=longShutter?0.6f:0.4f;") != std::string::npos);
     assert(all.find("constfloatnitrousShutter=longShutter?1.0f:0.6f;") != std::string::npos);
