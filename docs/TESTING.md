@@ -128,15 +128,22 @@ line naming the values written before the game's first frame.
   is four AI cars; nothing reads the controller. The switch is flipped once the race world has
   run `NFSMW_SKIPFE_PLAYER_AI_STEP` steps (default `630`, about 10 s in, just after the staged
   start). The log gets `[skipfe] player car handed to the game's AI driver at world step N`.
-- `NFSMW_BENCHMARK_MODE=1`: quits the game 5 seconds after the player's racer finishes the race
-  (for unattended benchmark runs: run with `NFSMW_SKIPFE=1 ... NFSMW_BENCHMARK_MODE=1`, the
-  process exits with code 0 through the normal window-close path; the 5 s delay leaves the race
-  over screen up first). It only applies while SkipFE is on (`NFSMW_SKIPFE` set); the log gets
-  `[skipfe] NFSMW_BENCHMARK_MODE: the player finished the race, quitting in 5 s`, then
-  `[skipfe] NFSMW_BENCHMARK_MODE: 5 s after the finish, quitting` and the normal `window closed`
-  shutdown lines. Hook: `GRacerInfo::FinishRace` (`sub_82335150`), which the race's
-  `NotifyRaceFinished` and the internal finish path both call; only the player's `GRacerInfo`
-  (`GRaceStatus::fObj + 0x20`) triggers it, not AI racers.
+- `NFSMW_BENCHMARK_MODE=1`: quits the game 5 seconds after the player's race is over — the
+  racer finishes the race, is knocked out, the car is totalled, the engine blows (Drag races),
+  or the police bust (arrest) the player (for unattended benchmark runs: run with
+  `NFSMW_SKIPFE=1 ... NFSMW_BENCHMARK_MODE=1`, the process exits with code 0 through the
+  normal window-close path; the 5 s delay leaves the race over / busted screen up first). It
+  only applies while SkipFE is on (`NFSMW_SKIPFE` set); the log gets
+  `[skipfe] NFSMW_BENCHMARK_MODE: the player's race is over (<reason>), quitting in 5 s` (once;
+  reason `finished`, `knocked out`, `car totalled`, `engine blown` or `busted`), then
+  `[skipfe] NFSMW_BENCHMARK_MODE: 5 s after the race ended, quitting` and the normal
+  `window closed` shutdown lines. Hooks: `GRacerInfo::FinishRace` (`sub_82335150`) and the
+  `GRacerInfo` game-over flag setters `KnockOut` (`sub_82333DD0`), `TotalVehicle`
+  (`sub_82333E90`), `BlowEngine` (`sub_82334120`), `Busted` (`sub_82333F50`) — these get the
+  racer's `GRacerInfo*` in r3 and only the player's (`GRaceStatus::fObj + 0x20`) triggers the
+  exit, not AI racers — plus `AIPursuit::OnTask` (`sub_82117950`), which watches
+  `AIPursuit::mIsPerpBusted` (+0x114) because for the player the game only posts `MPerpBusted`
+  and never calls `GRacerInfo::Busted`.
 
 The race ids and their track names are listed in [TRACK_IDS.md](TRACK_IDS.md): `NFSMW_SKIPFE_RACE`
 is a race event id such as `3.1.1` (Omega & Industries) or `14.2.3` (Rockridge & Union), and

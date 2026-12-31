@@ -16,9 +16,37 @@ namespace game::skip_fe
 {
     namespace
     {
-        // NFSMW_BENCHMARK_MODE: how long the race over screen stays up after the player's finish before
-        // the runtime asks the game to quit.
+        // NFSMW_BENCHMARK_MODE: how long the race over / busted screen stays up after the player's
+        // race is over before the runtime asks the game to quit.
         constexpr int kBenchmarkExitDelaySeconds = 5;
+
+        // The local player's GRacerInfo* (GRaceStatus::mRacerInfo[0]), or 0 before the race exists.
+        bool IsPlayerRacerInfo(uint8_t* base, uint32_t racerInfo)
+        {
+            const uint32_t status = PPC_LOAD_U32(region::Addr(kRaceStatus));
+            return status != 0 && racerInfo == status + kPlayerRacerInfo;
+        }
+
+        // NFSMW_BENCHMARK_MODE (only with NFSMW_SKIPFE on): the first time the player's race is
+        // over (finished, knocked out, totalled, engine blown or busted) logs why and schedules the
+        // single quit kBenchmarkExitDelaySeconds later.
+        void ScheduleBenchmarkExit(const char* reason)
+        {
+            static const Launch launch = FromEnvironment();
+            if (!launch.enabled || !launch.benchmarkMode)
+                return;
+            static std::atomic<bool> s_scheduled{false};
+            if (s_scheduled.exchange(true, std::memory_order_relaxed))
+                return;
+            fprintf(stderr, "[skipfe] NFSMW_BENCHMARK_MODE: the player's race is over (%s), quitting in %d s\n", reason, kBenchmarkExitDelaySeconds);
+            // The race over / busted screen is shown for a moment first; the host thread only sleeps
+            // and asks the main thread's frame loop to leave (quitsignals::Request, the window-close path).
+            std::thread([] {
+                std::this_thread::sleep_for(std::chrono::seconds(kBenchmarkExitDelaySeconds));
+                fprintf(stderr, "[skipfe] NFSMW_BENCHMARK_MODE: %d s after the race ended, quitting\n", kBenchmarkExitDelaySeconds);
+                quitsignals::Request();
+            }).detach();
+        }
 
         // A guest function, by the running release's address (as quick_race_cops.cpp).
         void CallGuest(PPCContext& ctx, uint8_t* base, uint32_t guest)
@@ -185,23 +213,27 @@ namespace game::skip_fe
     void AfterRacerFinished(uint8_t* base, uint32_t racerInfo)
     {
         static const Launch launch = FromEnvironment();
-        if (!launch.enabled || !launch.benchmarkMode)
+        if (!launch.enabled || !launch.benchmarkMode || !IsPlayerRacerInfo(base, racerInfo))
             return;
-        static std::atomic<bool> s_requested{false};
-        if (s_requested.load(std::memory_order_relaxed))
+        ScheduleBenchmarkExit("finished");
+    }
+
+    void AfterPlayerRacerOut(uint8_t* base, uint32_t racerInfo, const char* reason)
+    {
+        static const Launch launch = FromEnvironment();
+        if (!launch.enabled || !launch.benchmarkMode || !IsPlayerRacerInfo(base, racerInfo))
             return;
-        const uint32_t status = PPC_LOAD_U32(region::Addr(kRaceStatus));
-        if (!status || racerInfo != status + kPlayerRacerInfo)
+        ScheduleBenchmarkExit(reason);
+    }
+
+    void AfterPursuitTask(uint8_t* base, uint32_t pursuit)
+    {
+        static const Launch launch = FromEnvironment();
+        if (!launch.enabled || !launch.benchmarkMode || !pursuit)
             return;
-        s_requested.store(true, std::memory_order_relaxed);
-        fprintf(stderr, "[skipfe] NFSMW_BENCHMARK_MODE: the player finished the race, quitting in %d s\n", kBenchmarkExitDelaySeconds);
-        // The race over screen is shown for a moment first; the host thread only sleeps and asks the
-        // main thread's frame loop to leave (quitsignals::Request, the window-close path).
-        std::thread([] {
-            std::this_thread::sleep_for(std::chrono::seconds(kBenchmarkExitDelaySeconds));
-            fprintf(stderr, "[skipfe] NFSMW_BENCHMARK_MODE: %d s after the finish, quitting\n", kBenchmarkExitDelaySeconds);
-            quitsignals::Request();
-        }).detach();
+        if (PPC_LOAD_U8(pursuit + kPursuitPerpBusted) == 0)
+            return;
+        ScheduleBenchmarkExit("busted");
     }
 }
 
@@ -256,4 +288,46 @@ SB_HOOK(sub_82335150)
     const uint32_t racerInfo = ctx.r3.u32;
     SB_ORIGINAL(sub_82335150)(ctx, base);
     game::skip_fe::AfterRacerFinished(base, racerInfo);
+}
+
+// GRacerInfo's game-over flag setters, each taking a racer's GRacerInfo* in r3: KnockOut
+// (sub_82333DD0, +0x1C), TotalVehicle (sub_82333E90, +0x1D), BlowEngine (sub_82334120, +0x1E) and
+// Busted (sub_82333F50, +0x1F). With NFSMW_BENCHMARK_MODE the player's racer going out this way
+// quits the game 5 s later (AfterPlayerRacerOut).
+SB_HOOK(sub_82333DD0)
+{
+    const uint32_t racerInfo = ctx.r3.u32;
+    SB_ORIGINAL(sub_82333DD0)(ctx, base);
+    game::skip_fe::AfterPlayerRacerOut(base, racerInfo, "knocked out");
+}
+
+SB_HOOK(sub_82333E90)
+{
+    const uint32_t racerInfo = ctx.r3.u32;
+    SB_ORIGINAL(sub_82333E90)(ctx, base);
+    game::skip_fe::AfterPlayerRacerOut(base, racerInfo, "car totalled");
+}
+
+SB_HOOK(sub_82334120)
+{
+    const uint32_t racerInfo = ctx.r3.u32;
+    SB_ORIGINAL(sub_82334120)(ctx, base);
+    game::skip_fe::AfterPlayerRacerOut(base, racerInfo, "engine blown");
+}
+
+SB_HOOK(sub_82333F50)
+{
+    const uint32_t racerInfo = ctx.r3.u32;
+    SB_ORIGINAL(sub_82333F50)(ctx, base);
+    game::skip_fe::AfterPlayerRacerOut(base, racerInfo, "busted");
+}
+
+// AIPursuit::OnTask (sub_82117950), the pursuit's per-update step. For the player AIPursuit only
+// posts MPerpBusted and sets mIsPerpBusted (never GRacerInfo::Busted, which is for AI racers), so
+// with NFSMW_BENCHMARK_MODE this byte going set is the player-busted game-over hook.
+SB_HOOK(sub_82117950)
+{
+    const uint32_t pursuit = ctx.r3.u32;
+    SB_ORIGINAL(sub_82117950)(ctx, base);
+    game::skip_fe::AfterPursuitTask(base, pursuit);
 }

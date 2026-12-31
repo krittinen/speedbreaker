@@ -60,8 +60,13 @@ namespace game::skip_fe
     constexpr uint32_t kSetBoolAttribute = 0x823563B0;    // GRaceCustom::SetAttribute(Key, const bool&, Key)
     constexpr uint32_t kSetIntAttribute = 0x82356220;     // GRaceCustom::SetAttribute(Key, const int&, Key)
     // GRaceStatus::fObj (the singleton pointer; its mRacerInfo array at +0x20, GRacerInfo stride 0x1A0).
-    // GRacerInfo::FinishRace (sub_82335150) receives the finishing racer's GRacerInfo*; the local
-    // player is the first (GRaceStatus + 0x20). NFSMW_BENCHMARK_MODE's race-end exit keys on it.
+    // The GRacerInfo game-over flag setters each receive the racer's GRacerInfo* in r3; the local
+    // player is the first (GRaceStatus + 0x20). NFSMW_BENCHMARK_MODE's race-over exit keys on it.
+    // The flag bytes are consecutive, as in the reference's GRacerInfo: +0x1C mKnockedOut
+    // (sub_82333DD0 KnockOut), +0x1D mTotalled (sub_82333E90 TotalVehicle), +0x1E mEngineBlown
+    // (sub_82334120 BlowEngine), +0x1F mBusted (sub_82333F50 Busted), +0x20 mChallengeComplete
+    // (sub_82334010), +0x21 mFinishedRacing (sub_82335150 FinishRace). Each setter returns early
+    // when +0x21 (finished) is already set.
     constexpr uint32_t kRaceStatus = 0x82A2CB18;   // GRaceStatus* fObj
     constexpr uint32_t kPlayerRacerInfo = 0x20;    // GRaceStatus::mRacerInfo[0]
     // ICopMgr::mDisableCops: the AICopManager constructor (sub_820EA958) sets it to (SkipFE != 0).
@@ -72,6 +77,11 @@ namespace game::skip_fe
     // !IsChallengeRace branch), which drops a heat-7 race to 5 on the first update.
     constexpr uint32_t kPursuitBaseHeat = 0xE4;   // float mBaseHeat
     constexpr uint32_t kPursuitMaxHeat = 0xE8;    // float mMaximumHeat
+    // AIPursuit::mIsPerpBusted (byte, same offset as the reference): set by AIPursuit::OnTask
+    // (sub_82117950, the pursuit's per-update step) when the pursued racer is busted. For the
+    // player AIPursuit only posts MPerpBusted and never calls GRacerInfo::Busted (only AI racers
+    // get that, plus ForceStop), so OnTask watching this byte is the player-arrested hook.
+    constexpr uint32_t kPursuitPerpBusted = 0x114;  // bool mIsPerpBusted
 
     // bToggleAiControl (AIVehicle.cpp in the reference): a byte the player's AIVehicleHuman::Update
     // reads; when set it flips the car to the AI driver (IHumanAI::SetAiControl, AIVehicleRacecar's
@@ -116,7 +126,7 @@ namespace game::skip_fe
         uint32_t seed = kDefaultSeed;  // NFSMW_SKIPFE_SEED: what bRandom is seeded with instead of the ticker
         bool playerAi = false;         // NFSMW_SKIPFE_PLAYER_AI: the player's car is driven by the game's AI
         int32_t playerAiStep = 630;    // NFSMW_SKIPFE_PLAYER_AI_STEP: world step the switch is flipped at
-        bool benchmarkMode = false;    // NFSMW_BENCHMARK_MODE: quit the game when the player finishes the race (SkipFE only)
+        bool benchmarkMode = false;    // NFSMW_BENCHMARK_MODE: quit the game when the player's race is over (SkipFE only)
     };
 
     // A decimal integer and nothing else ("-1" to "2147483647"); a value that
@@ -209,9 +219,12 @@ namespace game::skip_fe
     // NFSMW_SKIPFE_PLAYER_AI_STEP is the race world step it happens at (default
     // 630, just after the staged start, ~10 s into the world);
     // NFSMW_BENCHMARK_MODE (anything non-empty but "0") makes the game quit
-    // cleanly (the window-close path) 5 s after the player's racer finishes the
-    // race (GRacerInfo::FinishRace, sub_82335150; the delay shows the race over
-    // screen); it only applies with NFSMW_SKIPFE on.
+    // cleanly (the window-close path) 5 s after the player's race is over: the
+    // racer finishes (GRacerInfo::FinishRace, sub_82335150), is knocked out,
+    // totalled or blows its engine (the GRacerInfo flag setters), or is busted
+    // by the police (AIPursuit::OnTask, sub_82117950, setting mIsPerpBusted).
+    // The delay shows the race over / busted screen; it only applies with
+    // NFSMW_SKIPFE on.
     inline Launch FromEnvironment()
     {
         Launch launch;
@@ -301,4 +314,15 @@ namespace game::skip_fe
     // NFSMW_BENCHMARK_MODE, when the finishing racer is the player (GRaceStatus + 0x20), waits 5 s
     // (the race over screen) then asks the runtime to quit through the clean window-close path.
     void AfterRacerFinished(uint8_t* base, uint32_t racerInfo);
+
+    // Called from the GRacerInfo flag-setter hooks (KnockOut sub_82333DD0, TotalVehicle
+    // sub_82333E90, BlowEngine sub_82334120, Busted sub_82333F50) after the game's own, with the
+    // racer's GRacerInfo* and what happened: with NFSMW_BENCHMARK_MODE, the player's racer
+    // going out this way waits 5 s then quits like AfterRacerFinished.
+    void AfterPlayerRacerOut(uint8_t* base, uint32_t racerInfo, const char* reason);
+
+    // Called from the sub_82117950 (AIPursuit::OnTask) hook after the game's own, with the
+    // pursuit (r3): with NFSMW_BENCHMARK_MODE, mIsPerpBusted (+0x114) set (the police caught
+    // the player) waits 5 s then quits like AfterRacerFinished.
+    void AfterPursuitTask(uint8_t* base, uint32_t pursuit);
 }

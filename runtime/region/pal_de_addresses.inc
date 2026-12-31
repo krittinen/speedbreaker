@@ -17,6 +17,7 @@ SB_PAL_DE_ADDRESS(0x82079AAC, 0x82079AAC)  // .rdata referenced, delta +0x0, sam
 SB_PAL_DE_ADDRESS(0x820EA958, 0x820EA958)  // in sub_820EA958 (reloc-equal), reloc-equal; game/skip_fe.cpp
 SB_PAL_DE_ADDRESS(0x820FFCC8, 0x820FFCC8)  // in sub_820FFCC8 (reloc-equal), reloc-equal; game/skip_fe.cpp
 SB_PAL_DE_ADDRESS(0x82113A10, 0x82113A10)  // in sub_82113A10 (reloc-equal), reloc-equal; game/skip_fe.cpp
+SB_PAL_DE_ADDRESS(0x82117950, 0x82117950)  // in sub_82117950 (reloc-equal), reloc-equal; game/skip_fe.cpp
 SB_PAL_DE_ADDRESS(0x82134608, 0x82134608)  // outside .pdata, neighbour delta +0x0, exact; game/light_trails.cpp
 SB_PAL_DE_ADDRESS(0x82148818, 0x82148818)  // in sub_82148818 (exact), exact; game/language.cpp
 SB_PAL_DE_ADDRESS(0x8214B758, 0x8214B758)  // in sub_8214B758 (exact), exact; game/controller_remap.cpp
@@ -80,6 +81,10 @@ SB_PAL_DE_ADDRESS(0x822E4958, 0x822E4960)  // in sub_822E4958 (reloc-equal), exa
 SB_PAL_DE_ADDRESS(0x822E49A8, 0x822E49B0)  // in sub_822E49A8 (reloc-equal), exact; game/quick_race_cops.cpp
 SB_PAL_DE_ADDRESS(0x822E49F0, 0x822E49F8)  // outside .pdata, neighbour delta +0x8, exact; game/quick_race_cops.cpp
 SB_PAL_DE_ADDRESS(0x822E4A00, 0x822E4A08)  // outside .pdata, neighbour delta +0x8, exact; game/quick_race_cops.cpp
+SB_PAL_DE_ADDRESS(0x82333DD0, 0x82333DA8)  // outside .pdata, neighbour delta -0x28, exact; game/skip_fe.cpp
+SB_PAL_DE_ADDRESS(0x82333E90, 0x82333E68)  // outside .pdata, neighbour delta -0x28, exact; game/skip_fe.cpp
+SB_PAL_DE_ADDRESS(0x82333F50, 0x82333F28)  // outside .pdata, neighbour delta -0x28, exact; game/skip_fe.cpp
+SB_PAL_DE_ADDRESS(0x82334120, 0x823340F8)  // outside .pdata, neighbour delta -0x28, exact; game/skip_fe.cpp
 SB_PAL_DE_ADDRESS(0x82335150, 0x82335128)  // in sub_82335150 (reloc-equal), exact; game/skip_fe.cpp
 SB_PAL_DE_ADDRESS(0x82356220, 0x823561F8)  // in sub_82356220 (reloc-equal), reloc-equal; game/skip_fe.h
 SB_PAL_DE_ADDRESS(0x823563B0, 0x82356388)  // in sub_823563B0 (reloc-equal), reloc-equal; game/skip_fe.h

@@ -855,3 +855,65 @@ returns immediately, so the guest keeps running (simulation, race over UI) durin
 `skip_fe_test` unchanged (delay is not env-driven). Rebuilt/installed `SpeedBreaker-boot.exe`
 SHA-256 `0BEE9A6AFC9AF6F659A57681595385A7692BB72EEAC6C1572185C50D61184C74`. Pending user test:
 the race should run ~5 s past the finish line before the clean exit (`window closed`).
+
+### NFSMW_BENCHMARK_MODE: game-over conditions other than the finish line (2026-12-25)
+
+User test finding: in races with cops a player arrest (busted) never reaches `FinishRace`, so
+benchmark mode kept running; a blown engine / totalled car in a Drag race should also count as
+race over. Investigated the 360 recompiled `ppc/` and implemented.
+
+`GRacerInfo`'s game-over flags are the consecutive bytes at `GRacerInfo + 0x1C..0x21` (same
+layout as the GC reference; verified in `ppc/ppc_recomp.81.cpp`), each written by its own
+`GRacerInfo` method that takes `GRacerInfo*` in r3, returns early if `+0x21` (finished) is
+already set, sets its byte to 1 and updates the racer's timers (`+0x14C`...):
+- `+0x1C` mKnockedOut — `sub_82333DD0` `GRacerInfo::KnockOut()`; only caller is the race script
+  wrapper `sub_82363C00` ("KnockoutRacer"/"TotalRacer").
+- `+0x1D` mTotalled — `sub_82333E90` `GRacerInfo::TotalVehicle()`; callers: script wrapper
+  `sub_82363CE8`, the vehicle-total handler `sub_82398250` (thunk `sub_823981F0`), script
+  dispatcher `sub_824D2150` (state code 9).
+- `+0x1E` mEngineBlown — `sub_82334120` `GRacerInfo::BlowEngine()`; caller: the engine-blown
+  handler `sub_82385CA0` (thunk `sub_82385C40`).
+- `+0x1F` mBusted — `sub_82333F50` `GRacerInfo::Busted()`; only caller is `AIPursuit::OnTask`
+  (`sub_82117950`) on its AI-racer branch (~0x82118834: `Busted`, `sub_823340B0` ForceStop,
+  `UCrc32("AIRacerBusted")` @0x82064A44 → `sub_820E1E38`).
+- `+0x20` mChallengeComplete — `sub_82334010` (not used by benchmark mode).
+- `+0x21` mFinishedRacing — `sub_82335150` `GRacerInfo::FinishRace()` (the existing hook).
+
+These six setters are the only writes to those bytes in the recompiled code.
+
+**Player busted does not call `GRacerInfo::Busted`.** In `AIPursuit::OnTask` (`sub_82117950`,
+this = r31 = r3; `ppc_recomp.6.cpp` lines ~23957..27106) the player branch only posts
+`MPerpBusted` (kind gameplay) and sets `AIPursuit::mIsPerpBusted` at **+0x114** (same offset as
+the GC reference; stores at ~lines 26603 and 26997), plus `mPursuitStatus` **+0x128** = 3
+(`PS_BUSTED`, line 25960). `GRacerInfo::Busted` + ForceStop are only for AI racers. So the
+player-arrest hook is the `sub_82117950` hook watching `mIsPerpBusted`.
+
+Implementation (`runtime/game/skip_fe.{h,cpp}`):
+- anonymous-namespace `IsPlayerRacerInfo(base, racerInfo)` and `ScheduleBenchmarkExit(reason)`:
+  SkipFE + benchmark-mode gated, atomic once, logs
+  `[skipfe] NFSMW_BENCHMARK_MODE: the player's race is over (%s), quitting in 5 s`, detached
+  thread sleeps 5 s, logs `[skipfe] NFSMW_BENCHMARK_MODE: 5 s after the race ended, quitting`,
+  `quitsignals::Request()`.
+- `AfterRacerFinished` (existing `SB_HOOK(sub_82335150)`) → reason `finished`.
+- `AfterPlayerRacerOut(base, racerInfo, reason)` from new hooks `SB_HOOK(sub_82333DD0)` "knocked
+  out", `SB_HOOK(sub_82333E90)` "car totalled", `SB_HOOK(sub_82334120)` "engine blown",
+  `SB_HOOK(sub_82333F50)` "busted"; r3 saved before the original, player GRacerInfo equality
+  checked like FinishRace (AI racers ignored).
+- `AfterPursuitTask(base, pursuit)` from `SB_HOOK(sub_82117950)`: reason `busted` once
+  `PPC_LOAD_U8(pursuit + 0x114)` (`kPursuitPerpBusted`) is non-zero. OnTask is the per-tick
+  pursuit step, so the check runs every tick after the original until it fires.
+- `kRaceStatus`/`kPlayerRacerInfo`/`kPursuitPerpBusted` constants and comments in `skip_fe.h`.
+- PAL tables regenerated (`survey/region_map.py table` ES + DE): `sub_82117950` same address,
+  `sub_82333DD0`→`sub_82333DA8`, `sub_82333E90`→`sub_82333E68`, `sub_82333F50`→`sub_82333F28`,
+  `sub_82334120`→`sub_823340F8` (same deltas in DE); 193 addresses, 84 hooked functions; both
+  `tests/region_addresses_check.py` runs pass. The four flag setters are outside `.pdata`,
+  mapped by neighbour delta -0x28, bytes compared exact.
+- Built (windows-clang, `skip_fe_test` + `input_record_test` pass), installed
+  `SpeedBreaker-boot.exe` SHA-256
+  `30C0B9894CC2300552488CD4A785B322D7F10ABBBC0DD93C55CB324CF9EE4FDF`. `docs/TESTING.md` bullet
+  updated. **Not committed / not pushed** (user asked to hold).
+
+Pending user test: cops race where the player is busted → log
+`... the player's race is over (busted), quitting in 5 s` then clean exit ~5 s after the busted
+screen; Drag race with a blown engine / totalled car → `(engine blown)` / `(car totalled)`;
+normal finish still logs `(finished)`.
