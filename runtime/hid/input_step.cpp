@@ -18,6 +18,7 @@
 #include "input_step.h"
 #include "input_record.h"
 
+#include <cpu/caller_register.h>
 #include <kernel/function.h>
 #include <region/region.h>
 
@@ -117,10 +118,10 @@ SB_HOOK(sub_8239F140)
     const uint32_t lr = static_cast<uint32_t>(ctx.lr);
     if (lr == kAfterStepPump)
     {
-        const uint32_t stepper = ctx.r30.u32;
+        const uint32_t stepper = SB_CALLER_REGISTER(0x823A2198, r30).u32;
         if (s_trace && stepper != 0)
-            TraceRng('s', s_traceFrame, int64_t(PPC_LOAD_U32(stepper + 40)), ctx.r28.u32);
-        if (ctx.r28.u32 > 1 && hid::inputrecord::Driven())
+            TraceRng('s', s_traceFrame, int64_t(PPC_LOAD_U32(stepper + 40)), SB_CALLER_REGISTER(0x823A2198, r28).u32);
+        if (SB_CALLER_REGISTER(0x823A2198, r28).u32 > 1 && hid::inputrecord::Driven())
         {
             const uint32_t registry = s_registry.load(std::memory_order_relaxed);
             if (stepper != 0 && registry != 0)

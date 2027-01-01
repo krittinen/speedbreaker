@@ -510,6 +510,15 @@ static void Tags()
     CHECK(FormatReleaseTag(Tag("v0.2.3-windows-beta.6")) == "v0.2.3-windows-beta.6" && FormatReleaseTag(Tag("v0.2.4")) == "v0.2.4", "format");
     CHECK(ReleaseLabel(Tag("v0.2.3-windows-beta.6")) == "v0.2.3 beta 6" && ReleaseLabel(Tag("v0.2.5")) == "v0.2.5",
         "labels: '%s'", ReleaseLabel(Tag("v0.2.3-windows-beta.6")).c_str());
+    // Settings > Advanced names the running build so too ("This version: v0.2.3
+    // beta 6"), by its tag; an untagged build by its version.
+    Running run;
+    run.version = "0.2.3";
+    CHECK(RunningLabel(run) == "v0.2.3", "an untagged build: '%s'", RunningLabel(run).c_str());
+    run.tag = "v0.2.3-windows-beta.6";
+    CHECK(RunningLabel(run) == "v0.2.3 beta 6", "a Windows beta: '%s'", RunningLabel(run).c_str());
+    run.tag = "v0.2.3";
+    CHECK(RunningLabel(run) == "v0.2.3", "a release: '%s'", RunningLabel(run).c_str());
     // Odd tags are never releases: the one that once existed, and its kin.
     for (const char* odd : { "v0.2.0-test-issue67", "0.2.4", "V0.2.4", "vv0.2.4", "v0.2", "v0.2.4.1", "v0.2.4-rc.1", "v0.2.4+5",
              "v0.2.4-windows-beta", "v0.2.4-windows-beta.", "v0.2.4-windows-beta.0", "v0.2.4-windows-beta.07", "v0.2.4-windows-beta.1.2",
@@ -539,6 +548,7 @@ static const Device kDeck{ Platform::Linux, Arch::X86_64, "SpeedBreaker" };
 static const Device kFrame{ Platform::Linux, Arch::Arm64, "SpeedBreaker" };
 static const Device kWindows{ Platform::Windows, Arch::X86_64, "SpeedBreaker" };
 static const Device kPhone{ Platform::IOS, Arch::Arm64, "SpeedBreaker" };
+static const Device kAndroid{ Platform::Android, Arch::Arm64, "SpeedBreaker" };
 
 static std::string Names(const std::vector<std::string>& names)
 {
@@ -571,6 +581,8 @@ static void DeviceFiles()
         { { Platform::Windows, Arch::Arm64, "SpeedBreaker" }, "0.2.4", true, "" },
         { { Platform::Linux, Arch::Other, "SpeedBreaker" }, "0.2.4", false, "" },
         { { Platform::Other, Arch::X86_64, "SpeedBreaker" }, "0.2.4", false, "" },
+        { kAndroid, "0.2.9", false, "" },  // no check on Android's beta (Offered)
+        { kAndroid, "0.2.9", true, "" },
         // A Windows beta's pre-release holds no file of the others.
         { kMac, "0.2.4", true, "" },
         { kDeck, "0.2.4", true, "" },
@@ -585,6 +597,8 @@ static void DeviceFiles()
     const Device here = ThisDevice();
 #if defined(__APPLE__) && defined(__aarch64__)
     CHECK(here.platform == Platform::MacOS && here.arch == Arch::Arm64, "this Mac");
+#elif defined(__ANDROID__)  // (before __linux__, which Android defines too)
+    CHECK(here.platform == Platform::Android && here.arch == Arch::Arm64, "this Android phone");
 #elif defined(__linux__) && defined(__x86_64__)
     CHECK(here.platform == Platform::Linux && here.arch == Arch::X86_64, "this x86-64 Linux");
 #elif defined(__linux__) && defined(__aarch64__)
@@ -594,6 +608,23 @@ static void DeviceFiles()
 #endif
     CHECK(here.prefix == SB_ASSET_PREFIX, "this game's prefix: '%.*s'", int(here.prefix.size()), here.prefix.data());
     CHECK(UpdateListName(kMac) == "SpeedBreaker-update.json" && UpdateListName(carbonMac) == "SpeedBreaker-Carbon-update.json", "update lists");
+}
+
+// Check for Updates is everywhere but on Android's beta (no network
+// permission there): the Settings rows and every check, at startup or
+// pressed, follow CheckOffered (ui/settings_menu.cpp, update/updater.cpp).
+static void Offered()
+{
+    for (const Device& d : { kMac, kDeck, kFrame, kWindows, kPhone })
+        CHECK(CheckOffered(d), "platform %d arch %d: offered", int(d.platform), int(d.arch));
+    CHECK(CheckOffered({ Platform::Other, Arch::Other, "SpeedBreaker" }), "an unknown device: offered (as before)");
+    CHECK(!CheckOffered(kAndroid), "Android: not offered");
+    CHECK(!CheckOffered({ Platform::Android, Arch::Other, "SpeedBreaker-Carbon" }), "Android, any arch or game: not offered");
+#ifdef __ANDROID__
+    CHECK(!CheckOffered(ThisDevice()), "this Android build: not offered");
+#else
+    CHECK(CheckOffered(ThisDevice()), "this build: offered");
+#endif
 }
 
 static Asset A(const char* name, int64_t size = 1000, const char* state = "uploaded")
@@ -934,6 +965,7 @@ int main()
     Outcomes();
     Tags();
     DeviceFiles();
+    Offered();
     Complete();
     Lists();
     DesignTable();

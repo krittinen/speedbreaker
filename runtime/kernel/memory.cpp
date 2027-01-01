@@ -14,6 +14,10 @@
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
+#ifdef __ANDROID__
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#endif
 
 bool Memory::MapPhysicalMirrors()
 {
@@ -32,6 +36,16 @@ bool Memory::MapPhysicalMirrors()
         return false;
     }
     bool ok = true;
+#elif defined(__ANDROID__)
+    // Bionic has no shm_open (no /dev/shm): an anonymous memfd (Linux 3.17;
+    // libc's memfd_create wrapper is API 30, the syscall works from API 29).
+    int fd = int(syscall(__NR_memfd_create, "speedbreaker-physical", MFD_CLOEXEC));
+    if (fd < 0)
+    {
+        failedError = errno;
+        perror("[memory] memfd_create");
+        return false;
+    }
 #else
     char name[64];
     snprintf(name, sizeof(name), "/speedbreaker-%d", int(getpid()));
@@ -43,6 +57,8 @@ bool Memory::MapPhysicalMirrors()
         return false;
     }
     shm_unlink(name);  // the mappings keep it alive
+#endif
+#ifndef __APPLE__
     bool ok = ftruncate(fd, PHYSICAL_SIZE) == 0;
     if (!ok)
         failedError = errno;
@@ -88,6 +104,26 @@ bool Memory::MapPhysicalMirrors()
         }
 #endif
     }
+    // The view nothing protects (Memory::unwatched), anywhere: a comfort, so a
+    // failure is only logged.
+    if (ok)
+    {
+#ifdef __APPLE__
+        vm_address_t address = 0;
+        kr = vm_map(mach_task_self(), &address, PHYSICAL_SIZE, 0, VM_FLAGS_ANYWHERE, entry, 0, FALSE,
+            VM_PROT_READ | VM_PROT_WRITE, VM_PROT_READ | VM_PROT_WRITE, VM_INHERIT_NONE);
+        if (kr == KERN_SUCCESS)
+            unwatched = reinterpret_cast<uint8_t*>(address);
+        else
+            fprintf(stderr, "[memory] no unwatched view: %s\n", mach_error_string(kr));
+#else
+        void* view = mmap(nullptr, PHYSICAL_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+        if (view != MAP_FAILED)
+            unwatched = static_cast<uint8_t*>(view);
+        else
+            perror("[memory] no unwatched view");
+#endif
+    }
 #ifdef __APPLE__
     mach_port_deallocate(mach_task_self(), entry);  // the mappings keep it alive
 #else
@@ -103,7 +139,7 @@ Memory::Memory()
     // SpeedBreaker: the same layout through placeholders: the physical
     // windows alias one section, the rest is private (platform/memory.h).
     // A view must fill its placeholder, so the 0xE window is unshifted.
-    base = platform::MapGuestSpace();
+    base = platform::MapGuestSpace(&unwatched);
     if (base == nullptr)
         return;
     eWindowShift = 0;

@@ -34,8 +34,8 @@
 // Windows. NVIDIA's Windows driver exposes CPU-mapped VRAM as its own
 // heap, a 256 MB window (214-256 MB) unless resizable BAR is on in the
 // firmware and the driver's profile for the game turns it on, which it does
-// only for games it knows: the window kit 1 (the first Windows tester
-// build) put the 512 MB copy in, so it quit at startup on such a card. The
+// only for games it knows: the window the first Windows test build put
+// the 512 MB copy in, so it quit at startup on such a card. The
 // plan is the same on Windows; what differs is the import. Guest physical
 // memory there is a view of one pagefile-backed section, mapped at each of
 // its three windows into placeholders (platform/win32/memory.cpp:
@@ -43,7 +43,7 @@
 // Intel's Windows driver imports it, and on the ThinkPad that tested the
 // port the write watch's VirtualProtect (read-only and no-access pages, in
 // all three views) leaves the imported memory working both ways: the
-// laptop.md P0 probe, item f, and every run since. That is the failure
+// port's first probe on it, and every run since. That is the failure
 // ANV's import has (ImportRefusal) and Windows' can't: Windows gives drivers
 // no MMU notifier, so a driver that maps a process's pages for its device
 // locks them for as long as it uses them, and a protection change reaches
@@ -79,6 +79,9 @@ namespace gpu::memplan
 
     // VkDriverId values the plan knows.
     constexpr uint32_t kDriverIntelMesa = 6;  // VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA (ANV, Linux)
+#ifdef __ANDROID__
+    constexpr uint32_t kDriverArm = 9;        // VK_DRIVER_ID_ARM_PROPRIETARY (Mali)
+#endif
 
     enum class Gpu : uint8_t { kDiscrete, kIntegrated, kOther };
     // kVram: device-local and host-visible ("CPU-mapped VRAM"; on a unified
@@ -155,6 +158,17 @@ namespace gpu::memplan
     {
         if (driverId == kDriverIntelMesa)
             return "Intel's Linux driver can't keep imported memory mapped while the write watch protects its pages (issue #2)";
+#ifdef __ANDROID__
+        // Mali on Android (Pixel 7 Pro, Mali-G710, r54p3): the import
+        // succeeds into its only host-coherent type, but the GPU does not
+        // snoop the CPU's caches there. Whatever the CPU wrote that was still
+        // in its cache when the GPU read it came out stale, 64-byte runs at a
+        // time: the movies (decoded into guest memory by the CPU every frame)
+        // were covered in short horizontal streaks, 15,758 in 40 s of the
+        // intro against none with the copy (Android M2).
+        if (driverId == kDriverArm)
+            return "Mali's GPU doesn't see what the CPU's caches still hold of imported memory (streaks in the movies)";
+#endif
         return nullptr;
     }
 
@@ -370,26 +384,27 @@ namespace gpu::memplan
               "is off, turning it on (\"Above 4G Decoding\" and \"Re-Size BAR\" in the firmware) puts them in VRAM";
     }
 
-    // The upload ring. `guestType`: the memory type guest memory's copy went
-    // to (kNoType: imported), whose 512 MB count against the ring's heap.
-    inline Plan PlanRing(const Memory& m, uint32_t bits, uint32_t guestType, Place override = Place::kImport)
+    // The upload ring, `bytes` with what is kept behind it (still_store.h).
+    // `guestType`: the memory type guest memory's copy went to (kNoType:
+    // imported), whose 512 MB count against the ring's heap.
+    inline Plan PlanRing(const Memory& m, uint32_t bits, uint32_t guestType, Place override = Place::kImport, uint64_t bytes = kRingBytes)
     {
         Plan p;
         uint32_t vram = FindType(m, bits, Place::kVram, true);
         uint64_t also = guestType != kNoType && vram != kNoType && guestType < m.types.size() &&
             m.types[guestType].heap == m.types[vram].heap ? kGuestBytes : 0;
-        bool vramFits = Fits(m, vram, kRingBytes, also);
+        bool vramFits = Fits(m, vram, bytes, also);
         std::vector<Place> places = vramFits ? std::vector<Place>{ Place::kVram, Place::kCached, Place::kSystem }
                                              : std::vector<Place>{ Place::kCached, Place::kSystem, Place::kVram };
         if (override != Place::kImport)
             places.insert(places.begin(), override);
-        detail::Add(p, m, bits, places, true, kRingBytes, also);
+        detail::Add(p, m, bits, places, true, bytes, also);
         if (vram == kNoType)
             p.why = "no CPU-mapped VRAM";
         else if (vramFits)
             p.why = "CPU-mapped VRAM (" + detail::HeapText(m, vram) + ") holds it";
         else
-            p.why = "CPU-mapped VRAM (" + detail::HeapText(m, vram) + ") is too small for the 192 MB ring" +
+            p.why = "CPU-mapped VRAM (" + detail::HeapText(m, vram) + ") is too small for the " + Size(bytes) + " ring" +
                 (also ? " beside the copy" : "");
         if (override == Place::kVram)
             p.why += "; NFSMW_RING_MEMORY=vram";

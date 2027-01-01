@@ -4,8 +4,9 @@
 // 120 frames a [mvtime] line gives the GPU time per frame of the pass holding the race combine
 // (ps_d52a5eb6, where the game's original motion blur lives), the world passes (the scene depth
 // surface) and the whole frame, from timestamp pairs in four rotating halves of the pass
-// profiler's pool, read without waiting for the GPU. This branch has no Motion Blur setting,
-// per-object blur or JFA: no Off variant, shot combine, JFA or velocity clear categories.
+// profiler's pool, read without waiting for the GPU. The tool still times only those two
+// categories after the upstream merge brought the Motion Blur setting, per-object blur and JFA:
+// no Off variant, shot combine, JFA or velocity clear categories.
 // renderer.cpp is read (argv[1]).
 // From the repo root:
 //   clang++ -std=c++20 -O2 -Iruntime tests/mv_gpu_time_test.cpp -o build/mv_gpu_time_test &&
@@ -68,8 +69,8 @@ int main(int argc, char** argv)
     // The tool forces the renderer's GPU timestamps on.
     CHECK(has("if(constchar*v=std::getenv(\"NFSMW_GPU_TIMING\");s_mvTime||(v&&v[0]=='1')||(!(v&&v[0]=='0')&&hfr::Enabled()))"),
         "GPU timestamps on with the tool");
-    // Categories: the race combine shader and the scene's depth surface. Only these two: the
-    // branch has no cutscene shot combine, JFA dilation or velocity clear to time.
+    // Categories: the race combine shader and the scene's depth surface. Only these two, even
+    // though upstream's cutscene shot combine, JFA dilation and velocity clear now exist.
     CHECK(has("enum:uint8_t{kMvPassOther=0,kMvPassCombine=1,kMvPassScene=2};"), "three categories: other, combine, scene");
     CHECK(has("if(s_ps->hash==gpu::bloom::kCombinePs)pi.cat=kMvPassCombine;"), "the race combine pass is the blur shader's");
     CHECK(has("constboolscenePass=depth&&depth->pitch==1280&&(depth->base==1024||depth->base==1312||depth->base==1328)&&(!color[0]||(!color[0]->depth&&color[0]->base==0&&color[0]->pitch==depth->pitch));"),
@@ -86,8 +87,8 @@ int main(int argc, char** argv)
     CHECK(has("[mvtime]frame%llu,%lluframes:motionbluroriginal|blurshader(racecombine)%.1fus/framein%.2fpasses/frame|worldpasses%.1fus/framein%.2fpasses/frame|GPUexecuting%.2fms/frame%s%s\\n"),
         "the [mvtime] line: label, blur shader (race combine), world passes, GPU executing");
     // The measurement never flushes (the CPU is not made to wait for the GPU): it reads what is
-    // ready and retries the rest on the next swap. And nothing of the benchmark branch's
-    // per-object/JFA work may appear in it.
+    // ready and retries the rest on the next swap. And no shot, JFA or velocity clear timing may
+    // appear in it.
     {
         const size_t mv = all.find("boolMvTimeHarvest(MvPendingFrame");
         const size_t mvEnd = all.find("voidOnSwap(uint64_tframe)", mv);
@@ -104,10 +105,6 @@ int main(int argc, char** argv)
         const size_t swap = all.find("if(s_mvTime&&s_vk)", mvEnd);
         const size_t prof = all.find("if(!s_vk||s_profileFrame<0)return;", mvEnd);
         CHECK(swap != std::string::npos && prof != std::string::npos && swap < prof, "the tool's OnSwap block comes before the pass profiler's");
-    }
-    if (has("JFABlurEnabled") || has("kMvJfaBase") || has("s_motionBlurSetting"))
-    {
-        CHECK(false, "the boot-to-race branch has no JFA, per-object blur or Motion Blur setting");
     }
 
     if (s_failures)

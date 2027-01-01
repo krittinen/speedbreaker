@@ -84,10 +84,12 @@ namespace game::language
 
     // The language a release's disc is made for, by its manifest region id
     // (install/manifest.h): the Language row's default for that disc
-    // (main.cpp). -1 for the USA disc, whose default stays English.
+    // (main.cpp). -1 for the USA disc, whose default stays English. The UK
+    // disc's executable boots in English (`li r3, 0` at its boot's call) and
+    // the disc holds English PAL movies.
     constexpr int32_t DiscLanguage(std::string_view region)
     {
-        return region == "pal-es" ? kSpanish : region == "pal-de" ? kGerman : -1;
+        return region == "pal-es" ? kSpanish : region == "pal-de" ? kGerman : region == "pal-uk" ? kEnglish : -1;
     }
 
     constexpr const Language* Find(int32_t id)
@@ -344,6 +346,9 @@ namespace game::language
     // of a PAL install made by the installer, whose settings were loaded
     // before the disc was known). Before the game boots.
     void SetLaunchLanguage(int32_t id);
+
+    // The launch override or the setting, available before the guest boots.
+    int32_t LaunchLanguage();
 
     // The log's line, once at boot.
     inline std::string LogLine(const Language& l, const Files& f)

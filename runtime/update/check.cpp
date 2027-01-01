@@ -1415,6 +1415,12 @@ namespace update
         return "v" + FormatSemver(v);
     }
 
+    std::string RunningLabel(const Running& running)
+    {
+        ReleaseTag tag;
+        return ParseReleaseTag(running.tag, tag) ? ReleaseLabel(tag) : "v" + running.version;
+    }
+
     bool ParseReleases(std::string_view json, std::vector<Release>& out, std::string& error)
     {
         JsonReader reader;
@@ -1490,6 +1496,8 @@ namespace update
         d.platform = Platform::MacOS;
 #elif defined(_WIN32)
         d.platform = Platform::Windows;
+#elif defined(__ANDROID__)  // (before __linux__, which Android defines too)
+        d.platform = Platform::Android;
 #elif defined(__linux__)
         d.platform = Platform::Linux;
 #endif
@@ -1528,10 +1536,16 @@ namespace update
             if (!windowsBeta)
                 return { std::format("{}-{}-ios.ipa", prefix, version) };
             break;
+        case Platform::Android:  // no check there yet (CheckOffered)
         case Platform::Other:
             break;
         }
         return {};
+    }
+
+    bool CheckOffered(const Device& device)
+    {
+        return device.platform != Platform::Android;
     }
 
     std::string UpdateListName(const Device& device)

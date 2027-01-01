@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """A PAL release's addresses for the runtime's hooks (runtime/region/region.h):
-the Spanish one's (pal-es, the default) or the German one's (pal-de):
+the Spanish one's (pal-es, the default), the German one's (pal-de) or the UK
+one's (pal-uk):
 
     python3 tests/region_addresses_check.py <repo> [<usa dir> <pal dir> <funcmap.tsv>] [--region pal-de]
+
+(pal-uk with '-' for the USA dir and the function map: survey/sibling_map.py
+check on <pal dir> alone, for a UK disc owner without a USA image.)
 
 Without the images (the default; no game data needed):
   - every guest address the runtime's sources name (runtime/region/
@@ -12,8 +16,9 @@ Without the images (the default; no game data needed):
   - every hook is an SB_HOOK (a plain PPC_FUNC(sub_...) override would leave
     the PAL code unhooked) and every SB_ORIGINAL names a hooked function;
   - every code or .rdata constant the runtime's .cpp files use is used through
-    region::Addr (its PAL address can differ; .data, .bss and addresses outside
-    the image are the same in both, which the table records);
+    region::Addr or in SB_CALLER_REGISTER (its PAL address can differ; .data,
+    .bss and addresses outside the image are the same in both, which the table
+    records);
   - no address is in one of the 19 functions the PAL build changed;
   - config/<region>/ is config/ translated: the same settings and hooks, only
     their addresses moved (a hook added to config/nfsmw.toml since the region's
@@ -71,7 +76,7 @@ def main():
     region = 'pal-es'
     if '--region' in args:
         i = args.index('--region')
-        if i + 1 >= len(args) or args[i + 1] not in ('pal-es', 'pal-de'):
+        if i + 1 >= len(args) or args[i + 1] not in ('pal-es', 'pal-de', 'pal-uk'):
             sys.exit(__doc__)
         region = args[i + 1]
         del args[i:i + 2]
@@ -170,10 +175,19 @@ def main():
                         if re.search(r'\b' + name + r'\b', l) and not re.search(r'\b' + name + r'\s*=\s*0x', l)]
                 if uses and not any(re.search(r'region::Addr\((?:[\w:]*::)?' + name + r'\)', l) for _, l in uses):
                     fails.append(f'{ref}: {name} ({how}) is used in {uses[0][0].relative_to(rt)} without region::Addr')
-            elif not re.search(r'region::Addr\(0x' + f'{addr:08X}', line, re.I):
+            # (SB_CALLER_REGISTER's address is translated by scripts/local_registers.py when the region's code is built.)
+            elif not re.search(r'(?:region::Addr|\bSB_CALLER_REGISTER)\(0x' + f'{addr:08X}', line, re.I):
                 fails.append(f'{ref}: {addr:#010x} ({how}) used without region::Addr')
 
-    if len(args) == 4:
+    if len(args) == 4 and region == 'pal-uk' and args[1] == '-':
+        # No USA image: the UK tables are also the Spanish ones moved
+        # (survey/sibling_map.py), which checks them against the UK image alone.
+        r = subprocess.run([sys.executable, '-I', str(root / 'survey/sibling_map.py'), 'check', args[2], '--region', region,
+                            '--analyse', str(pathlib.Path(args[2]) / 'xenonanalyse.toml')], capture_output=True, text=True)
+        print(r.stdout.strip())
+        if r.returncode:
+            fails.append('survey/sibling_map.py check: ' + (r.stdout + r.stderr).strip().replace('\n', '; '))
+    elif len(args) == 4:
         usa_dir, pal_dir, funcmap = args[1:4]
         sys.path.insert(0, str(root / 'survey'))
         import region_map as rm

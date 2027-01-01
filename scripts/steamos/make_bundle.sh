@@ -142,6 +142,10 @@ if readelf -d "$GAME" | grep -qE '\((RUNPATH|RPATH)\)'; then
 fi
 cp "$SCRIPTS/bundle/speedbreaker.sh" "$STAGE/"
 cp "$SCRIPTS/bundle/$README" "$STAGE/README.md"
+# RecompLauncher starts the program this names. Without it, it takes the
+# biggest one named like the game, lib/SpeedBreaker, which can't start on its
+# own (GitHub #144, #148).
+cp "$SCRIPTS/bundle/recomplauncher.json" "$STAGE/"
 chmod 755 "$GAME" "$STAGE/speedbreaker.sh"
 echo "SpeedBreaker v$VERSION ($COMMIT, built $(date -u -r "$BIN" +%F)), SteamOS $ARCH" > "$STAGE/VERSION"
 
@@ -320,9 +324,17 @@ fi
 
 {
     echo "SpeedBreaker v$VERSION ($COMMIT), $TYPE build for SteamOS $ARCH, bundled $(date -u '+%F %T UTC')"
+    # The launcher reads this line (bundle/speedbreaker.sh, runtime_check): it
+    # compares GLIBC_x and GLIBCXX_y, before the parentheses, with the runtimes
+    # the game would run on, and says so on screen when they're older. Keep its
+    # form: "Needs: GLIBC_<version> and GLIBCXX_<version> (...)".
     echo "Needs: $need_glibc and $need_cxx ($runtimes: glibc $have_glibc, $have_cxx)"
     echo "From the system: ${system[*]} (and what SDL loads at run time)"
 } > "$STAGE/bundle-info.txt"
+# Every file of the bundle. The launcher reads it too (bundle/speedbreaker.sh,
+# old_libraries): a library in lib/, lib/cxx/ or lib/glibc/ that it doesn't
+# list is taken for an earlier release's, left by unpacking over it, and
+# removed. Keep its form: "<sha256>  <path>", lib/SpeedBreaker among them.
 (cd "$STAGE" && find . -type f ! -name SHA256SUMS | sort | sed 's|^\./||' | xargs sha256sum > SHA256SUMS)
 
 # The host's side, when this runs in a distrobox: what the launcher will find.

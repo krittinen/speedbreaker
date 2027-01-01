@@ -4,6 +4,168 @@ What changed in each SpeedBreaker release, newest first. Each release's notes on
 its entry here, and the game shows the entry once, the first time a new version starts (offline:
 it's built into the game).
 
+## v0.2.11
+
+### What's new
+
+- **Much less work for the processor**: the game's own code runs in a faster form, and scenery that
+  doesn't change stays on the graphics chip instead of being copied for every picture (not on
+  Android). On a Steam Machine a race takes about a quarter less processor work at the same 60 fps.
+  On a laptop with Intel UHD 620 graphics (Windows) the processor is 17% busy in a race instead of
+  42%, and at the title screen it runs about 35 degrees Celsius cooler.
+- **Faster on Intel's built-in graphics and at high resolutions**: on the same laptop a Quick Race
+  runs at about 36 fps at 1x instead of 33, and at 45 instead of 39 at 0.75x. On an M1 Pro Mac at 3x
+  it's 59 instead of 51.
+- **Faster on Android phones with an ARM Mali graphics chip**: on a warmed-up Pixel 7 Pro a race
+  runs at about 48 fps instead of 44.
+- **Achievements** (pull request #143 by Tormilet): the 15 of the Xbox 360 game, one for each
+  Blacklist rival, with the names and pictures from your own disc. The game awards them itself, as
+  on the console. Settings > Achievements lists them, and Sync from Career adds those for the rivals
+  you've already beaten.
+- **Keys and buttons by what they do** (pull request #146 by SOHAM4884): Settings > Controls has a
+  row for each action, such as Accelerate, Nitrous or World Map, with two keys and two controller
+  buttons, for driving and for the menus. Keys you changed before are carried over.
+- **Per-object motion blur** (pull request #128 by krittinen): an experimental third choice under
+  Settings > Graphics > Motion Blur. It blurs each car along its own movement, and Shutter Speed
+  sets how long the trails are. It costs a slow graphics chip about a seventh of its frames.
+  Original stays the default.
+- **Vibration Strength** and **Test Vibration** (pull request #147 by Tormilet), under Settings >
+  Input.
+- **Bug reports on Linux** say how fast the graphics chip runs and how much power it takes, which
+  power profile is set, and which memory modules are in the machine.
+
+### Fixed
+
+- **A freeze after the sound went silent** (GitHub issues #20 and #57, reported by Omega3komma3 and
+  Astrax2005): now and then the game's sound stopped for good, and minutes later the game froze, for
+  example at the start of a race. The cause is in the original game's own sound code: if it was held
+  up for a moment, it lost track of a piece of sound and waited for it forever. Every earlier
+  version could do this, on every system.
+- **Fix Timebug and the scenes** (GitHub issue #156, reported by SecularSteve): with this option on,
+  scripted scenes got out of step the longer you played without a loading screen. After half an
+  hour, Earl's car fell from the sky onto the start grid of his race.
+- **Fix Speed Camera Signs** (GitHub issue #159, reported by SecularSteve), under Settings > Fixes:
+  two of the milestones' speed camera signs can't be seen in the original game, one under a road and
+  one above a tunnel. With this on, both stand on the road.
+- **A rare crash while driving** (GitHub issue #46, reported by Petar132): the game looked up a
+  spoken line, such as the police radio's, that it has no record of.
+- **Light and dark**: the picture gets used to a brighter or darker place at the Xbox 360's pace
+  again, for example when you drive into a tunnel or out of one. At 60 fps it did so twice as fast.
+- The World Map: during a pursuit, the police cars' lights flash at the Xbox 360's pace again. At 60
+  fps they were twice as fast.
+- Mac: the wired Redgear Pro controller works (GitHub issue #123, reported by safwanchapz2025-hub).
+  It was listed, but nothing it sent arrived.
+- Android: Internal Resolution at 1x or 0.75x costs no more than Auto. On a phone's wide screen, 1x
+  took the graphics chip up to two and a half times as much work.
+- If the saved shaders are damaged, the game builds them again instead of loading them.
+- The settings open over the one-time hint that says how to open them. Its own key did nothing while
+  it showed.
+- Windows: Check for Updates (Settings > Advanced) says which beta you have.
+
+## v0.2.10
+
+### What's new
+
+- **Faster on Intel's built-in graphics, with the same picture**: on a laptop with Intel UHD 620
+  graphics (Windows), the career's first race runs at about 37 fps at 1x instead of 30, and a busier
+  Quick Race at 34 to 37 instead of 20 to 22. Every object was drawn with steps that only flat
+  rectangles need, and Intel's chips paid most for them. Other graphics chips have less work too: in
+  that Quick Race about 15% less on a Steam Frame, and 8% on an M1 Pro Mac at 2x.
+- **A shorter wait before the first race after installing or updating**: the game builds its shaders
+  then, once. That now takes about 12 seconds instead of 24 on the same laptop, 1 instead of 2 on a
+  Steam Machine, and 7 instead of 8 on an M1 Pro Mac.
+- **Internal Resolution 0.75x**: Settings > Graphics > Internal Resolution has a step below 1x, for
+  slow graphics chips. The picture is a little softer. On the same laptop it makes the menus about
+  25% faster and races about 15%; on an iPhone 18 Pro Max the graphics chip has 20% less work.
+- **Android: Back opens the settings** (GitHub issue #150, asked for by EFIShell0): the phone's Back
+  button or gesture opens SpeedBreaker's settings and closes them again. With the gesture it takes
+  two swipes: the first only brings up Android's own bars. Tapping with three fingers still works.
+
+### Fixed
+
+- **A rare freeze as a race loads**: about one race in 2,500 in our tests never started. The game
+  stopped for good on the way into it and had to be closed. The cause is in the original game's own
+  file loading: now and then it missed that a file was ready, and waited for it forever. Every
+  earlier version could do this, on every system.
+- **Android: the game closed when Internal Resolution was set to 1x or higher.** It happened every
+  time on the Pixel 7 Pro: the phone's graphics driver crashed on a shader that sharpens the menus
+  and movies.
+- **Android: the game closed or froze as it started on a Moto g55 5G** (GitHub issue #154, reported
+  by MadDevilBR). The driver of its PowerVR graphics chip fails when the game hands over textures in
+  the usual way, and it can hang once the game has loaded the finished shaders saved at an earlier
+  start. On PowerVR chips SpeedBreaker now hands over textures in an older way and prepares its
+  shaders anew at each start, which takes a little longer. With both done by hand, the game started
+  five times in a row on MadDevilBR's phone.
+- **Android: some controllers weren't recognized** (GitHub issue #154, reported by MadDevilBR).
+  Android may list a controller as a keyboard if it can also send a keyboard's keys. SpeedBreaker
+  ignored such a controller: its A button acted as Start, and its sticks did nothing. Now every
+  device with A, B, X and Y buttons and a stick counts as a controller, and triggers that are plain
+  buttons work too. So far we've tested this with simulated controllers, not with MadDevilBR's.
+- **The World Map on 16:10 and 4:3 screens** (GitHub issue #137, reported by SecularSteve): its dark
+  background stopped short of the top and bottom of the screen, which left a bright strip at both.
+  It now covers the whole screen.
+- **The mini-map's roads meet** (GitHub issue #145, found by TheDomTron): where two pieces of the
+  mini-map join, roads jumped by up to one and a half pixels at 720p, and more at higher
+  resolutions. The original game trims half a pixel of texture off each piece's edges. SpeedBreaker
+  now draws the pieces whole.
+- **RecompLauncher on Linux** (GitHub issues #144 and #148, reported by alexhuendemon and
+  Zillaspok038): it started the program in `lib/`, which can't run on its own. The Linux downloads
+  now tell it to start `speedbreaker.sh`.
+
+## v0.2.9
+
+### What's new
+
+- **Android (beta)** (GitHub issue #7, asked for by abhayap): SpeedBreaker for Android 10 or later,
+  on 64-bit phones and tablets with Vulkan 1.2 graphics, as `SpeedBreaker-android-arm64.apk`. You
+  install the game from your own disc image, picked in Android's file picker, and play with a
+  controller. It aims for 60 fps; a phone that can't keep up runs it at a lower frame rate, at the
+  game's normal speed. It's a beta, tested on one phone so far: a Pixel 7 Pro, at about 45 fps
+  at first and about 30 once the phone is hot. Newer phones are expected to get closer to 60.
+- **Catch Up** (PR #122 by Bl4ckH4nd-87): Settings > Game > Catch Up sets how much the AI catches
+  up. 100%, the default, is the game's own; 50% weakens it. It changes at once.
+- **Motion Blur Off** (GitHub issue #110, asked for by Billabong1985; from krittinen's PR #128):
+  Settings > Graphics > Motion Blur has Original, the default, and Off. Off removes the game's
+  screen-wide blur at speed and while boosting, and keeps the rest of the picture.
+- **Intel integrated graphics on Linux run lighter** (#121, reported by YALdysse): they now get the
+  fewer render passes and lighter shadow work Windows already uses there. In a race on the laptop
+  in #121, about 51 fps instead of 46.
+- Settings > Graphics: Internal Resolution is now the first row.
+- A one-time note says how to open the settings, until you've opened them yourself.
+
+### Fixed
+
+- **The sound on Windows with stereo speakers or headphones** (reported by RoberMC in GitHub
+  issue #117): the game played about 10 dB quieter than it should, so it needed the Windows
+  volume turned up well past other games'. The game mixes its sound in 5.1, and the stereo
+  mixdown SpeedBreaker left to its audio library turned it down to about a third. SpeedBreaker
+  now mixes it down itself, at the game's own level, the way macOS does, with a limiter that
+  keeps the loudest moments from distorting. If you turned the Windows volume up for
+  SpeedBreaker, you can turn it back down. On a Mac, iPhone, iPad, Steam Deck or other SteamOS
+  device, and with 5.1 or 7.1 speakers (7.1 Speakers on or off), the sound is unchanged.
+- **Black pictures at the start of the first race after installing**: a Quick Race could begin with
+  several seconds of black or incomplete pictures while its shaders were built (4 to 6 seconds on a
+  Mac). The game now waits for them instead, once: about 8 seconds on that Mac, about 25 seconds on
+  a slow Windows laptop.
+- **Zstandard 1.6.0, for texture mods** (from feelbadinc's PR #109): the decoder that unpacks
+  texture mods' `.zst` files is updated from 1.5.7 to 1.6.0, which fixes CVE-2026-124851 (streaming
+  decompression of a malformed file could expose uninitialized memory). Texture mods are its only
+  use, so nothing else in the game changes.
+- A single picture could come out black, with only the dials on it, the first time in a session the
+  game changed how it draws a race. It showed on a phone; on other systems it mostly fell into the
+  race's opening fade. Windows had most of this fix already.
+- Windows: an install into a folder you choose now puts a SpeedBreaker shortcut to SpeedBreaker.exe
+  in it, and the last installer page says where SpeedBreaker.exe is, with a button for a desktop
+  shortcut (#141).
+- Mac: Cmd+, opens and closes the settings again. Since v0.2.0 one press did both at once, so
+  nothing seemed to happen.
+- A game copy set up by hand (game/files, or Documents/game/files on iPhone and iPad) with files
+  missing or cut short is no longer started, where it crashed: the game says the copy is incomplete
+  and the log names the files.
+- SteamOS: the launcher deletes the libraries an update unpacked over the old folder left in `lib/`.
+- SteamOS: if the system is too old for the download, the launcher now says so ("SpeedBreaker needs
+  a newer SteamOS.") instead of closing with no message.
+
 ## v0.2.8
 
 ### What's new

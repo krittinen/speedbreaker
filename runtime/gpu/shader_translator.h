@@ -17,6 +17,7 @@
 #pragma once
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace gpu
@@ -78,6 +79,9 @@ namespace gpu
         // Its early out (ShadowPcfEarlyOut()): -1 as the environment says, 0
         // off, 1 on.
         int shadowPcfEarly = -1;
+        // A vertex's words read together (VertexWordsAhead()): -1 as the
+        // environment says, 0 each by itself, 1 together.
+        int vertexWords = -1;
     };
 
     // Sun shadow PCF (GitHub #90): the default translation; Settings >
@@ -108,6 +112,22 @@ namespace gpu
     // come from the ring's storage buffer rather than the uniform buffer.
     bool RelativeConstantsFromRing();
 
+    // Constant reads name their place in the block outright (u.c[0u + 3u]):
+    // the renderer has the vertex shader's constants at 0 and the pixel
+    // shader's at 256 in every draw, and a driver keeps reads at fixed places
+    // in fast registers, which it can't with a base from the push constants.
+    // NFSMW_FIXED_CONST_BASE=0: that base, as before (an A/B switch: the same
+    // constants).
+    bool FixedConstantBase();
+
+    // A vertex's words are read together: one look at where the vertex is
+    // (the draw's copy in the ring, or guest memory), then its words side by
+    // side, for every fetch by the draw's own vertex index. Before, each word
+    // of each fetch searched the draw's four copied ranges by itself. A vertex
+    // that isn't in a copy as a whole is read from guest memory.
+    // NFSMW_VERTEX_WORDS=0 reads them so again (an A/B switch: the same words).
+    bool VertexWordsAhead();
+
     // Registers as separate variables (r0, r1, ...) instead of the array r[]
     // in shaders without relative register addressing: bit 0 vertex, bit 1
     // pixel shaders. AMD's Windows driver (RX 6000) picks the wrong lighting
@@ -117,6 +137,9 @@ namespace gpu
     // NFSMW_SCALAR_REGS=0..3 overrides it.
     void SetScalarRegistersDefault(uint32_t stageMask);
     uint32_t ScalarRegisters();
+    // Renderer patches use array-form snippets; match and replace in either translated register form.
+    // False leaves the shader untouched (missing statement or a dynamically indexed scalar snippet).
+    bool ReplaceShaderStatement(std::string& glsl, std::string_view find, std::string_view replacement, uint32_t registerCount);
 
     // `ucode` is in host byte order (swap the guest's big-endian words first).
     TranslatedShader TranslateShader(ShaderStage stage, const uint32_t* ucode, size_t dwordCount);
