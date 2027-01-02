@@ -3,37 +3,86 @@
 // vulkan/vulkan_pipeline_cache.cc.
 #include <stdafx.h>
 #include "renderer.h"
+#include "command_processor.h"
 #include <cpu/guest_thread.h>
 #include <cpu/host_cpu.h>
 #include <cpu/guest_time.h>
+#include <cpu/backoff.h>
 #include <debug/timeline.h>
 #include <unordered_set>
 #include "block_ranges.h"
 #include "covers.h"
+#include "bloom.h"
+#include "cube_aa.h"
+#include "edram_clears.h"
 #include "edge_bars.h"
+#include "gpu_markers.h"
+#include "index_binding.h"
+#include "index_scan.h"
 #include "memory_plan.h"
+#include "motion_vector_frame.h"
+#include "motion_vectors.h"
+#include "motion_blur_pause.h"
+#include "motion_blur_spread.h"
+#include "command_processor.h"
+#include "pass_area.h"
+#include "pass_cut.h"
 #include "pipeline_cache_header.h"
+#include "shader_store.h"
+#include "pipeline_wait.h"
+#include "push_sets.h"
 #include "shader_translator.h"
+#include "skeletal_shader.h"
+#include "skeletal_vectors.h"
+#include "slot_bits.h"
 #include "zpd_report.h"
 #include "depth24_glsl.h"
 #include "depth_only.h"
 #include "render_scale.h"
+#include "resolve_case.h"
+#include "ring_slots.h"
 #include "shared_memory_glsl.h"
+#include "shadow_lend.h"
+#include "sharp_ui.h"
+#include "anisotropy_auto.h"
+#include "shadow_auto.h"
+#include "shadow_ab.h"
 #include "split_views.h"
+#include "still_store.h"
+#include "target_layouts.h"
+#include "texture_override.h"
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+#include "shadow_copy_default.h"
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+#include "shadow_defer_default.h"
+#endif
+#ifdef __ANDROID__
+#include "bc_decode_glsl.h"
+#include "cp_stats.h"
+#include "cp_tune.h"
+#include "compiler_turns.h"
+#include "tiler_passes.h"
+#include "tiler2.h"
+#include <platform/android.h>
+#endif
 #include "xenos/registers.h"
 
 #include <kernel/vmem.h>
 #include <kernel/write_watch.h>
 #include <report/report.h>
+#include <ui/ui.h>
 #include <video/presenter.h>
 #include <video/picture_fit.h>
 #include <video/scale_budget.h>
 #include <game/hfr.h>
+#include <game/skeletal_motion.h>
 #include <user/paths.h>
 #include <user/settings.h>
 #include <game/cover_callers.h>
 #include <game/split_screen.h>
 #include <game/ultrawide.h>
+#include <game/movie_pacing.h>
 
 #include <glslang/Include/glslang_c_interface.h>
 #include <glslang/Public/resource_limits_c.h>
@@ -131,6 +180,24 @@ namespace gpu::renderer
         const uint32_t* s_regs = nullptr;
         PFN_vkCmdPushDescriptorSetKHR s_pushDescriptorSet = nullptr;
         Stats s_stats{};
+        // Every Apple build runs on an Apple GPU (Metal through MoltenVK; the Mac
+        // app is arm64 only): gpu::HostScaledResolves and gpu::AutoShadowScale
+        // take it.
+#ifdef __APPLE__
+        constexpr bool kAppleGpu = true;
+#else
+        constexpr bool kAppleGpu = false;
+#endif
+        // An Intel integrated GPU, which the presenter tells on Windows and
+        // desktop Linux only: gpu::AutoShadowScale takes it.
+        bool IntelIntegratedGpu()
+        {
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+            return s_vk && s_vk->integratedGpuDefaults;
+#else
+            return false;
+#endif
+        }
         // NFSMW_GPU_EXP bitmask, for performance experiments: 1 skip draw
         // calls, 2 skip resolve copies, 4 skip texture loads, 8 bind 1x1
         // placeholders instead of textures.
@@ -141,9 +208,14 @@ namespace gpu::renderer
         // (iPad race frame: 46 -> 20 passes; heavy scenes ~4 ms less GPU
         // time) and Turnip on arm64 Linux (Steam Frame: 37 -> 21 passes,
         // -0.3 ms GPU a busy frame); off elsewhere until measured there.
-        // Lighter passes (NFSMW_UNTILED_AREA, NFSMW_PASS_BARRIER): Apple only.
-        // On the Frame the smaller area cost +0.3 ms (Turnip chooses tiled
-        // or direct rendering by the area) and the barrier changed nothing.
+        // Lighter passes (NFSMW_UNTILED_AREA, NFSMW_PASS_BARRIER): Apple, and
+        // Android (Mali). On the Frame the smaller area cost +0.3 ms (Turnip
+        // chooses tiled or direct rendering by the area) and the barrier
+        // changed nothing. Pixel 7 Pro (Mali-G710), scripted drag race at
+        // 1x, same-run alternating windows (Android M2, on v0.1.9): the area
+        // -1.8 ms of GPU busy (118 MB a frame loaded and stored instead of
+        // 270); the barrier level 2 against 0, 45.5 ms against 51.4 (22.0
+        // fps against 19.4, throttled) and 8-25% more fps in every pair.
         // Windows: both on an Intel integrated GPU, chosen by the device in
         // Initialize (PassDefaultsForDevice), but for the pass barrier (see
         // s_passBarrierLevel: the untiled area alone there). On a UHD 620
@@ -152,22 +224,26 @@ namespace gpu::renderer
         // ~0.1), fewer +0.55 (+0.10 to +0.81), together with occlusion
         // counting +1.8 (-4.0 ms GPU); no artifact seen in the parked race's
         // captures (by eye: they aren't the same game frame). AMD's APUs
-        // and discrete GPUs there are unmeasured: off. Each variable
-        // overrides.
+        // and discrete GPUs there are unmeasured: off. Desktop Linux: the
+        // same on an Intel integrated GPU, as on Windows (GitHub #121: an
+        // Arrow Lake laptop with Mesa's ANV, these with the shadow map's copy
+        // and deferred shadow resolves: GPU executing -1.3 to -2.6 ms a race
+        // frame, passes 34 -> 21 a frame, 46.2 -> 50.7 fps); every other GPU
+        // there off, as before. Each variable overrides.
 #if defined(__APPLE__) || (defined(__linux__) && defined(__aarch64__))
         constexpr bool kFewerPasses = true;
 #else
         constexpr bool kFewerPasses = false;
 #endif
-#ifdef __APPLE__
+#if defined(__APPLE__) || defined(__ANDROID__)
         constexpr bool kLighterPasses = true;
 #else
         constexpr bool kLighterPasses = false;
 #endif
         // What follows kFewerPasses and kLighterPasses: constants of the
-        // build, but on Windows PassDefaultsForDevice sets them once, before
-        // the first frame, where their variables are unset.
-#ifdef _WIN32
+        // build, but on Windows and desktop Linux PassDefaultsForDevice sets
+        // them once, before the first frame, where their variables are unset.
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
 #define PASS_CONST
 #else
 #define PASS_CONST const
@@ -212,11 +288,20 @@ namespace gpu::renderer
             return t;
         }
 
+        // VK_ERROR_DEVICE_LOST anywhere: the report on where the GPU was, then
+        // the end (below, after the completion thread).
+        [[noreturn]] void DeviceLost(const char* where);
+        // Android: the driver's own last warnings and errors (below).
+        void LogDriverMessages(const char* prefix);
+
         void Check(VkResult r, const char* what)
         {
             if (r != VK_SUCCESS)
             {
                 fprintf(stderr, "[renderer] %s failed: %d\n", what, int(r));
+                if (r == VK_ERROR_DEVICE_LOST)
+                    DeviceLost(what);
+                LogDriverMessages("[renderer]   ");
                 abort();
             }
         }
@@ -280,6 +365,11 @@ namespace gpu::renderer
         constexpr VkDeviceSize kSharedPart = 128ull << 20;
         constexpr uint32_t kSharedPartBinding = 13;
         bool s_splitMemory = false;
+        // Turnip: the SM3 multiply's zero test on the exponent bits (XMUL_BITS,
+        // gpu/shader_translator.cpp): Mesa 27.0.0-devel (SteamOS 0.5.11) forms
+        // fmadz from the float form and its ir3 backend crashes on it.
+        // NFSMW_XMUL_BITS=1|0 forces the choice.
+        bool s_xmulBits = false;
         VkDescriptorBufferInfo s_sharedInfo[4]{};  // the binding(s): [0] alone, or the four parts
 
         void SetSharedInfo()
@@ -329,6 +419,10 @@ namespace gpu::renderer
         // and when guest memory is imported instead: gpu/memory_plan.h.
         // NFSMW_SHARED_MEMORY=import|shadow overrides the choice.
         bool s_shadowMode = false;
+        bool s_shadowCached = false;  // that copy is in memory the CPU caches
+#ifdef __ANDROID__
+        uint8_t* s_shadowCopyHost = nullptr;  // the GPU's copy of guest memory, CPU-mapped (NFSMW_CP_STATIC_VERTICES_VERIFY)
+#endif
         bool s_shadowInVram = false;  // (the "ready" line)
         std::unordered_map<uint64_t, uint64_t> s_shadowSynced;  // range -> writewatch::Current() at its last sync
 
@@ -343,16 +437,57 @@ namespace gpu::renderer
         // One slot per in-flight submission, so a slot is reused only after
         // the GPU finished with it.
         constexpr uint32_t kSlots = 12;
+#ifdef __ANDROID__
+        // NFSMW_RING_SLOT (gpu/tiler2.h; Android, on by default: 32 MB): the slots
+        // are its level's size apart (16 MB at 0); s_ringSlotFill is what a
+        // submission may fill of one (the level's size, or 16 MB in alt's off
+        // windows: set each frame by Tiler2OnSwap).
+        const gpu::tiler::Switch s_ringSlot = gpu::tiler::SwitchFromEnv("NFSMW_RING_SLOT", gpu::tiler2::kRingSlotDefault);
+        const VkDeviceSize kSlotSize = gpu::tiler2::RingSlotBytes(s_ringSlot.level);
+        const VkDeviceSize kRingSize = kSlots * kSlotSize;
+        VkDeviceSize s_ringSlotFill = gpu::tiler2::RingSlotBytes(s_ringSlot.alt ? 0 : s_ringSlot.level);
+#else
         constexpr VkDeviceSize kSlotSize = 16ull << 20;
         constexpr VkDeviceSize kRingSize = kSlots * kSlotSize;
+#endif
         VkBuffer s_ring = VK_NULL_HANDLE;
         VkDeviceMemory s_ringMemory = VK_NULL_HANDLE;
         uint8_t* s_ringHost = nullptr;
         VkDeviceSize s_ringOffset = 0;
+        // Whether a shader's descriptor of the ring is the data's slot alone
+        // (gpu/ring_slots.h: a GPU that can't bind the whole ring); then
+        // offsets for shaders count from the slot's start. Offsets for
+        // commands (index buffers, copies) are always the ring's.
+        bool s_ringBySlot = false;
+        // Behind the slots, in the same buffer: vertices and index lists that
+        // don't change (gpu/still_store.h), from kRingSize on. A draw's index
+        // list can come from there on any GPU, its vertices only where the
+        // shaders see the ring whole.
+        bool s_stillIndices = false, s_stillVertices = false;
+        VkDeviceSize s_ringBound = kRingSize;  // what a shader's descriptor of the whole ring binds
+        VkDescriptorBufferInfo RingInfo(VkDeviceSize offset)
+        {
+            const gpu::ring::Range r = gpu::ring::Bound(s_ringBySlot, offset, kSlotSize, s_ringBound);
+            return { s_ring, r.base, r.size };
+        }
+        uint32_t RingForShader(VkDeviceSize offset) { return uint32_t(gpu::ring::InBound(s_ringBySlot, offset, kSlotSize)); }
 
         // XenosConstants (shader_translator.cpp): c[512], fetch[48], bools[2],
-        // loops[8], drawInfo[4], each a vec4/uvec4.
+        // loops[8], drawInfo[4], each a vec4/uvec4: the block every shader shares with the
+        // game, unchanged.
         constexpr uint32_t kConstantsSize = (512 + 48 + 2 + 8 + 4) * 16;
+        // Per-draw data for the velocity variants is appended after the guest constants in the
+        // ring's storage buffer instead (read through g_ring at pc.constRing + offset, like the
+        // skeletal previous constants), so the shaders' XenosConstants block does not grow: the
+        // vehicle's velocity data (6 vec4s: [0..3] the reprojection matrix, [4] the guest clip
+        // position of a fragment from gl_FragCoord as (x scale, y scale, x offset, y offset),
+        // [5].x the "not written" marker, [5].y the y scale) and, after it, skeletalPrevious.
+        constexpr uint32_t kVehicleInfoOffset = kConstantsSize;
+        constexpr uint32_t kVehicleInfoBytes = 6 * 16;
+        constexpr uint32_t kSkeletalOffset = kVehicleInfoOffset + kVehicleInfoBytes;
+        static_assert(kVehicleInfoOffset == skeletal_shader::kVehicleInfoOffset);
+        static_assert(kVehicleInfoBytes == skeletal_shader::kVehicleInfoBytes);
+        static_assert(kSkeletalOffset == skeletal_shader::kPreviousOffset);
 
         // Image memory. Images are bound at offsets into blocks of device
         // memory (64 MB; gpu/block_ranges.h keeps each block's free ranges),
@@ -392,6 +527,33 @@ namespace gpu::renderer
             ImageBlock* block = nullptr;  // bound at `offset` in this block, if any
             VkDeviceSize offset = 0;
         };
+
+        // A depth image that a texture can sample in place (deferred shadow
+        // resolves, see ShadowLend): an EDRAM depth target's, shared by the
+        // target (while it still renders into it), the texture (while it
+        // samples it) and the deferred resolve (while it may still have to
+        // write guest memory from it). Whoever lets go last returns it to the
+        // pool (never destroyed: two or three 1600x1600 images in a race).
+        struct PooledDepth
+        {
+            Image image;
+            VkImageView sampleView = VK_NULL_HANDLE;          // depth aspect (resolves)
+            std::unordered_map<uint32_t, VkImageView> views;  // depth aspect, by a texture's swizzle
+            VkImageView stencilView = VK_NULL_HANDLE;         // stencil aspect (NFSMW_SHADOW_VERIFY's copy check only)
+            VkFormat format = VK_FORMAT_UNDEFINED;
+            uint32_t width = 0, height = 0;
+        };
+        // (Never destroyed: a shared pointer may let go during exit.)
+        std::vector<PooledDepth*>& DepthPool()
+        {
+            static auto* pool = new std::vector<PooledDepth*>;
+            return *pool;
+        }
+        uint32_t s_lendImages = 0;  // pooled depth images made
+        std::shared_ptr<PooledDepth> ShareDepth(PooledDepth* d)
+        {
+            return std::shared_ptr<PooledDepth>(d, [](PooledDepth* back) { DepthPool().push_back(back); });
+        }
 
         const bool s_imagePool = [] { const char* v = std::getenv("NFSMW_IMAGE_POOL"); return !v || v[0] != '0'; }();
         const VkDeviceSize s_blockSize = [] {
@@ -567,7 +729,8 @@ namespace gpu::renderer
         // Image (nothing kept) instead of aborting.
         Image CreateImage(VkImageType type, VkFormat format, VkExtent3D extent, uint32_t layers,
             VkImageUsageFlags usage, VkImageViewType viewType, VkImageAspectFlags aspect, VkImageCreateFlags flags = 0,
-            uint32_t levels = 1, const void* imageNext = nullptr, const void* viewNext = nullptr, bool fallible = false)
+            uint32_t levels = 1, const void* imageNext = nullptr, const void* viewNext = nullptr, bool fallible = false,
+            VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT)
         {
             HitchTimer hitchTimer(s_hitch.imageMs);
             s_hitch.images++;
@@ -581,7 +744,7 @@ namespace gpu::renderer
             ici.extent = extent;
             ici.mipLevels = levels;
             ici.arrayLayers = layers;
-            ici.samples = VK_SAMPLE_COUNT_1_BIT;
+            ici.samples = samples;
             ici.tiling = VK_IMAGE_TILING_OPTIMAL;  // (image memory blocks hold nothing linear)
             ici.usage = usage;
             ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
@@ -669,6 +832,23 @@ namespace gpu::renderer
             img = {};
         }
 
+        // Frees the pooled depth images nobody holds (the GPU idle). A change
+        // of the shadow size leaves the old size's behind, never reused.
+        void DrainDepthPool()
+        {
+            auto& pool = DepthPool();
+            for (PooledDepth* d : pool)
+            {
+                for (auto& [swizzle, view] : d->views)
+                    vkDestroyImageView(s_dev, view, nullptr);
+                if (d->sampleView && d->sampleView != d->image.view)
+                    vkDestroyImageView(s_dev, d->sampleView, nullptr);
+                DestroyImage(d->image);
+                delete d;
+            }
+            pool.clear();
+        }
+
         // ---------------------------------------------------------------
         // Command recording
 
@@ -689,6 +869,7 @@ namespace gpu::renderer
             VkCommandBuffer cmd = VK_NULL_HANDLE;
             VkFence fence = VK_NULL_HANDLE;
             bool inFlight = false;
+            gpu::pushsets::Arena pushSets;  // (a driver without push descriptors: gpu/push_sets.h)
             // A write whose `event` is set runs as soon as the GPU passes that
             // point of the command buffer (vkCmdSetEvent after the work it
             // follows); the rest run when the whole submission completes.
@@ -698,18 +879,24 @@ namespace gpu::renderer
             uint64_t number = 0;           // s_submissionCounter when submitted (write-watch guard)
             size_t unsignaled = 0;         // first write not yet covered by an event
             std::chrono::steady_clock::time_point submitted;
+            // For the device-loss and hang reports: the call site that
+            // submitted it (SubmitRecorded's `why`), the game frame, its
+            // draws, and its first and last GPU marker steps (0: none).
+            int why = 0;
+            uint64_t frame = 0;
+            uint32_t draws = 0;
+            uint32_t firstStep = 0, lastStep = 0;
             // NFSMW_OCCLUSION=1 (else always empty): the segments recorded
             // here, harvested at completion, then the END reports, in order.
             std::vector<ZpdSegment> zpdSegments;
             std::vector<ZpdEnd> zpdEnds;
-#ifdef _WIN32
             // NFSMW_BLACK_CHECK=1: the present whose front image this
             // submission probes (its entry in s_black.host, else -1).
             int32_t blackEntry = -1;
             uint64_t blackFrame = 0;
             double blackSec = 0;
+            uint32_t blackTexels = 0;  // of the front image
             uint32_t blackDraws = 0, blackWaiting = 0, blackResolves = 0;  // the game's work for that frame
-#endif
         };
         // NFSMW_FENCE_EVENTS=0 disables mid-buffer fence publication.
         const bool s_fenceEvents = [] { const char* v = std::getenv("NFSMW_FENCE_EVENTS"); return !v || v[0] != '0'; }();
@@ -725,6 +912,7 @@ namespace gpu::renderer
             if (how)
                 timeline::Mark(timeline::WriteAtComplete);
             write.fn();
+            backoff::NoteGpuProgress();  // a D3D GPU wait may be polling for it
         }
         // GPU busy time: sum over submissions of the time from max(submit,
         // previous completion) to completion (completion-thread wake-up).
@@ -737,11 +925,29 @@ namespace gpu::renderer
         // NFSMW_PASS_PROFILE=<frame>: time every render pass of one frame and
         // print them (targets, area, draws, GPU us). 256 passes max.
         const int s_profileFrame = [] { const char* v = std::getenv("NFSMW_PASS_PROFILE"); return v ? std::atoi(v) : -1; }();
+        // NFSMW_PASS_PROFILE=<frame>/<every> (GitHub #106): again every <every>
+        // frames after it (2 or more), each frame printed as one is.
+        const uint32_t s_profileEvery = [] {
+            const char* v = std::getenv("NFSMW_PASS_PROFILE");
+            const char* slash = v ? strchr(v, '/') : nullptr;
+            return slash ? uint32_t(std::max(0, std::atoi(slash + 1))) : 0u;
+        }();
+        uint64_t s_profiledFrame = 0;
         VkQueryPool s_passQueries = VK_NULL_HANDLE;
+        uint64_t s_frame = 0;
         // Per profiled pass, also what was recorded in the gap before it:
         // resolves, texture uploads, submissions, guest memory synced to the
         // GPU copy (KB).
-        struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0; };
+        // lrzAlways, lrzBlend: the first draw (its index in the pass, -1:
+        // none) of what Turnip's LRZ notes name, as far as this renderer's
+        // state tells (no blend factor or shader analysis): a depth write
+        // with ALWAYS or NOT_EQUAL ("Disabling LRZ because 'Depth write +
+        // ALWAYS/NOT_EQUAL'": off for the rest of the pass), a depth write
+        // with blending or a partial colour write mask on an attachment it
+        // writes ("Disabling LRZ write for the rest of the RP because 'Depth
+        // write + blending'").
+        struct PassInfo { std::string desc; uint32_t draws = 0; uint32_t slot, query; uint32_t resolves = 0, uploads = 0, submits = 0; uint64_t shadowKB = 0;
+            int32_t lrzAlways = -1, lrzBlend = -1; };
         struct GapCounters { uint64_t resolves = 0, uploads = 0, submits = 0, shadowBytes = 0; } s_gapLast;
         std::vector<PassInfo> s_passInfos;
         bool s_profiling = false;
@@ -752,10 +958,15 @@ namespace gpu::renderer
         Submission s_submissions[kSlots];
         uint32_t s_slot = 0;
         uint64_t s_submissionCounter = 1;       // bumps on every submit
+        uint64_t s_completedSubmission = 0;     // guarded by s_submitMutex
         VkDeviceSize s_lastConstantsOffset = 0;
         uint64_t s_lastConstantsSubmission = 0; // submission holding s_lastConstantsOffset
         const void* s_lastConstLayoutVs = nullptr;  // the layout of that upload (see Draw)
         const void* s_lastConstLayoutPs = nullptr;
+        // The cached constants' per-draw vehicle block is the marker-only one (zero matrix, marker,
+        // y scale) with this SplitFrame() yScale: consecutive opaque marker draws reuse the upload.
+        bool s_lastConstMarkerOnly = false;
+        bool s_lastConstMarkerSplit = false;
         VkCommandBuffer s_cmd = VK_NULL_HANDLE;
         bool s_recording = false;
         std::chrono::steady_clock::time_point s_recordStart;
@@ -765,6 +976,175 @@ namespace gpu::renderer
         // NFSMW_LOG_LATENCY: time with nothing in flight (under s_submitMutex).
         std::chrono::steady_clock::time_point s_emptySince = std::chrono::steady_clock::now();
         double s_emptyUs = 0;
+
+        // GPU markers (NFSMW_GPU_MARKERS, the presenter decides the level:
+        // VulkanContext::gpuMarkers; gpu/gpu_markers.h; GitHub #57, #99,
+        // #101): each step of the GPU's work gets a number, which the GPU
+        // writes into host-visible memory as the step begins (vkCmdFillBuffer,
+        // its own slot) and once the barrier after it has passed (the done
+        // word), so that after a device loss (DeviceLost) or in a hang report
+        // the log names the step the GPU had finished and the one it had
+        // begun. With VK_NV_device_diagnostic_checkpoints each step is also a
+        // checkpoint (level 2: each draw too), which the driver reports per
+        // pipeline stage after the loss. Fills are transfer commands, outside
+        // passes only: a pass is one step, begun before it starts and done at
+        // its end's barrier. Steps come from the command processor and the
+        // presenter (MarkPresent): their numbers and the record are shared.
+        struct GpuMarkers
+        {
+            uint32_t level = 0;  // constant after Initialize
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            const volatile uint32_t* words = nullptr;  // gpu::markers::kWords
+            std::atomic<uint32_t> latest{ 0 };          // the newest step recorded (any thread)
+            std::mutex mutex;                           // the rings' writes (the CP and the presenter)
+            gpu::markers::StepRing steps;
+            gpu::markers::DrawRing draws;
+            gpu::markers::Step* pass = nullptr;         // CP: the open pass's record (its draws), or nullptr
+            uint32_t open = 0, marked = 0;              // CP: the newest step begun, and marked done
+            uint32_t drawInStep = 0, drawSeq = 0;       // CP
+            PFN_vkCmdSetCheckpointNV setCheckpoint = nullptr;
+            PFN_vkGetQueueCheckpointDataNV getCheckpoints = nullptr;
+            PFN_vkGetDeviceFaultInfoEXT getFaultInfo = nullptr;
+            // The completion thread: the done word when it last changed, and when.
+            std::atomic<uint32_t> seenDone{ 0 };
+            std::atomic<int64_t> seenDoneNs{ 0 };
+        };
+        GpuMarkers s_markers;
+        // NFSMW_GPU_MARKERS_EXP bitmask, to measure what the markers cost: 1
+        // write them with vkCmdUpdateBuffer instead of vkCmdFillBuffer, 2 no
+        // begun writes (the done word only), 4 no checkpoints.
+        const uint32_t s_markerExp = [] { const char* v = std::getenv("NFSMW_GPU_MARKERS_EXP"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+
+        // One marker word written from the GPU (outside a pass).
+        void MarkerWrite(VkCommandBuffer cmd, uint32_t word, uint32_t value)
+        {
+            if (s_markerExp & 1)
+                vkCmdUpdateBuffer(cmd, s_markers.buffer, VkDeviceSize(word) * 4, 4, &value);
+            else
+                vkCmdFillBuffer(cmd, s_markers.buffer, VkDeviceSize(word) * 4, 4, value);
+        }
+
+        int64_t SteadyNs() { return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+        // A new step's number and record (any thread; `submission` and
+        // `frame`: the command processor's, else 0).
+        uint32_t NewStep(gpu::markers::Kind kind, uint64_t submission, uint64_t frame, const char* fmt, va_list args)
+        {
+            std::lock_guard lock(s_markers.mutex);
+            uint32_t id = gpu::markers::NextId(s_markers.latest.load(std::memory_order_relaxed));
+            gpu::markers::Step& s = s_markers.steps.Put(id);
+            s.id = id;
+            s.kind = kind;
+            s.submission = submission;
+            s.frame = frame;
+            s.at = report::SessionSeconds();
+            vsnprintf(s.text, sizeof(s.text), fmt, args);
+            s_markers.latest.store(id, std::memory_order_release);
+            return id;
+        }
+
+        // Command processor, outside a pass, recording: a step begins here.
+        __attribute__((format(printf, 2, 3))) uint32_t StepBegin(gpu::markers::Kind kind, const char* fmt, ...)
+        {
+            if (!s_markers.level || !s_recording)
+                return 0;
+            va_list args;
+            va_start(args, fmt);
+            uint32_t id = NewStep(kind, s_submissionCounter, s_frame, fmt, args);
+            va_end(args);
+            if (!(s_markerExp & 2))
+                MarkerWrite(s_cmd, gpu::markers::BegunWord(id), id);
+            if (s_markers.setCheckpoint)
+                s_markers.setCheckpoint(s_cmd, reinterpret_cast<void*>(uintptr_t(gpu::markers::Checkpoint(id, 0))));
+            s_markers.open = id;
+            s_markers.drawInStep = 0;
+            s_markers.pass = nullptr;
+            return id;
+        }
+
+        // Command processor, right after a barrier that waits for all the
+        // work before it (every stage, transfers included): the newest step
+        // begun is done.
+        void StepDone()
+        {
+            if (!s_markers.level || s_markers.open == s_markers.marked || !s_recording)
+                return;
+            MarkerWrite(s_cmd, gpu::markers::kDoneWord, s_markers.open);
+            s_markers.marked = s_markers.open;
+        }
+
+        // Command processor, in a pass, just before a draw is recorded.
+        void StepDraw(uint64_t vs, uint64_t ps, uint32_t count, uint32_t primitive)
+        {
+            if (gpu::markers::Step* s = s_markers.pass)
+            {
+                if (!s->draws++)
+                    s->firstVs = vs, s->firstPs = ps;
+                s->lastVs = vs;
+                s->lastPs = ps;
+            }
+            if (s_markers.level < 2 || !s_markers.setCheckpoint)
+                return;
+            uint32_t index = ++s_markers.drawInStep;
+            {
+                std::lock_guard lock(s_markers.mutex);
+                uint32_t seq = s_markers.drawSeq = s_markers.drawSeq + 1 ? s_markers.drawSeq + 1 : 1;
+                gpu::markers::Draw& d = s_markers.draws.Put(seq);
+                d = { seq, s_markers.open, index, vs, ps, count, primitive };
+            }
+            s_markers.setCheckpoint(s_cmd, reinterpret_cast<void*>(uintptr_t(gpu::markers::Checkpoint(s_markers.open, index))));
+        }
+
+        // Initialize: the marker buffer (host-visible, coherent: the CPU reads
+        // the GPU's writes without a flush, also once the device is lost).
+        // The level is set last: until then no step is marked.
+        void CreateGpuMarkers()
+        {
+            const uint32_t level = s_vk->gpuMarkers;
+            if (!level)
+                return;
+            VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+            bci.size = VkDeviceSize(gpu::markers::kWords) * 4;
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            VkMemoryRequirements req{};
+            uint32_t type = 0;
+            void* mapped = nullptr;
+            bool ok = vkCreateBuffer(s_dev, &bci, nullptr, &s_markers.buffer) == VK_SUCCESS;
+            if (ok)
+            {
+                vkGetBufferMemoryRequirements(s_dev, s_markers.buffer, &req);
+                type = FindMemoryType(req.memoryTypeBits, want);
+                ok = (s_memProps.memoryTypes[type].propertyFlags & want) == want;
+            }
+            VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = type;
+            ok = ok && vkAllocateMemory(s_dev, &mai, nullptr, &s_markers.memory) == VK_SUCCESS &&
+                vkBindBufferMemory(s_dev, s_markers.buffer, s_markers.memory, 0) == VK_SUCCESS &&
+                vkMapMemory(s_dev, s_markers.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
+            if (!ok)
+            {
+                fprintf(stderr, "[renderer] GPU markers (NFSMW_GPU_MARKERS=%u): no host-visible coherent memory for them: off\n", level);
+                return;
+            }
+            memset(mapped, 0, size_t(bci.size));
+            s_markers.words = static_cast<const volatile uint32_t*>(mapped);
+            s_markers.setCheckpoint = (s_markerExp & 4) ? nullptr : s_vk->cmdSetCheckpoint;
+            s_markers.getCheckpoints = (s_markerExp & 4) ? nullptr : s_vk->getQueueCheckpointData;
+            s_markers.getFaultInfo = s_vk->getDeviceFaultInfo;
+            s_markers.level = level;
+            fprintf(stderr, "[renderer] GPU markers %u (NFSMW_GPU_MARKERS): each pass, resolve, upload, copy and clear writes its number from "
+                "the GPU (memory type %u, flags %X%s); checkpoints %s; device fault info %s. After a device loss or in a hang report the log "
+                "names the step the GPU had finished and the one it had begun.\n", level, type, unsigned(s_memProps.memoryTypes[type].propertyFlags),
+                s_markerExp ? std::format("; NFSMW_GPU_MARKERS_EXP={}: {}{}", s_markerExp, (s_markerExp & 1) ? "vkCmdUpdateBuffer" : "vkCmdFillBuffer",
+                    (s_markerExp & 2) ? ", done words only" : "").c_str() : "",
+                !s_markers.setCheckpoint ? "no (no VK_NV_device_diagnostic_checkpoints)" : level >= 2 ? "at each step and draw"
+                    : "at each step (NFSMW_GPU_MARKERS=2: each draw too)",
+                s_markers.getFaultInfo ? "yes (VK_EXT_device_fault)" : "no (no VK_EXT_device_fault)");
+        }
 
         // Occlusion queries counted on the GPU (NFSMW_OCCLUSION=1; the
         // presenter decides: VulkanContext::occlusionCounting). Command
@@ -818,6 +1198,19 @@ namespace gpu::renderer
         }
 
         void EndPass();
+        // Deferred shadow resolves (see ShadowLend): before a pass writes a
+        // depth target (whole: it clears all of it first), before guest
+        // memory is read (a texture load), before a texture's own image is
+        // written (whole: all of it).
+        struct RenderTarget;
+        void LendTargetWrite(RenderTarget* rt, bool whole);
+        void LendGuestRead(uint32_t base, uint32_t size);
+        // NFSMW_SHADOW_EXP bitmask (measurement only, v020 shadows-mobile): 1
+        // the sun shadow map's resolves store only into its cached texture,
+        // not guest memory; 2 they're skipped (an upper bound: stale maps); 4
+        // its depth passes load and store no stencil. NFSMW_SHADOW_EXP_ALT=1:
+        // only in odd 120-frame windows.
+        bool ShadowExpOn(uint32_t bit);
         // Bumped when the command buffer's graphics state is unknown (a new
         // command buffer; compute work, which shares the push constants).
         uint64_t s_stateEpoch = 1;
@@ -907,6 +1300,7 @@ namespace gpu::renderer
             }
             vkResetFences(s_dev, 1, &sub.fence);
             vkResetCommandBuffer(sub.cmd, 0);
+            sub.pushSets.Begin(sub.cmd);
             s_cmd = sub.cmd;
             VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
             bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -914,6 +1308,10 @@ namespace gpu::renderer
             s_recording = true;
             s_stateEpoch++;
             s_recordStart = std::chrono::steady_clock::now();
+            sub.frame = s_frame;
+            sub.draws = 0;
+            sub.firstStep = gpu::markers::NextId(s_markers.latest.load(std::memory_order_relaxed));
+            sub.lastStep = 0;
             if (s_timestamps)
             {
                 vkCmdResetQueryPool(s_cmd, s_timestamps, s_slot * 2, 2);
@@ -939,27 +1337,269 @@ namespace gpu::renderer
         // 4 SubmitIfDue, 5 Flush, 6 QueueWrite on an idle GPU, 7 present, 8 after a draw
         // to a starving GPU, 9 after a resolve or upload to one (SubmitIfStarving).
         uint32_t s_submitWhy[10] = {};
+#ifdef __ANDROID__
+        // NFSMW_PASS_PROFILE (Android): the submits since the last profiled
+        // pass by reason (gpu/tiler2.h's names), for its line; "" if none.
+        uint32_t s_profileWhyLast[10] = {};
+        std::string ProfileSubmitWhy()
+        {
+            std::string s;
+            for (int i = 0; i < 10; i++)
+                if (const uint32_t n = s_submitWhy[i] - s_profileWhyLast[i])
+                    s += std::format("{}{} {}", s.empty() ? " (submits: " : ", ", gpu::tiler2::kSubmitWhyNames[i], n);
+            memcpy(s_profileWhyLast, s_submitWhy, sizeof(s_submitWhy));
+            return s.empty() ? s : s + ")";
+        }
+#endif
         const uint32_t s_logTextureUse = [] { const char* v = std::getenv("NFSMW_LOG_TEXTURE_USE"); return v ? uint32_t(strtoul(v, nullptr, 16)) : 0u; }();
         bool s_drawUsesLoggedTexture = false;
         bool s_drawScaled = false;  // the current draw renders into scaled targets (internal resolution)
+        // NFSMW_BLOOM (gpu/bloom.h, GitHub #106; unset: auto; off: as before
+        // v0.2.7): the bloom chain's surfaces at the scene's scale, the
+        // combine's B-spline reads of them, the first pass's whole-area reads.
+        uint32_t s_bloom = gpu::bloom::kOff;
+        // NFSMW_BLOOM=auto: s_bloom is gpu::bloom::AutoMode of the scene's
+        // scale, taken again whenever that changes (BloomAuto).
+        bool s_bloomAuto = gpu::bloom::kAutoByDefault;
+        // NFSMW_BLOOM=alt (a test aid, as NFSMW_CUBE_AA=alt): the modes of
+        // gpu::bloom::kAltOrder in turn, a [perf] window each (BloomAlt;
+        // NFSMW_BLOOM_ALT_FRAMES=<n>: n frames each).
+        bool s_bloomAlt = false;
+        uint32_t s_bloomAltWindow = gpu::bloom::kAltWindow;
+        // NFSMW_BLOOM_LOG=1 (a diagnostic): each pixel shader that reads one
+        // of the chain's resolved textures, once per shader, slot and target.
+        const bool s_bloomLog = [] { const char* v = std::getenv("NFSMW_BLOOM_LOG"); return v && v[0] && v[0] != '0'; }();
+        std::unordered_set<uint32_t> s_bloomLogDests;
+        std::unordered_set<uint64_t> s_bloomLogSeen;
+        // The combines the filter applies to (NFSMW_BLOOM_PS; unset: a race
+        // frame's and the camera shots', gpu::bloom::kCombines).
+        uint64_t s_bloomPs[8] = { gpu::bloom::kCombines[0], gpu::bloom::kCombines[1] };
+        uint32_t s_bloomPsCount = gpu::bloom::kCombineCount;
+        bool s_drawIntoBloomChain = false;  // the current draw renders into the chain's scaled surfaces (NFSMW_BLOOM=scale)
         bool s_logDrawsNow = false;
+        // NFSMW_LOG_DRAWS_DETAIL=1 (with NFSMW_LOG_DRAWS, GitHub #106): each
+        // logged draw of at most 6 vertices (the post-processing passes, the
+        // HUD's quads) also gets its targets' scales, its textures' fetch
+        // constants (size, format, filters, clamps) and what was bound for
+        // them, its pixel and vertex shaders' float constants and its first
+        // vertices; and the frame's resolves are logged as NFSMW_LOG_RESOLVES
+        // does.
+        const bool s_logDrawDetail = [] { const char* v = std::getenv("NFSMW_LOG_DRAWS_DETAIL"); return v && v[0] && v[0] != '0'; }();
         std::string s_loggedTextureFetch;
         uint32_t s_drawsSinceCheck = 0;
-        bool s_submitAfterDraw = false;  // mid-batch submit to a starving GPU (eager writes)
+        int s_submitAfterDraw = 0;  // mid-batch submit (eager writes): 8 to a starving GPU, 2 a waiting thread asked, 0 none
+        // NFSMW_PASS_CUT (gpu/pass_cut.h): whether a submit may cut a guest
+        // pass that could wait for its end; whether the guest has drawn since
+        // its last resolve; whether the last submit went out in between, and
+        // which (the next pass on the same targets then goes on with the cut
+        // one).
+        gpu::pass_cut::Mode s_passCut = gpu::pass_cut::Mode::Cut;  // Initialize: the device's
+        bool s_guestPassOpen = false, s_guestPassCut = false;
+        // Ring slots the recording has taken beyond its own (TakesNext), and
+        // how often that has happened.
+        uint32_t s_ringMore = 0;
+        uint64_t s_ringMoreTotal = 0;
+        int s_guestPassCutWhy = 0;
+        bool PassStaysWhole(int why, bool over = false)
+        {
+            return gpu::pass_cut::Waits(gpu::pass_cut::Whole(s_passCut, s_frame), s_guestPassOpen, why, over);
+        }
+        // Takes a waiting guest thread's request; whether it needs a submit.
+        bool TakeSubmitRequest()
+        {
+            return writewatch::g_submitRequested.exchange(false) &&
+                gpu::pass_cut::Answers(gpu::pass_cut::Whole(s_passCut, s_frame), s_guestPassOpen, writewatch::g_submitWanted.load(), s_submissionCounter);
+        }
+        // Until when the idle loop holds the recording for its open pass.
+        std::chrono::steady_clock::time_point PassHeldUntil()
+        {
+            static const std::chrono::microseconds idle{ [] { const char* v = std::getenv("NFSMW_PASS_HOLD_US"); return v ? int64_t(std::atoll(v)) : 4000; }() };
+            std::lock_guard lock(s_submitMutex);
+            return gpu::pass_cut::HeldUntil(s_recordStart, s_emptySince, !s_inFlight.empty(), idle);
+        }
         double s_queueLockUs = 0, s_queueSubmitUs = 0;  // waiting for the queue lock, in vkQueueSubmit
+#ifdef __ANDROID__
+        // NFSMW_PASS_SUBMIT (gpu/tiler_passes.h; Android, off unless set):
+        // the held submit's reason (0: none; PassSubmitHold), and the [tiler]
+        // line's counts: held, sent when the next pass began, not needed by
+        // then (two submissions in flight), carried by another submit first.
+        const gpu::tiler::Switch s_passSubmit = gpu::tiler::SwitchFromEnv("NFSMW_PASS_SUBMIT");
+        int s_submitHeld = 0;
+        struct PassSubmitCounts { uint64_t held, released, dropped, taken; } s_passSubmitCounts{};
+        uint64_t s_tilerFrame = 0;  // the frame these switches' alt windows count (OnSwap)
+        // NFSMW_SUBMIT_HOLD (gpu/tiler2.h; Android, off unless set): the
+        // recordings the idle loop's SubmitIfDue held (each counted once), for
+        // the [tiler] line; whether its last call held one (RecordingDue).
+        const gpu::tiler::Switch s_submitHold = gpu::tiler::SwitchFromEnv("NFSMW_SUBMIT_HOLD");
+        // NFSMW_CONST_RING (gpu/tiler2.h; Android, off unless set; no alt):
+        // 1 the shaders read their constants from the ring, 2 also set 0
+        // bound once. ConstRingGlsl: a shader's text for it.
+        const uint32_t s_constRing = [] {
+            const gpu::tiler::Switch s = gpu::tiler::SwitchFromEnv("NFSMW_CONST_RING");
+            if (s.alt)
+                fprintf(stderr, "[tiler] NFSMW_CONST_RING: no alt (the shaders differ): level %u for the whole run\n", s.level);
+            return s.level;
+        }();
+        // A shader whose block reads couldn't be made ring reads keeps them
+        // (logged), and then level 2 binds set 0 for every draw again, as
+        // level 1 (s_constRingKept: any thread compiles; the empty pixel
+        // shader of depth-only draws reads none and doesn't count).
+        std::atomic<bool> s_constRingKept{ false };
+        std::string ConstRingGlsl(const std::string& glsl, uint64_t hash)
+        {
+            if (!s_constRing)
+                return glsl;
+            std::string ring = gpu::tiler2::RingConstantsGlsl(glsl);
+            if (ring.empty() && gpu::tiler2::ReadsConstantBlock(glsl))
+            {
+                fprintf(stderr, "[tiler] NFSMW_CONST_RING: shader %016llx's constant reads not recognised: its uniform-buffer reads kept%s\n",
+                    (unsigned long long)hash, s_constRing >= 2 ? "; set 0 bound for every draw again" : "");
+                s_constRingKept.store(true, std::memory_order_relaxed);
+            }
+            return ring.empty() ? glsl : ring;
+        }
+        uint64_t s_submitHoldCount = 0, s_dueHeldRecording = 0;
+        bool s_dueHeld = false;
+#endif
+
+        // Shadow mode: a range that a resolve writes and the game reads (its
+        // pages came back once: the 64x64 picture it takes the exposure from,
+        // every frame) is copied into ordinary, cached memory at the end of
+        // the submission, and the CPU's copy comes from there (write_watch.h
+        // ComesBackAt). Reading 16 KB out of VRAM cost the game's main thread
+        // 0.3 ms a frame on the Steam Machine. NFSMW_BACK_COPIES=0: as before.
+        constexpr uint32_t kBackBytes = 64 * 1024;
+        struct BackCopies
+        {
+            struct Slot
+            {
+                uint32_t base = 0, bytes = 0;
+                uint64_t used = 0;
+            };
+            Slot slots[writewatch::kBackSlots];
+            VkBuffer buffer = VK_NULL_HANDLE;
+            VkDeviceMemory memory = VK_NULL_HANDLE;
+            uint8_t* host = nullptr;
+            bool off = [] { const char* v = std::getenv("NFSMW_BACK_COPIES"); return v && v[0] == '0'; }();
+            std::vector<VkBufferCopy> due;  // by this submission
+        };
+        BackCopies s_back;
+
+        // Cached memory for all slots, once something needs it; else off.
+        bool BackBuffer()
+        {
+            if (s_back.buffer || s_back.off)
+                return !s_back.off;
+            const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+            VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+            bci.size = writewatch::kBackSlots * VkDeviceSize(kBackBytes);
+            bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+            VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+            mai.memoryTypeIndex = UINT32_MAX;
+            void* mapped = nullptr;
+            bool ok = vkCreateBuffer(s_dev, &bci, nullptr, &s_back.buffer) == VK_SUCCESS;
+            if (ok)
+            {
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, s_back.buffer, &req);
+                mai.allocationSize = req.size;
+                for (uint32_t i = 0; i < s_memProps.memoryTypeCount && mai.memoryTypeIndex == UINT32_MAX; i++)
+                    if ((req.memoryTypeBits & (1u << i)) && (s_memProps.memoryTypes[i].propertyFlags & want) == want)
+                        mai.memoryTypeIndex = i;
+                ok = mai.memoryTypeIndex != UINT32_MAX && vkAllocateMemory(s_dev, &mai, nullptr, &s_back.memory) == VK_SUCCESS &&
+                    vkBindBufferMemory(s_dev, s_back.buffer, s_back.memory, 0) == VK_SUCCESS &&
+                    vkMapMemory(s_dev, s_back.memory, 0, VK_WHOLE_SIZE, 0, &mapped) == VK_SUCCESS;
+            }
+            s_back.host = static_cast<uint8_t*>(mapped);
+            s_back.off = !ok;
+            if (ok)
+                fprintf(stderr, "[renderer] what the game reads back every frame comes through cached memory (type %u; NFSMW_BACK_COPIES=0: out of the GPU's copy)\n",
+                    mai.memoryTypeIndex);
+            else
+            {
+                fprintf(stderr, "[renderer] no cached memory for what the game reads back: it comes out of the GPU's copy\n");
+                if (s_back.buffer)
+                    vkDestroyBuffer(s_dev, s_back.buffer, nullptr);
+                if (s_back.memory)
+                    vkFreeMemory(s_dev, s_back.memory, nullptr);
+                s_back.buffer = VK_NULL_HANDLE;
+                s_back.memory = VK_NULL_HANDLE;
+            }
+            return ok;
+        }
+
+        // After a resolve's MarkGpuOwned.
+        void CopyBack(uint32_t base, uint32_t bytes)
+        {
+            const uint32_t end = (base + bytes + 0xFFF) & ~0xFFFu;
+            base &= ~0xFFFu;
+            bytes = end - base;
+            if (s_shadowCached || s_back.off || bytes > kBackBytes || !writewatch::ReadBackBefore(base, bytes) || !BackBuffer())
+                return;
+            uint32_t slot = 0;
+            for (uint32_t i = 0; i < writewatch::kBackSlots; i++)
+            {
+                if (s_back.slots[i].base == base && s_back.slots[i].bytes == bytes)
+                {
+                    slot = i;
+                    break;
+                }
+                if (s_back.slots[i].used < s_back.slots[slot].used)
+                    slot = i;
+            }
+            const VkBufferCopy copy{ base, slot * VkDeviceSize(kBackBytes), bytes };
+            const auto due = std::find_if(s_back.due.begin(), s_back.due.end(), [&](const VkBufferCopy& c) { return c.dstOffset == copy.dstOffset; });
+            if (due != s_back.due.end())
+                *due = copy;
+            else
+                s_back.due.push_back(copy);
+            s_back.slots[slot] = { base, bytes, s_submissionCounter };
+            writewatch::ComesBackAt(slot, base, bytes, s_back.host + copy.dstOffset);
+        }
+
+        void RecordBackCopies()
+        {
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                1, &mb, 0, nullptr, 0, nullptr);
+            StepBegin(gpu::markers::Kind::Copy, "%zu ranges copied back for the CPU (the first: %08X, %u bytes)", s_back.due.size(),
+                uint32_t(s_back.due[0].srcOffset), uint32_t(s_back.due[0].size));
+            vkCmdCopyBuffer(s_cmd, s_shared, s_back.buffer, uint32_t(s_back.due.size()), s_back.due.data());
+            mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            s_back.due.clear();
+        }
 
         void SubmitRecorded(int why = 0)
         {
             if (!s_recording)
                 return;
+#ifdef __ANDROID__
+            if (s_submitHeld)
+            {
+                s_passSubmitCounts.taken++;
+                s_submitHeld = 0;
+            }
+#endif
             s_submitWhy[why]++;
             timeline::Mark(timeline::SubmitBegin, why);
+            s_guestPassCut = s_guestPassOpen;
+            s_guestPassCutWhy = why;
             EndPass();
+            if (!s_back.due.empty())
+                RecordBackCopies();
             if (s_timestamps)
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_timestamps, s_slot * 2 + 1);
             Check(vkEndCommandBuffer(s_cmd), "vkEndCommandBuffer");
             Submission& sub = s_submissions[s_slot];
             sub.number = s_submissionCounter;
+            sub.why = why;
+            sub.lastStep = s_markers.open && gpu::markers::Behind(s_markers.open, sub.firstStep) != UINT32_MAX ? s_markers.open : 0;
+            if (!sub.lastStep)
+                sub.firstStep = 0;
             VkSubmitInfo si{ VK_STRUCTURE_TYPE_SUBMIT_INFO };
             si.commandBufferCount = 1;
             si.pCommandBuffers = &s_cmd;
@@ -995,7 +1635,8 @@ namespace gpu::renderer
                 timeline::Mark(timeline::Submit, s_slot | std::min<uint32_t>(uint32_t(sub.writes.size()), 0xFFFF) << 8 | uint32_t(why) << 24);
             }
             s_submitCv.notify_all();
-            s_slot = (s_slot + 1) % kSlots;
+            s_slot = (s_slot + 1 + s_ringMore) % kSlots;
+            s_ringMore = 0;
             s_recording = false;
             s_submissionCounter++;
             s_stats.submits++;
@@ -1063,22 +1704,21 @@ namespace gpu::renderer
                 (unsigned long long)raw, count, ms, lost ? std::format(" ({} segments lost)", lost).c_str() : "");
         }
 
-#ifdef _WIN32
         // NFSMW_BLACK_CHECK=1: a black-frame count over every present, not a
-        // capture now and then (P3's black frames came from Intel's driver
+        // capture now and then (the Windows port's first black frames came from Intel's driver
         // and hit a third of all frames; captures cost ~0.5 s each here).
         // After each present's front image is written a compute pass counts
         // its texels with any red, green or blue (RecordBlackProbe); the
         // completion thread reads the count once that submission is done and
-        // logs every present whose front image is all zero, with a summary
-        // every 600 presents. The game's own cuts to black count too (the
-        // intro cinematic has some). Each line gives the frame, the time and
-        // the game's work for that frame (draws since the last present, how
-        // many waited for a pipeline still compiling, resolves): a cut the
-        // game makes has the same counts on the Mac at the same point, while
-        // a high draw count alone proves nothing (a fade from black draws the
-        // whole scene under it). Only whole black frames are seen, not a pass
-        // missing under the HUD.
+        // logs every present whose front image is all zero, or lit on less
+        // than a quarter of what the present before was (a black world under
+        // the HUD), with a summary every 600 presents. The game's own cuts to
+        // black count too (the intro cinematic has some). Each line gives the
+        // frame, the time and the game's work for that frame (draws since the
+        // last present, how many waited for a pipeline still compiling,
+        // resolves): a cut the game makes has the same counts on the Mac at
+        // the same point, while a high draw count alone proves nothing (a
+        // fade from black draws the whole scene under it).
         struct BlackCheck
         {
             bool on = false;
@@ -1091,7 +1731,7 @@ namespace gpu::renderer
             std::chrono::steady_clock::time_point start;
             uint32_t next = 0;  // command processor
             uint64_t drawsAt = 0, resolvesAt = 0;  // command processor: at the last present
-            uint64_t presents = 0, black = 0, windowBlack = 0, logged = 0;  // completion thread
+            uint64_t presents = 0, black = 0, windowBlack = 0, dark = 0, lastLit = 0, logged = 0;  // completion thread
         };
         BlackCheck s_black;
         // Entries are reused in turn. One outlives its submission: more
@@ -1104,24 +1744,235 @@ namespace gpu::renderer
         {
             uint32_t lit = s_black.host[sub.blackEntry];
             s_black.presents++;
-            if (lit == 0)
+            const bool dark = lit != 0 && uint64_t(lit) * 4 < s_black.lastLit;
+            s_black.black += lit == 0;
+            s_black.windowBlack += lit == 0;
+            s_black.dark += dark;
+            if ((lit == 0 || dark) && s_black.logged++ < 2000)
             {
-                s_black.black++;
-                s_black.windowBlack++;
-                if (s_black.logged++ < 2000)
-                    fprintf(stderr, "[black] frame %llu, %.2f s: the front image is all zero; the game's frame: %u draws (%u waiting for a "
-                        "pipeline), %u resolves\n", (unsigned long long)sub.blackFrame, sub.blackSec, sub.blackDraws, sub.blackWaiting,
-                        sub.blackResolves);
+                const double percent = 100.0 / std::max(1u, sub.blackTexels);
+                fprintf(stderr, "[black] frame %llu, %.2f s: %s; the game's frame: %u draws (%u waiting for a pipeline), %u resolves\n",
+                    (unsigned long long)sub.blackFrame, sub.blackSec, lit == 0 ? "the front image is all zero" :
+                    std::format("the front image is lit on {:.0f}%, {:.0f}% the frame before", lit * percent, s_black.lastLit * percent).c_str(),
+                    sub.blackDraws, sub.blackWaiting, sub.blackResolves);
             }
+            s_black.lastLit = lit;
             if (s_black.presents % 600 == 0)
             {
-                fprintf(stderr, "[black] %llu of the last 600 presents black, %llu of %llu since the first\n",
-                    (unsigned long long)s_black.windowBlack, (unsigned long long)s_black.black, (unsigned long long)s_black.presents);
+                fprintf(stderr, "[black] %llu of the last 600 presents black, %llu of %llu since the first, %llu more suddenly dark\n",
+                    (unsigned long long)s_black.windowBlack, (unsigned long long)s_black.black, (unsigned long long)s_black.presents,
+                    (unsigned long long)s_black.dark);
                 s_black.windowBlack = 0;
             }
             sub.blackEntry = -1;
         }
+
+        // NFSMW_TEST_DEVICE_LOST=<s>: from <s> seconds into the session the
+        // completion thread takes its fence for lost (VK_ERROR_DEVICE_LOST),
+        // so the device-loss report and its end can be checked without
+        // making a GPU stop (the report's markers read what the GPU really
+        // did at that moment).
+        bool TestDeviceLost()
+        {
+            static const double at = [] { const char* v = std::getenv("NFSMW_TEST_DEVICE_LOST"); return v ? std::atof(v) : 0.0; }();
+            return at > 0 && report::SessionSeconds() >= at;
+        }
+
+        // The completion thread: when the GPU's done marker last moved.
+        void NoteMarkerProgress()
+        {
+            if (!s_markers.words)
+                return;
+            uint32_t d = s_markers.words[gpu::markers::kDoneWord];
+            if (d != s_markers.seenDone.load(std::memory_order_relaxed))
+            {
+                s_markers.seenDone.store(d, std::memory_order_relaxed);
+                s_markers.seenDoneNs.store(SteadyNs(), std::memory_order_relaxed);
+            }
+        }
+
+        // A mutex for a report written while the game may be stuck: try for
+        // up to `ms`, and say so if it stays held (the report goes on without
+        // what it guards, or reads it unguarded where that is harmless).
+        template<typename M>
+        bool TryLockFor(M& m, int ms)
+        {
+            for (int i = 0; i < ms; i++)
+            {
+                if (m.try_lock())
+                    return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        }
+
+        const char* SubmitWhyName(int why)
+        {
+            static const char* const kNames[10] = { "?", "the upload ring full", "a Submit", "SubmitIfIdle", "SubmitIfDue", "a Flush",
+                "a write to an idle GPU", "a present", "a draw to a starving GPU", "a resolve, upload or wait" };
+            return why >= 0 && why < 10 ? kNames[why] : "?";
+        }
+
+        // The submissions in flight, oldest first, and the last one finished:
+        // lines for the device-loss and hang reports. `fences`: also each
+        // one's fence (vkGetFenceStatus, which never blocks).
+        std::vector<std::string> DescribeInFlight(const char* prefix, bool fences)
+        {
+            std::vector<std::string> out;
+            if (!TryLockFor(s_submitMutex, 200))
+            {
+                out.push_back(std::string(prefix) + "(the submission list is locked: not read)");
+                return out;
+            }
+            std::lock_guard lock(s_submitMutex, std::adopt_lock);
+            auto now = std::chrono::steady_clock::now();
+            out.push_back(std::format("{}submissions in flight: {} (the newest recorded: {}, the last finished: {})", prefix, s_inFlight.size(),
+                s_submissionCounter - 1, s_completedSubmission));
+            for (uint32_t slot : s_inFlight)
+            {
+                const Submission& sub = s_submissions[slot];
+                std::string line = std::format("{}  #{} (slot {}): frame {}, {} draws, submitted {:.2f} s ago by {}", prefix, sub.number, slot,
+                    sub.frame, sub.draws, std::chrono::duration<double>(now - sub.submitted).count(), SubmitWhyName(sub.why));
+                if (sub.lastStep)
+                    line += std::format(", steps {}-{}", sub.firstStep, sub.lastStep);
+                if (fences)
+                {
+                    VkResult r = vkGetFenceStatus(s_dev, sub.fence);
+                    line += r == VK_SUCCESS ? ", its fence signalled" : r == VK_NOT_READY ? ", its fence not signalled"
+                        : r == VK_ERROR_DEVICE_LOST ? ", its fence: device lost" : std::format(", its fence: {}", int(r));
+                }
+                out.push_back(line);
+            }
+            return out;
+        }
+
+        // The GPU markers' report lines (prefix on each), or why there are none.
+        std::vector<std::string> DescribeMarkers(const char* prefix)
+        {
+            std::vector<std::string> out;
+            if (!s_markers.words)
+            {
+                out.push_back(std::string(prefix) + "GPU markers off (NFSMW_GPU_MARKERS=1 names the step the GPU stopped in)");
+                return out;
+            }
+            const gpu::markers::GpuState g = gpu::markers::Read(s_markers.words, s_markers.latest.load(std::memory_order_acquire));
+            out = gpu::markers::Report(s_markers.steps, g, prefix);
+            if (int64_t at = s_markers.seenDoneNs.load(std::memory_order_relaxed))
+                out.push_back(std::format("{}the done marker last moved {:.2f} s before this (to step {}, as the completion thread saw it)", prefix,
+                    double(SteadyNs() - at) / 1e9, s_markers.seenDone.load(std::memory_order_relaxed)));
+            return out;
+        }
+
+        // After a loss: the driver's checkpoints and its fault description,
+        // where the device has them.
+        std::vector<std::string> DescribeLossDetails(const char* prefix)
+        {
+            std::vector<std::string> out;
+            if (s_markers.getCheckpoints)
+            {
+                const bool locked = TryLockFor(*s_vk->queueMutex, 200);
+                uint32_t n = 0;
+                s_markers.getCheckpoints(s_vk->queue, &n, nullptr);
+                std::vector<VkCheckpointDataNV> data(std::min<uint32_t>(n, 32), { VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV });
+                n = uint32_t(data.size());
+                if (n)
+                    s_markers.getCheckpoints(s_vk->queue, &n, data.data());
+                if (locked)
+                    s_vk->queueMutex->unlock();
+                out.push_back(std::format("{}checkpoints (VK_NV_device_diagnostic_checkpoints): {}{}", prefix, n, n ? "" : ", none reported"));
+                for (uint32_t i = 0; i < n; i++)
+                {
+                    char stage[48];
+                    snprintf(stage, sizeof(stage), "stage 0x%x", unsigned(data[i].stage));
+                    const char* name = data[i].stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT ? "top of pipe"
+                        : data[i].stage == VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT ? "bottom of pipe" : stage;
+                    out.push_back(std::string(prefix) + "  " + gpu::markers::DescribeCheckpoint(name,
+                        uint64_t(reinterpret_cast<uintptr_t>(data[i].pCheckpointMarker)), s_markers.steps, s_markers.draws));
+                }
+            }
+            if (s_markers.getFaultInfo)
+            {
+                VkDeviceFaultCountsEXT counts{ VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT };
+                VkResult r = s_markers.getFaultInfo(s_dev, &counts, nullptr);
+                std::vector<VkDeviceFaultAddressInfoEXT> addresses(std::min<uint32_t>(counts.addressInfoCount, 16));
+                std::vector<VkDeviceFaultVendorInfoEXT> vendor(std::min<uint32_t>(counts.vendorInfoCount, 16));
+                counts.addressInfoCount = uint32_t(addresses.size());
+                counts.vendorInfoCount = uint32_t(vendor.size());
+                counts.vendorBinarySize = 0;
+                VkDeviceFaultInfoEXT info{ VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT };
+                info.pAddressInfos = addresses.empty() ? nullptr : addresses.data();
+                info.pVendorInfos = vendor.empty() ? nullptr : vendor.data();
+                if (r == VK_SUCCESS || r == VK_INCOMPLETE)
+                    r = s_markers.getFaultInfo(s_dev, &counts, &info);
+                out.push_back(std::format("{}device fault (VK_EXT_device_fault): {}{}", prefix, r == VK_SUCCESS || r == VK_INCOMPLETE ? info.description : "",
+                    r == VK_SUCCESS || r == VK_INCOMPLETE ? "" : std::format("not read ({})", int(r)).c_str()));
+                for (uint32_t i = 0; i < counts.addressInfoCount && (r == VK_SUCCESS || r == VK_INCOMPLETE); i++)
+                    out.push_back(std::format("{}  address: type {}, 0x{:x} (+-0x{:x})", prefix, int(addresses[i].addressType),
+                        addresses[i].reportedAddress, addresses[i].addressPrecision));
+                for (uint32_t i = 0; i < counts.vendorInfoCount && (r == VK_SUCCESS || r == VK_INCOMPLETE); i++)
+                    out.push_back(std::format("{}  vendor: {} (code 0x{:x}, data 0x{:x})", prefix, vendor[i].description,
+                        vendor[i].vendorFaultCode, vendor[i].vendorFaultData));
+            }
+            return out;
+        }
+
+        // The graphics driver's own warnings and errors since the start, the
+        // last of them, for the log: Android's driver writes to the phone's
+        // log why it refused a shader or gave up on the GPU (GitHub #150: the
+        // report said "failed: -13" and no more). Elsewhere there's no such
+        // log to ask.
+        void LogDriverMessages(const char* prefix)
+        {
+#ifdef __ANDROID__
+            const std::string text = platform::android::SystemLog(true, 6000);
+            int lines = 0;
+            for (size_t at = 0; at < text.size();)
+            {
+                size_t end = std::min(text.find('\n', at), text.size());
+                std::string_view line(text.data() + at, end - at);
+                at = end + 1;
+                if (line.empty() || line.starts_with("--------- "))
+                    continue;  // logcat's headings ("--------- beginning of main")
+                fprintf(stderr, "%sAndroid's log: %.*s\n", prefix, int(std::min<size_t>(line.size(), 700)), line.data());
+                lines++;
+            }
+            if (!lines)
+                fprintf(stderr, "%sAndroid's log has no warning or error from this start\n", prefix);
+#else
+            (void)prefix;
 #endif
+        }
+
+        std::atomic<bool> s_deviceLost{ false };
+
+        [[noreturn]] void DeviceLost(const char* where)
+        {
+            // One report; any other thread that meets the lost device waits
+            // here for it (the process ends with the first).
+            if (s_deviceLost.exchange(true))
+                while (true)
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+            fprintf(stderr, "[gpu] DEVICE LOST: VK_ERROR_DEVICE_LOST from %s, %.2f s into the session, game frame %llu. The GPU stopped "
+                "answering (Windows resets a GPU that stops for 2 s) or the driver gave up on it; nothing can be drawn after this.\n",
+                where, report::SessionSeconds(), (unsigned long long)s_frame);
+            // (A reset may leave the lost work's fences signalled: the ThinkPad's
+            // first loss, 2026-11-14, had none in flight at the next submit. The
+            // markers say how far the GPU really got.)
+            for (const std::string& l : DescribeInFlight("[gpu]   ", false))
+                fprintf(stderr, "%s\n", l.c_str());
+            for (const std::string& l : DescribeMarkers("[gpu]   "))
+                fprintf(stderr, "%s\n", l.c_str());
+            for (const std::string& l : DescribeLossDetails("[gpu]   "))
+                fprintf(stderr, "%s\n", l.c_str());
+            LogDriverMessages("[gpu]   ");
+#ifdef _WIN32
+            fprintf(stderr, "[gpu] Windows records the reset itself (a LiveKernelEvent) a few seconds from now: the next start's log names "
+                "its fault bucket on its \"GPU resets Windows recorded\" line.\n");
+#endif
+            fprintf(stderr, "[gpu] the game ends here, with a crash report (it holds this log's last lines).\n");
+            report::FlushLog();
+            abort();
+        }
 
         void CompletionThread()
         {
@@ -1145,15 +1996,27 @@ namespace gpu::renderer
                 size_t done = 0;
                 while (true)
                 {
-                    bool finished = vkGetFenceStatus(s_dev, sub.fence) == VK_SUCCESS;
+                    // A lost device answers VK_ERROR_DEVICE_LOST here for
+                    // good: before v0.2.6 this loop took that for "not yet"
+                    // and asked again forever, while the command processor
+                    // waited for this submission (GitHub #101: a frozen race,
+                    // nfsmw-gpu-done inside the driver, never a crash report).
+                    const VkResult status = TestDeviceLost() ? VK_ERROR_DEVICE_LOST : vkGetFenceStatus(s_dev, sub.fence);
+                    if (status == VK_ERROR_DEVICE_LOST)
+                        DeviceLost(TestDeviceLost() ? "NFSMW_TEST_DEVICE_LOST (the completion thread's vkGetFenceStatus)"
+                                                    : "vkGetFenceStatus (the completion thread)");
+                    bool finished = status == VK_SUCCESS;
                     bool watching = false;
+                    VkResult event = VK_EVENT_SET;
                     {
                         std::lock_guard lock(s_submitMutex);
                         while (!finished && done < sub.writes.size() && sub.writes[done].event &&
-                            vkGetEventStatus(s_dev, sub.writes[done].event) == VK_EVENT_SET)
+                            (event = vkGetEventStatus(s_dev, sub.writes[done].event)) == VK_EVENT_SET)
                             { timeline::Mark(timeline::WriteByEvent); RunWrite(sub.writes[done++], 0); }
                         watching = done < sub.writes.size() && sub.writes[done].event;
                     }
+                    if (event == VK_ERROR_DEVICE_LOST)
+                        DeviceLost("vkGetEventStatus (the completion thread)");
                     if (finished)
                         break;
                     if (watching)
@@ -1165,8 +2028,12 @@ namespace gpu::renderer
                         VkResult r = vkWaitForFences(s_dev, 1, &sub.fence, VK_TRUE, 1'000'000);
                         if (r == VK_SUCCESS)
                             break;
+                        if (r == VK_ERROR_DEVICE_LOST)
+                            DeviceLost("vkWaitForFences (the completion thread)");
+                        NoteMarkerProgress();
                     }
                 }
+                NoteMarkerProgress();
                 auto now = std::chrono::steady_clock::now();
                 {
                     // NFSMW_LOG_LATENCY=1: submit -> completion-wake latency.
@@ -1221,10 +2088,8 @@ namespace gpu::renderer
                 }
                 if (!sub.zpdSegments.empty())
                     ZpdHarvest(slot, sub);
-#ifdef _WIN32
                 if (sub.blackEntry >= 0)
                     BlackHarvest(sub);
-#endif
                 {
                     // Writes run under the lock so QueueWrite can't append to
                     // a submission that is being retired.
@@ -1246,6 +2111,7 @@ namespace gpu::renderer
                     }
                     sub.events.clear();
                     writewatch::SetCompleted(sub.number);
+                    s_completedSubmission = sub.number;
                     s_inFlight.pop_front();
                     timeline::Mark(timeline::Complete, slot);
                     if (s_inFlight.empty())
@@ -1253,6 +2119,7 @@ namespace gpu::renderer
                     sub.inFlight = false;
                 }
                 s_submitCv.notify_all();
+                gpu::NoteSubmissionDone();  // a parked command processor may have a recording to send now
             }
         }
 
@@ -1350,14 +2217,29 @@ namespace gpu::renderer
         struct BarrierCounts { uint64_t passEnds, resolves, capped, vertex[3], splits; };
         BarrierCounts s_barrierCounts{};
 
-        // Everything before -> everything after. Outside rendering only.
-        void FullBarrier()
+        // NFSMW_TARGET_LAYOUTS (gpu/target_layouts.h): the render targets'
+        // images in the layouts for what is done with them, by default on an
+        // Intel integrated GPU, or in GENERAL throughout. Chosen before the
+        // first target is made.
+        using gpu::target_layouts::Moves;
+#ifdef __ANDROID__
+        constexpr int s_targetLayouts = 0;  // (not tried there)
+#else
+        int s_targetLayouts = 0;
+#endif
+        VkImageLayout RestLayout(bool depth) { return gpu::target_layouts::Rest(s_targetLayouts, depth); }  // outside a pass
+        VkImageLayout DrawLayout(bool depth) { return gpu::target_layouts::Draw(s_targetLayouts, depth); }  // in a pass that draws into it
+
+        // Everything before -> everything after, and `moves`' images into
+        // their next layouts. Outside rendering only.
+        void FullBarrier(const Moves& moves = {})
         {
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
             mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                0, 1, &mb, 0, nullptr, 0, nullptr);
+                0, 1, &mb, 0, nullptr, moves.count, moves.list);
+            StepDone();
             s_vertexPending.clear();
             s_vertexPendingLo = UINT32_MAX;
             s_vertexPendingHi = 0;
@@ -1367,17 +2249,26 @@ namespace gpu::renderer
 
         // `src` stages' work (and, in Vulkan, everything logically earlier)
         // -> every stage after but the vertex ones: on MoltenVK nothing waits
-        // before a vertex stage. Outside rendering only.
+        // before a vertex stage. Outside rendering only. With GPU markers the
+        // source takes transfers too, so the done marker after it follows
+        // the one before (they are transfers): only the marker writes are
+        // transfers there that the barrier would not wait for already.
         void NarrowBarrier(VkPipelineStageFlags src, VkAccessFlags srcAccess)
         {
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
             mb.srcAccessMask = srcAccess;
             mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+            if (s_markers.level)
+            {
+                src |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
             vkCmdPipelineBarrier(s_cmd, src,
                 VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
                     VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
                 0, 1, &mb, 0, nullptr, 0, nullptr);
+            StepDone();
         }
 
         // At a pass's end. Its attachment writes go before what reads or
@@ -1403,19 +2294,21 @@ namespace gpu::renderer
                 VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
         }
 
-        // After a 1x resolve's dispatch, which wrote guest memory [base, base
-        // + size) and, unless `texture` is 0, the texels of the cached texture
-        // at that guest base. Levels 2-3 leave the vertex stages out and keep
-        // both for VertexBarrierIfNeeded until a full barrier (the front
-        // buffer's, once a frame, at least).
-        void ResolveBarrier(uint32_t base, uint32_t size, uint32_t texture)
+        // After a resolve's dispatch, which wrote guest memory [base, base +
+        // size) and the texels of the cached 1x texture at guest base
+        // `texture` and of the cached scaled one at `scaledTexture` (0: none).
+        // Levels 2-3 leave the vertex stages out and keep them all for
+        // VertexBarrierIfNeeded until a full barrier (the front buffer's, once
+        // a frame, at least).
+        void ResolveBarrier(uint32_t base, uint32_t size, uint32_t texture, uint32_t scaledTexture = 0)
         {
             if (s_passBarrier < 2)
                 return FullBarrier();
             s_barrierCounts.resolves++;
             NarrowBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT);
-            if (texture && std::find(s_vertexPendingTextures.begin(), s_vertexPendingTextures.end(), texture) == s_vertexPendingTextures.end())
-                s_vertexPendingTextures.push_back(texture);
+            for (uint32_t t : { texture, scaledTexture })
+                if (t && std::find(s_vertexPendingTextures.begin(), s_vertexPendingTextures.end(), t) == s_vertexPendingTextures.end())
+                    s_vertexPendingTextures.push_back(t);
             if (!size)
                 return;
             uint32_t end = base + size;
@@ -1435,6 +2328,18 @@ namespace gpu::renderer
             s_vertexPending.insert(it, { base, end });
         }
 
+        // Whether a scaled resolve that keeps its host samples takes that
+        // narrower barrier too: the pool and its page table are read by
+        // compute and transfer work only, the cached scaled texture by draws
+        // (a vertex stage's read is kept for VertexBarrierIfNeeded, as a 1x
+        // one's). NFSMW_SCALED_BARRIER=0: never (a full one), 1: at every
+        // scale; default below 1x only.
+        const int s_scaledBarrier = [] { const char* v = std::getenv("NFSMW_SCALED_BARRIER"); return v ? std::atoi(v) : -1; }();
+        bool ScaledBarrierNarrow(const gpu::RenderScale& s)
+        {
+            return s_scaledBarrier >= 0 ? s_scaledBarrier != 0 : s.BelowOne();
+        }
+
         // As FullBarrier, when the only work since the last one is a compute
         // dispatch: its shader writes before everything after.
         void ComputeBarrier()
@@ -1442,17 +2347,25 @@ namespace gpu::renderer
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
             mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                0, 1, &mb, 0, nullptr, 0, nullptr);
+            // (With GPU markers transfers too: see NarrowBarrier.)
+            VkPipelineStageFlags src = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            if (s_markers.level)
+            {
+                src |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+                mb.srcAccessMask |= VK_ACCESS_TRANSFER_WRITE_BIT;
+            }
+            vkCmdPipelineBarrier(s_cmd, src, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            StepDone();
         }
 
-        void ToGeneral(VkImage image, VkImageAspectFlags aspect, uint32_t layers)
+        // A new image into its first layout.
+        void ToGeneral(VkImage image, VkImageAspectFlags aspect, uint32_t layers, VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL)
         {
             VkImageMemoryBarrier b{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
             b.srcAccessMask = 0;
             b.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
             b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+            b.newLayout = layout;
             b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             b.image = image;
@@ -1466,11 +2379,19 @@ namespace gpu::renderer
         // least NFSMW_STARVE_SUBMIT_US old. Around the shadow maps and the
         // mirror there are few draws but long GPU work, and on the Steam Frame
         // the GPU sat idle beside them. NFSMW_STARVE_AT_COPIES=0 turns it off.
+#ifdef __ANDROID__
+        void PassSubmitRelease();
+#endif
         void SubmitIfStarving()
         {
+#ifdef __ANDROID__
+            PassSubmitRelease();  // NFSMW_PASS_SUBMIT: one held while a pass was open
+#endif
             static const bool on = [] { const char* v = std::getenv("NFSMW_STARVE_AT_COPIES"); return !v || v[0] != '0'; }();
             static const int64_t starveUs = [] { const char* v = std::getenv("NFSMW_STARVE_SUBMIT_US"); return v ? int64_t(std::atoll(v)) : 1000; }();
             if (!on || !g_eagerWrites || !s_recording)  // (called between passes)
+                return;
+            if (PassStaysWhole(9))  // after an upload in the middle of the guest's
                 return;
             if (std::chrono::steady_clock::now() - s_recordStart < std::chrono::microseconds(starveUs))
                 return;
@@ -1484,20 +2405,41 @@ namespace gpu::renderer
 
         // Space in the current submission's ring slot (may submit and move
         // on to the next slot). Returns ~0 if `size` can never fit.
+        // In the middle of a guest pass that stays whole (gpu/pass_cut.h) the
+        // recording goes on in the next slot instead, and goes once the pass is
+        // over. That slot's memory is free once its own submission has retired:
+        // slots are taken one after the other, a recording's own and those it
+        // took beyond that, and each only after such a wait, so whatever used
+        // this one last began at a slot that has been waited for since.
         VkDeviceSize RingAllocate(VkDeviceSize size)
         {
             if (size > kSlotSize)
                 return ~VkDeviceSize(0);
             Begin();
             VkDeviceSize offset = (s_ringOffset + 255) & ~VkDeviceSize(255);
-            if (offset + size > kSlotSize)
+#ifdef __ANDROID__
+            const bool full = offset + size > s_ringSlotFill;  // NFSMW_RING_SLOT (kSlotSize at its level, 16 MB at 0)
+#else
+            const bool full = offset + size > kSlotSize;
+#endif
+            if (full && gpu::pass_cut::TakesNext(gpu::pass_cut::Whole(s_passCut, s_frame), s_guestPassOpen, s_ringBySlot, s_ringMore))
+            {
+                s_ringMore++;
+                s_ringMoreTotal++;
+                const Submission& last = s_submissions[(s_slot + s_ringMore) % kSlots];
+                CpWaitTimer wait(CP_WAIT_SLOT);
+                std::unique_lock lock(s_submitMutex);
+                s_submitCv.wait(lock, [&] { return !last.inFlight; });
+                offset = 0;
+            }
+            else if (full || (s_ringMore && !s_guestPassOpen))
             {
                 SubmitRecorded(1);
                 Begin();
                 offset = 0;
             }
             s_ringOffset = offset + size;
-            return VkDeviceSize(s_slot) * kSlotSize + offset;
+            return VkDeviceSize((s_slot + s_ringMore) % kSlots) * kSlotSize + offset;
         }
 
         // ---------------------------------------------------------------
@@ -1511,10 +2453,28 @@ namespace gpu::renderer
             uint64_t hash;
             TranslatedShader info;         // immutable once loaded
             std::mutex compileMutex;
-            bool vertexCompiled = false;
-            VkShaderModule module = VK_NULL_HANDLE;  // VS
-            // PS variants by (colour outputs, interpolator inputs, alpha test).
-            std::unordered_map<uint32_t, VkShaderModule> variants;
+            // VS: for a rectangle list's draws ([1]: the shader makes up the
+            // fourth corner) and for all others ([0], PLAIN_VERTICES);
+            // + 2: the other way of reading a vertex's words
+            // (NFSMW_SHADOW_AB's words=, otherwise never).
+            bool vertexCompiled[4] = {};
+            VkShaderModule module[4] = {};
+            bool skeletalCompiled = false;
+            VkShaderModule skeletalModule = VK_NULL_HANDLE;
+            // PS variants by (colour outputs, interpolator inputs, alpha test,
+            // Sharper UI's mode: gpu/sharp_ui.h).
+            std::unordered_map<uint64_t, VkShaderModule> variants;
+            // A pixel shader with 2D fetches: its microcode (host order), for
+            // Sharper UI's translation and a sun shadow receiver's Classic
+            // one, each made with its first such pipeline.
+            std::vector<uint32_t> ucode;
+            std::string sharpGlsl;
+            bool sharpTranslated = false;
+            std::string classicGlsl;  // Shadow Edges: Classic (the receivers' plain translation)
+            bool classicTranslated = false;
+            // NFSMW_BLOOM=filter (gpu/bloom.h): the plain translation with the
+            // reads of these slots (a mask) through the B-spline.
+            std::unordered_map<uint32_t, std::string> bloomGlsl;
         };
         std::unordered_map<uint64_t, std::unique_ptr<Shader>> s_shaders;
         Shader* s_vs = nullptr;
@@ -1526,6 +2486,726 @@ namespace gpu::renderer
         // v0.1.2 (A/B only).
         constexpr uint64_t kDepthOnlyPsHash = 0xDE97400000000001ull;  // (a guest shader hashing to it: a 2^-64 chance)
         const bool s_depthOnlyGuestPs = [] { const char* v = std::getenv("NFSMW_DEPTH_ONLY_PS"); return v && v[0] == '1'; }();
+
+        // Pixel shaders the renderer can alter (a table, so a replacement can
+        // join the blur's off switch). The blur pass ps_d52a5eb6c17f9598 is the
+        // full-screen filter that also composites the scene, so it is patched
+        // in place and never skipped: the weight of its neighbouring taps is
+        // forced to 0. Matched by the hash of the shader's microcode (the
+        // game's data: stable across SpeedBreaker updates, different in
+        // another game build) and only when its weight statement is found.
+        struct ShaderOverride
+        {
+            uint64_t hash;
+            std::string_view name;
+            std::string_view find;
+            std::string_view replaceOff;
+        };
+        constexpr ShaderOverride kShaderOverrides[] = {
+            { 0xd52a5eb6c17f9598ull, "motion blur", "vec4 vres = (xmul(r[1].xxxx, r[0].yyyy) + r[0].xxxx);", "vec4 vres = vec4(0.0);" },
+        };
+        constexpr uint32_t kPipelineVariantMotionBlurOff = 1;
+        constexpr uint32_t kPipelineVariantPerObjectBlur = 8;  // the blur pass blurs along the motion vectors instead
+        constexpr uint32_t kPipelineVariantLongShutter = 16;
+        constexpr uint32_t kPipelineVariantVehicleVelocity = 4;  // writes the vehicle's velocity to colour output 3
+        constexpr uint32_t kPipelineVariantSkeletalVelocity = 32;
+        constexpr uint32_t kPipelineVariantJfaBlur = 64;  // the per-object blur reads the JFA-dilated object velocities (NFSMW_MV_JFA)
+        constexpr uint32_t kPipelineVariantVelocityMarker = 128;  // static opaque draw: writes only the "not written" marker (1000)
+        constexpr uint32_t kPipelineMotionShift = 24;
+        constexpr uint32_t kPipelineMotionMask = 0xFFu << kPipelineMotionShift;
+
+        // NFSMW_MV_JFA (default on): the JFA velocity dilation of the picture's object velocities
+        // and the per-object blur that reads it (kPipelineVariantJfaBlur: the dilated map's trail
+        // blended over the background, faked transparency of the object's gather). NFSMW_MV_JFA=0
+        // turns all of it off for A/B runs, leaving the blur exactly as it was before the JFA work:
+        // the same shader variant (no JFA bit), the same bindings (31 only) and the same pipeline,
+        // and no compute pass at all. The value is read once; it is per process.
+        bool JfaBlurEnabled()
+        {
+            static const bool enabled = [] {
+                const char* v = std::getenv("NFSMW_MV_JFA");
+                const bool on = !v || v[0] != '0';
+                fprintf(stderr, "[jfa] object motion blur: %s (NFSMW_MV_JFA=0 disables the JFA dilation for A/B runs)\n", on ? "on" : "off");
+                return on;
+            }();
+            return enabled;
+        }
+        // PipelineKey::pad: a rectangle list's draw (VertexModule's general
+        // form; every other draw takes PLAIN_VERTICES'). NFSMW_PLAIN_VERTICES=0:
+        // the general form for all, as before (an A/B switch, the same picture).
+        constexpr uint32_t kPipelineRectangles = 1u << 21;
+        constexpr uint32_t kPipelineOtherWords = 1u << 22;  // NFSMW_SHADOW_AB's words= only
+#ifndef __ANDROID__
+        // NFSMW_CP_TEXTURE_BITS=0: a draw's texture slots by a walk over all 96
+        // numbers, as before (gpu/slot_bits.h; Android's switch: gpu/cp_tune.h).
+        const bool s_textureBits = [] { const char* v = std::getenv("NFSMW_CP_TEXTURE_BITS"); return !(v && v[0] == '0'); }();
+        // NFSMW_CP_INDEX_BASE=0: the index buffer bound for every draw, as
+        // before (gpu/index_binding.h; Android's switch: gpu/cp_tune.h).
+        const bool s_indexBase = [] { const char* v = std::getenv("NFSMW_CP_INDEX_BASE"); return !(v && v[0] == '0'); }();
+#endif
+        const bool s_plainVertices = [] { const char* v = std::getenv("NFSMW_PLAIN_VERTICES"); return !(v && v[0] == '0'); }();
+        int32_t s_motionBlurSetting = settings::kMotionBlurOriginal;
+        bool s_longMotionBlurShutter = false;
+        bool s_motionVectorsRequired = false;
+        bool s_motionVectorAccess = false;
+        bool s_generateMotionVectors = false;
+        uint64_t s_motionVectorRequestPicture = ~0ull;
+
+        void ResetBlurPause();
+        void UpdateMotionVectorDemand()
+        {
+            s_generateMotionVectors = s_motionVectorsRequired || s_motionBlurSetting == settings::kMotionBlurPerObject;
+            motionvectors::g_captureRequired.store(s_generateMotionVectors, std::memory_order_release);
+            const bool perObject = s_motionBlurSetting == settings::kMotionBlurPerObject;
+            if (game::g_pauseMenuSignal.Enabled() != perObject)
+            {
+                game::g_pauseMenuSignal.SetEnabled(perObject);
+                ResetBlurPause();
+            }
+        }
+
+        // Cached at settings updates, not checked against consumer demand per draw.
+        inline bool VelocityWanted()
+        {
+            return s_generateMotionVectors;
+        }
+
+        // The per-object blur reads the picture's reprojection matrix and nitrous state (gpu/motion_vectors.h)
+        // past the shader's own constants, and the velocity target (the vehicles' and props' own motion) as a texture.
+        constexpr uint32_t kVelocityConstants = 64;  // pixel constant slot of the matrix' first row
+
+        constexpr std::string_view kVelocityTextureDeclaration =
+            "layout(set = 1, binding = 31) uniform sampler2D sbVelocityTex;\n";
+        constexpr uint32_t kVelocityTextureBinding = 31;  // (the guest's fetch slots end at 15)
+        // The JFA-dilated object velocity map (NFSMW_MV_JFA; binding 30, free like 31): the
+        // covering object's velocity at a pixel its trail reaches (x < 100), x = 1000 elsewhere.
+        constexpr std::string_view kDilationTextureDeclaration =
+            "layout(set = 1, binding = 30) uniform sampler2D sbDilatedTex;\n";
+        constexpr uint32_t kVelocityDilationBinding = 30;
+
+        // The per-object blur (Motion Blur: Per-object), in place of the blur pass's own. A
+        // pixel's motion is the vehicles' velocity where a vehicle's draw wrote it, else the
+        // camera's from its depth; nearby motion from a nearer object can spread a little along
+        // its blur direction. The picture is then sampled along that motion, as far as the shutter
+        // is open, the length capped, skipping what is in front of the pixel.
+        constexpr std::string_view kPerObjectBlurHelpers = GLSL_BLUR_SPREAD R"GLSL(
+// The largest velocity (picture widths/heights per picture) a vector is taken at: far beyond the
+// 40 px cap, so it never limits real motion; it only keeps a vector that is not finite (a
+// degenerate matrix, a vertex at the camera) bounded. Clamped rather than tested with
+// isnan/isinf: Metal compiles its shaders with fast math, which may optimise those tests away.
+const float sbMaxVelocity = 16.0;
+// A vehicle's draw wrote this pixel's velocity. Only those pixels spread their motion over their neighbours
+// (a car's blur reaches past its edge); the scenery's blur stays inside its own geometry.
+vec2 sbObjectAt(vec2 sbUv)
+{
+    ivec2 sbSize = textureSize(sbVelocityTex, 0);
+    ivec2 sbTexel = clamp(ivec2(sbUv * vec2(sbSize)), ivec2(0), sbSize - 1);
+    return texelFetch(sbVelocityTex, sbTexel, 0).xy;
+}
+vec2 sbObjectVelocity(vec2 sbObject)
+{
+    // An object's own motion below a few pixels (a chased car's bounce against the camera) is no
+    // blur; it ramps in over a few pixels more.
+    float sbPixels = length(sbObject * fetchSize2D(4u));
+    vec2 sbVelocity = sbObject * smoothstep(%KNEE0%, %KNEE1%, sbPixels);
+    return clamp(sbVelocity, vec2(-sbMaxVelocity), vec2(sbMaxVelocity));
+}
+vec2 sbClampView(vec2 sbUv, float sbCenterY)
+{
+    if (u.c[pc.psConstBase + 68u].y < 0.5) return sbUv;
+    float sbHalfPixel = 0.5 / fetchSize2D(4u).y;
+    float sbTop = sbCenterY < 0.5 ? 0.0 : 0.5;
+    sbUv.y = clamp(sbUv.y, sbTop + sbHalfPixel, sbTop + 0.5 - sbHalfPixel);
+    return sbUv;
+}
+vec2 sbReprojectVelocity(vec2 sbNdc, float sbUsed, bool sbSplit, uint sbBase)
+{
+    vec4 sbPrev = sbNdc.x * u.c[sbBase] + sbNdc.y * u.c[sbBase + 1u] +
+        sbUsed * u.c[sbBase + 2u] + u.c[sbBase + 3u];
+    vec2 sbVelocity = abs(sbPrev.w) > 1e-6 ? (sbPrev.xy / sbPrev.w - sbNdc) * vec2(0.5, sbSplit ? -0.25 : -0.5) : vec2(0.0);
+    return clamp(sbVelocity, vec2(-sbMaxVelocity), vec2(sbMaxVelocity));
+}
+vec2 sbVelocityAt(vec2 sbUv, out float sbDepth, out bool sbIsObject, bool sbApplySpeedStrength)
+{
+    // The depth copy has one level (a 1280x720 R32_FLOAT texture the game fills), so LOD 0 is
+    // what the sampler resolves to anyway: asking for it keeps the derivative (and its seams in
+    // the loops below, on Mesa) out.
+    sbDepth = textureLod(t2d_4, sbUv, 0.0).x;
+    vec2 sbObject = sbObjectAt(sbUv);
+    sbIsObject = sbObject.x < 100.0;
+    if (sbIsObject)
+        return sbObjectVelocity(sbObject);
+    // An empty depth copy (some pictures' copy is all zero) would give every pixel the near
+    // plane's motion; the far plane's (the camera's turn) is the better guess.
+    float sbUsed = sbDepth > 0.0 ? sbDepth : 0.995;
+    bool sbSplit = u.c[pc.psConstBase + 68u].y > 0.5;
+    bool sbSecond = sbSplit && sbUv.y >= 0.5;
+    float sbLocalY = sbSplit ? sbUv.y * 2.0 - (sbSecond ? 1.0 : 0.0) : sbUv.y;
+    vec2 sbNdc = vec2(sbUv.x * 2.0 - 1.0, 1.0 - sbLocalY * 2.0);
+    uint sbBase = pc.psConstBase + (sbSecond ? 69u : 64u);
+    vec2 sbVelocity = sbReprojectVelocity(sbNdc, sbUsed, sbSplit, sbBase);
+    if (sbApplySpeedStrength)
+    {
+        // Low-speed strength: below the full-speed threshold the camera's translation blur is
+        // weaker, ramping from a fraction of the motion at a standstill up to the full motion at
+        // the threshold; from there on the blur is the motion alone. Rotation is the flow at the
+        // far plane (depth 1, where the camera's translation has no parallax), the same at every
+        // depth: it is not scaled by speed, only by a fixed factor so turning smears the screen less.
+        vec2 sbRotation = sbReprojectVelocity(sbNdc, 1.0, sbSplit, sbBase);
+        float sbSpeed = sbSecond ? u.c[pc.psConstBase + 73u].z : u.c[pc.psConstBase + 68u].z;
+        float sbStrength = sbSpeed < 0.0 ? 1.0 : mix(%SPEED_WEAK%, 1.0, smoothstep(0.0, %SPEED_FULL%, sbSpeed));
+        sbVelocity = %ROT_STRENGTH% * sbRotation + sbStrength * (sbVelocity - sbRotation);
+    }
+    // The camera's motion below the knee is the game's camera shake or reprojection noise, not
+    // motion: it is clamped to nothing and ramps in over the next pixels, so the blur does not
+    // switch on and off frame to frame around its 0.75 px threshold.
+    sbVelocity *= smoothstep(%CAM_KNEE0%, %CAM_KNEE1%, length(sbVelocity * fetchSize2D(4u)));
+    return sbVelocity;
+}
+)GLSL";
+
+        // NFSMW_MV_JFA: what the per-object blur adds when it reads the JFA-dilated object
+        // velocities (the variant bit kPipelineVariantJfaBlur; with the JFA blur off these are not
+        // in the shader at all, which is then the shader this branch had before the JFA work).
+        constexpr std::string_view kJfaBlurHelpers = R"GLSL(
+// The JFA-dilated object velocity map (NFSMW_MV_JFA, binding 30): the covering object's velocity
+// at this pixel (x < 100), or "no object" (x = 1000: no trail reaches here, or the pass is off).
+vec2 sbDilatedAt(vec2 sbUv)
+{
+    ivec2 sbSize = textureSize(sbDilatedTex, 0);
+    ivec2 sbTexel = clamp(ivec2(sbUv * vec2(sbSize)), ivec2(0), sbSize - 1);
+    return texelFetch(sbDilatedTex, sbTexel, 0).xy;
+}
+// The retrospective trail of a covering object (sbV: its knee-scaled velocity) over a pixel: taps
+// across the shutter, placed symmetrically about the pixel like the object's own gather (sbV is the
+// velocity toward where the object was, so the taps on its trailing side are those toward the
+// object's current silhouette, -V, up to half the shutter's sweep). A tap is kept only where the
+// object drawn there lies on that side and has its own motion covering this pixel back (its
+// velocity's sweep over half the shutter reaches the tap's distance). sbWeight is the share of the
+// taps kept, i.e. the share of the shutter the object covered this pixel (at most one half, beside
+// the object's trailing edge); the result is the kept taps' average colour (rgb).
+vec3 sbTrailColor(sampler2D sbTex, vec2 sbUv, uint sbSlot, vec2 sbV, float sbShutter, float sbMaxPixels, out float sbWeight)
+{
+    sbWeight = 0.0;
+    vec2 sbPictureSize = fetchSize2D(4u);
+    vec2 sbDir = sbV * sbPictureSize;
+    float sbLen = length(sbDir);
+    if (sbLen < 0.75) return vec3(0.0);
+    if (sbLen > sbMaxPixels) sbLen = sbMaxPixels;
+    vec2 sbWn = sbDir / sbLen;
+    int sbN = clamp(int(sbLen * sbShutter) + 2, 4, 24);
+    float sbJ = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+    vec3 sbSum = vec3(0.0);
+    float sbKeep = 0.0;
+    for (int sbI = 0; sbI < 24; sbI++)
+    {
+        if (sbI >= sbN) break;
+        float sbF = (float(sbI) + 0.5 + sbJ) / float(sbN);
+        vec2 sbS = sbClampView(sbUv + sbV * ((sbF - 0.5) * sbShutter), sbUv.y);
+        vec2 sbAt = sbObjectAt(sbS);
+        if (!(sbAt.x < 100.0)) continue;
+        // Taps past the pixel (sbF >= 0.5) are further along the trail, where the covering object was
+        // not; the object drawn at a tap toward the silhouette covers this pixel back when its own
+        // (un-kneed) velocity's sweep over the shutter reaches it: 2 * distance / shutter <=
+        // dot(velocity, direction), the distance being (0.5 - sbF) * len * shutter.
+        if (sbF >= 0.5 || dot(sbAt * sbPictureSize, sbWn) < (1.0 - 2.0 * sbF) * sbLen) continue;
+        // Implicit derivatives in this divergent loop cause anisotropic sampling seams on Mesa.
+        sbSum += textureLod(sbTex, sbS, fetchLodBias(sbSlot)).xyz;
+        sbKeep += 1.0;
+    }
+    sbWeight = sbKeep / float(sbN);
+    return sbKeep > 0.0 ? sbSum / sbKeep : vec3(0.0);
+}
+)GLSL";
+        constexpr std::string_view kPerObjectBlurFind = "vec4 vres = (xmul(r[5].xyzz, r[0].xxxx) + r[3].xyzz);";
+        // %SHUTTER% (motion-picture intervals) and %MAXPIXELS% (the pre-shutter
+        // cap, in pixels of the 1280x720 picture) are put in when the variant is built.
+        constexpr std::string_view kPerObjectBlurReplace = R"GLSL(vec4 vres = (xmul(r[5].xyzz, r[0].xxxx) + r[3].xyzz);
+#ifdef IN0
+        {
+            bool sbSecond = u.c[pc.psConstBase + 68u].y > 0.5 && i_i0.y >= 0.5;
+            float sbNitrous = sbSecond ? u.c[pc.psConstBase + 73u].x : u.c[pc.psConstBase + 68u].x;
+            float sbShutter = sbNitrous > 0.5 ? %NITROUS_SHUTTER% : %SHUTTER%;
+            const float sbMaxPixels = %MAXPIXELS%;
+            vec2 sbUv = i_i0.xy;
+            vec2 sbPictureSize = fetchSize2D(4u);
+            float sbDepth0;
+            bool sbIsObject;
+            // The camera's blur of static scenery only takes its low-speed strength and weakened
+            // rotation inside sbVelocityAt (rotation is never scaled by speed); vehicles,
+            // helicopters and smackables keep their object vectors.
+            vec2 sbV = sbVelocityAt(sbUv, sbDepth0, sbIsObject, true);
+            // The spread copies a nearer object's vector onto a pixel that has none of its own: every
+            // use in the loop is guarded by !sbIsObject, so for a pixel an object's draw wrote the loop
+            // cannot change sbSpread and the mix below is the identity. Skipping it there removes eight
+            // texel fetches and eight depth fetches from exactly the pixels this blur is for, and the
+            // result is unchanged.
+            if (!sbIsObject)
+            {
+                vec2 sbSpread = sbV;
+                float sbReach = 3.0;
+                for (int sbI = 0; sbI < 8; sbI++)
+                {
+                    float sbAngle = float(sbI) * 0.78539816;
+                    vec2 sbOffset = vec2(cos(sbAngle), sin(sbAngle)) * sbReach;
+                    vec2 sbUvN = sbClampView(sbUv + sbOffset / sbPictureSize, sbUv.y);
+                    vec2 sbObjectN = sbObjectAt(sbUvN);
+                    if (!(sbObjectN.x < 100.0)) continue;
+                    // The depth copy has one level: LOD 0 needs no derivative of its own, so this
+                    // stays exact even here, in the loop.
+                    float sbDepthN = textureLod(t2d_4, sbUvN, 0.0).x;
+                    if ((1.0 - sbDepthN) > (1.0 - sbDepth0) * 1.08)
+                    {
+                        vec2 sbVn = sbObjectVelocity(sbObjectN);
+                        vec2 sbA = sbVn * sbPictureSize, sbB = sbSpread * sbPictureSize;
+                        if (dot(sbA, sbA) > dot(sbB, sbB) &&
+                            sbBlurSpreadReaches(sbOffset.x, sbOffset.y, sbA.x, sbA.y, sbShutter, sbMaxPixels))
+                            sbSpread = sbVn;
+                    }
+                }
+                sbV = mix(sbV, sbSpread, 0.35);
+            }
+            float sbLength = length(sbV * sbPictureSize);
+            if (sbLength > sbMaxPixels)
+            {
+                sbV *= sbMaxPixels / sbLength;
+                sbLength = sbMaxPixels;
+            }
+            vres.xyz = r[3].xyz;
+            if (sbLength >= 0.75)
+            {
+                sbV *= sbShutter;
+                int sbN = clamp(int(sbLength * sbShutter * 0.5) + 3, 4, 16);
+                float sbJitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+                vec3 sbSum = vec3(0.0);
+                float sbWeight = 0.0;
+                for (int sbI = 0; sbI < 16; sbI++)
+                {
+                    if (sbI >= sbN) break;
+                    vec2 sbS = sbClampView(sbUv + sbV * ((float(sbI) + 0.5 + sbJitter) / float(sbN) - 0.5), sbUv.y);
+                    float sbDepthS = textureLod(t2d_4, sbS, 0.0).x;
+                    // A sample of something nearer (the car in front of the road) is left out, not
+                    // replaced by this pixel's colour: that kept a sharp band along the car's edge.
+                    if (sbDepth0 > 0.0 && sbDepthS > 0.0 && (1.0 - sbDepthS) > (1.0 - sbDepth0) * 1.08) continue;
+                    // Depth can be lower resolution than the velocity target, so also reject samples
+                    // across the vehicle silhouette to avoid mixing the car and road at its edge.
+                    if (sbIsObject != (sbObjectAt(sbS).x < 100.0)) continue;
+                    // Implicit derivatives in this divergent loop cause anisotropic sampling seams on Mesa.
+                    sbSum += textureLod(t2d_0, sbS, fetchLodBias(0u)).xyz;
+                    sbWeight += 1.0;
+                }
+                vres.xyz = sbWeight > 0.0 ? sbSum / sbWeight : r[3].xyz;
+            }
+        }
+#endif)GLSL";
+
+        // NFSMW_MV_JFA: the per-object blur that reads the JFA-dilated object velocities
+        // (kPipelineVariantJfaBlur). The variant the branch had before the JFA work
+        // (kPerObjectBlurReplace above) is left exactly as it was: with the JFA blur off that is the
+        // shader, and NFSMW_MV_JFA=0 draws it unchanged. On top of the original blur: a non-object
+        // pixel the dilated map covers takes the covering object's colour along its trail
+        // (sbTrailColor, the share of the shutter the object covered the pixel), and the gather
+        // gains faked transparency for object pixels (sbTrans).
+        constexpr std::string_view kPerObjectBlurReplaceJfa = R"GLSL(vec4 vres = (xmul(r[5].xyzz, r[0].xxxx) + r[3].xyzz);
+#ifdef IN0
+        {
+            bool sbSecond = u.c[pc.psConstBase + 68u].y > 0.5 && i_i0.y >= 0.5;
+            float sbNitrous = sbSecond ? u.c[pc.psConstBase + 73u].x : u.c[pc.psConstBase + 68u].x;
+            float sbShutter = sbNitrous > 0.5 ? %NITROUS_SHUTTER% : %SHUTTER%;
+            const float sbMaxPixels = %MAXPIXELS%;
+            vec2 sbUv = i_i0.xy;
+            vec2 sbPictureSize = fetchSize2D(4u);
+            float sbDepth0;
+            bool sbIsObject;
+            // The camera's blur of static scenery only takes its low-speed strength and weakened
+            // rotation inside sbVelocityAt (rotation is never scaled by speed); vehicles,
+            // helicopters and smackables keep their object vectors.
+            vec2 sbV = sbVelocityAt(sbUv, sbDepth0, sbIsObject, true);
+            // JFA dilation: a non-object pixel a moving object's trail covers takes the object's
+            // colour along its motion (sbTrailColor below); without a covering seed the old spread
+            // still applies.
+            vec2 sbDilated = sbDilatedAt(sbUv);
+            bool sbTrail = !sbIsObject && sbDilated.x < 100.0;
+            if (sbTrail)
+                sbDilated = sbObjectVelocity(sbDilated);
+            // The spread copies a nearer object's vector onto a pixel that has none of its own: every
+            // use in the loop is guarded by !sbIsObject, so for a pixel an object's draw wrote the loop
+            // cannot change sbSpread and the mix below is the identity. Skipping it there removes eight
+            // texel fetches and eight depth fetches from exactly the pixels this blur is for, and the
+            // result is unchanged.
+            if (!sbIsObject && !sbTrail)
+            {
+                vec2 sbSpread = sbV;
+                float sbReach = 3.0;
+                for (int sbI = 0; sbI < 8; sbI++)
+                {
+                    float sbAngle = float(sbI) * 0.78539816;
+                    vec2 sbOffset = vec2(cos(sbAngle), sin(sbAngle)) * sbReach;
+                    vec2 sbUvN = sbClampView(sbUv + sbOffset / sbPictureSize, sbUv.y);
+                    vec2 sbObjectN = sbObjectAt(sbUvN);
+                    if (!(sbObjectN.x < 100.0)) continue;
+                    // The depth copy has one level: LOD 0 needs no derivative of its own, so this
+                    // stays exact even here, in the loop.
+                    float sbDepthN = textureLod(t2d_4, sbUvN, 0.0).x;
+                    if ((1.0 - sbDepthN) > (1.0 - sbDepth0) * 1.08)
+                    {
+                        vec2 sbVn = sbObjectVelocity(sbObjectN);
+                        vec2 sbA = sbVn * sbPictureSize, sbB = sbSpread * sbPictureSize;
+                        if (dot(sbA, sbA) > dot(sbB, sbB) &&
+                            sbBlurSpreadReaches(sbOffset.x, sbOffset.y, sbA.x, sbA.y, sbShutter, sbMaxPixels))
+                            sbSpread = sbVn;
+                    }
+                }
+                sbV = mix(sbV, sbSpread, 0.35);
+            }
+            float sbLength = length(sbV * sbPictureSize);
+            if (sbLength > sbMaxPixels)
+            {
+                sbV *= sbMaxPixels / sbLength;
+                sbLength = sbMaxPixels;
+            }
+            vres.xyz = r[3].xyz;
+            // Faked transparency (0.5; the Godot-Motion-Blur-Addon's second layer): an object pixel
+            // counts the taps along its own motion that are static background behind it (further
+            // than the object), weighted by how far behind (10 x the relative nearness difference,
+            // saturating at a tenth of it: the addon's soft_compare with SOFT_DEPTH_SENSITIVITY 10),
+            // and blends their average colour over its own by their share of the taps; the trail
+            // weight also uses it to meet the softened rim continuously.
+            const float sbTrans = 0.5;
+            if (sbLength >= 0.75)
+            {
+                sbV *= sbShutter;
+                int sbN = clamp(int(sbLength * sbShutter * 0.5) + 3, 4, 16);
+                float sbJitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+                vec3 sbBackSum = vec3(0.0);
+                float sbBackWeight = 0.0;
+                vec3 sbSum = vec3(0.0);
+                float sbWeight = 0.0;
+                for (int sbI = 0; sbI < 16; sbI++)
+                {
+                    if (sbI >= sbN) break;
+                    vec2 sbS = sbClampView(sbUv + sbV * ((float(sbI) + 0.5 + sbJitter) / float(sbN) - 0.5), sbUv.y);
+                    float sbDepthS = textureLod(t2d_4, sbS, 0.0).x;
+                    // Depth can be lower resolution than the velocity target, so samples across the
+                    // object silhouette are not mixed into the gather (the car and the road at its
+                    // edge); for an object pixel the background behind it is the transparency layer.
+                    if (sbIsObject != (sbObjectAt(sbS).x < 100.0))
+                    {
+                        if (sbTrans > 0.0 && sbIsObject && sbDepth0 > 0.0 && sbDepthS > 0.0 && sbDepthS > sbDepth0)
+                        {
+                            // Depth: 0 = near, 1 = far: the background behind has the larger depth.
+                            float sbBehind = clamp(10.0 * (sbDepthS - sbDepth0) / (1.0 - sbDepth0), 0.0, 1.0);
+                            if (sbBehind > 0.0)
+                            {
+                                sbBackSum += textureLod(t2d_0, sbS, fetchLodBias(0u)).xyz * sbBehind;
+                                sbBackWeight += sbBehind;
+                            }
+                        }
+                        continue;
+                    }
+                    // A sample of something nearer (the car in front of the road) is left out, not
+                    // replaced by this pixel's colour: that kept a sharp band along the car's edge.
+                    if (sbDepth0 > 0.0 && sbDepthS > 0.0 && (1.0 - sbDepthS) > (1.0 - sbDepth0) * 1.08) continue;
+                    // Implicit derivatives in this divergent loop cause anisotropic sampling seams on Mesa.
+                    sbSum += textureLod(t2d_0, sbS, fetchLodBias(0u)).xyz;
+                    sbWeight += 1.0;
+                }
+                vres.xyz = sbWeight > 0.0 ? sbSum / sbWeight : r[3].xyz;
+                if (sbBackWeight > 0.0)
+                    vres.xyz = mix(vres.xyz, sbBackSum / sbBackWeight, sbTrans * sbBackWeight / float(sbN));
+            }
+            if (sbTrail)
+            {
+                // The covering object's colour over this pixel, blended by the share of the shutter it
+                // covered the pixel (the kept taps' share). The trail is sampled over the same
+                // symmetric shutter as the object's own gather, so beside the trailing silhouette its
+                // share is one half. The object's rim blends the background in at `trans` rather
+                // than in full, and (2 - trans) carries that softening into the trail so the two
+                // meet at the silhouette without a step (1 at trans = 1 is the physical share; 2 at
+                // trans = 0 matches the opaque rim). Without it the trail was sampled over the full
+                // shutter behind the pixel, twice as long and as good as opaque right at the
+                // silhouette: a ghost outline of the object standing outside its softened rim.
+                float sbTrailWeight;
+                vec3 sbTrailColour = sbTrailColor(t2d_0, sbUv, 0u, sbDilated, sbShutter, sbMaxPixels, sbTrailWeight);
+                sbTrailWeight = min(1.0, sbTrailWeight * (2.0 - sbTrans));
+                vres.xyz = mix(vres.xyz, sbTrailColour, sbTrailWeight);
+            }
+        }
+#endif)GLSL";
+
+        // The camera's sub-pixel dead zone (%CAM_KNEE0%..%CAM_KNEE1% pixels): camera vectors below
+        // it are zero and ramp in up to the end, so reprojection noise and camera shake do not make
+        // the blur flicker. Object vectors keep their own knee (%KNEE0%..%KNEE1%) and are not touched
+        // by this one. The ramp starts at 1.5 px (camera blur starts at about 2.4 px of camera flow).
+        // Every place a placeholder key appears is replaced, a mention in a comment as much as
+        // the code: a key left in the shader text is a GLSL syntax error at pipeline build.
+        void PutAll(std::string& s, const char* key, float value, int decimals = 3)
+        {
+            const std::string text = std::format("{:.{}f}", value, decimals);
+            for (size_t pos = s.find(key); pos != std::string::npos; pos = s.find(key, pos + text.size()))
+                s.replace(pos, std::strlen(key), text);
+        }
+
+        std::string PutCameraKnee(std::string s)
+        {
+            constexpr float knee = 1.5f;
+            const float knee1 = knee * (8.0f / 3.0f);
+            PutAll(s, "%CAM_KNEE0%", knee);
+            PutAll(s, "%CAM_KNEE1%", knee1);
+            return s;
+        }
+
+        // The camera translation's low-speed strength: a fraction of the motion at a standstill,
+        // ramping up to the full motion at 100 km/h; above that the blur is the motion between
+        // pictures alone. The camera's rotation (the far-plane flow) is not scaled by speed; it is
+        // only scaled by a fixed factor so turning smears the view less. The camera flow itself
+        // keeps growing with speed, and nitrous raises the shutter.
+        std::string PutSpeedStrength(std::string s)
+        {
+            constexpr float speedFull = 100.0f / 3.6f;  // m/s
+            constexpr float speedWeak = 0.35f;
+            constexpr float rotationStrength = 0.5f;
+            PutAll(s, "%SPEED_WEAK%", speedWeak);
+            PutAll(s, "%SPEED_FULL%", speedFull);
+            PutAll(s, "%ROT_STRENGTH%", rotationStrength);
+            return s;
+        }
+
+        std::string PerObjectBlurHelpers(bool shot = false)
+        {
+            constexpr float knee = 6.0f;
+            std::string s(kPerObjectBlurHelpers);
+            PutAll(s, "%KNEE0%", knee, 2);
+            PutAll(s, "%KNEE1%", knee * 2.3f + 0.01f, 2);
+            s = PutSpeedStrength(PutCameraKnee(std::move(s)));
+            if (shot)
+            {
+                for (const auto& [from, to] : { std::pair{ "t2d_4", "t2d_5" },
+                         std::pair{ "fetchSize2D(4u)", "fetchSize2D(5u)" } })
+                {
+                    size_t pos = 0;
+                    while ((pos = s.find(from, pos)) != std::string::npos)
+                    {
+                        s.replace(pos, std::strlen(from), to);
+                        pos += std::strlen(to);
+                    }
+                }
+            }
+            return s;
+        }
+
+        constexpr std::string_view kShotBlurHelper = R"GLSL(
+vec4 sbShotBlur(sampler2D sbTex, vec2 sbUv, uint sbSlot)
+{
+    vec4 sbOriginal = texture(sbTex, sbUv, fetchLodBias(sbSlot));
+    vec2 sbPictureSize = fetchSize2D(5u);
+    float sbDepth0;
+    bool sbIsObject;
+    vec2 sbV = sbVelocityAt(sbUv, sbDepth0, sbIsObject, false);
+    bool sbSecond = u.c[pc.psConstBase + 68u].y > 0.5 && sbUv.y >= 0.5;
+    float sbNitrous = sbSecond ? u.c[pc.psConstBase + 73u].x : u.c[pc.psConstBase + 68u].x;
+    float sbShutter = sbNitrous > 0.5 ? %NITROUS_SHUTTER% : %SHUTTER%;
+    float sbLength = length(sbV * sbPictureSize);
+    if (sbLength < 0.75)
+        return sbOriginal;
+    if (sbLength > 40.0)
+    {
+        sbV *= 40.0 / sbLength;
+        sbLength = 40.0;
+    }
+    sbV *= sbShutter;
+    int sbN = clamp(int(sbLength * sbShutter * 0.5) + 3, 4, 16);
+    float sbJitter = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+    vec4 sbSum = vec4(0.0);
+    float sbWeight = 0.0;
+    for (int sbI = 0; sbI < 16; sbI++)
+    {
+        if (sbI >= sbN) break;
+        vec2 sbS = sbClampView(sbUv + sbV * ((float(sbI) + 0.5 + sbJitter) / float(sbN) - 0.5), sbUv.y);
+        float sbDepthS = textureLod(t2d_5, sbS, 0.0).x;
+        if (sbDepth0 > 0.0 && sbDepthS > 0.0 && (1.0 - sbDepthS) > (1.0 - sbDepth0) * 1.08) continue;
+        if (sbIsObject != (sbObjectAt(sbS).x < 100.0)) continue;
+        sbSum += textureLod(sbTex, sbS, fetchLodBias(sbSlot));
+        sbWeight += 1.0;
+    }
+    return sbWeight > 0.0 ? vec4(sbSum.xyz / sbWeight, sbOriginal.a) : sbOriginal;
+}
+)GLSL";
+
+        std::string PerObjectBlurReplacement(bool longShutter)
+        {
+            const float shutter = longShutter ? 0.6f : 0.4f;
+            const float nitrousShutter = longShutter ? 1.0f : 0.6f;
+            constexpr float maxPixels = 40.0f;
+            std::string s(kPerObjectBlurReplace);
+            auto put = [&](const char* key, float value) {
+                const size_t pos = s.find(key);
+                if (pos != std::string::npos)
+                    s.replace(pos, std::strlen(key), std::format("{:.3f}", value));
+            };
+            put("%SHUTTER%", shutter);
+            put("%NITROUS_SHUTTER%", nitrousShutter);
+            put("%MAXPIXELS%", maxPixels);
+            return s;
+        }
+
+        // NFSMW_MV_JFA: the per-object blur that reads the JFA dilation map (kPipelineVariantJfaBlur).
+        std::string JfaBlurReplacement(bool longShutter)
+        {
+            const float shutter = longShutter ? 0.6f : 0.4f;
+            const float nitrousShutter = longShutter ? 1.0f : 0.6f;
+            constexpr float maxPixels = 40.0f;
+            std::string s(kPerObjectBlurReplaceJfa);
+            auto put = [&](const char* key, float value) {
+                const size_t pos = s.find(key);
+                if (pos != std::string::npos)
+                    s.replace(pos, std::strlen(key), std::format("{:.3f}", value));
+            };
+            put("%SHUTTER%", shutter);
+            put("%NITROUS_SHUTTER%", nitrousShutter);
+            put("%MAXPIXELS%", maxPixels);
+            return s;
+        }
+
+        // A vehicle's draw writes its own velocity to colour output 3, the
+        // host-only velocity target (kPipelineVariantVehicleVelocity): the
+        // fragment's guest NDC from gl_FragCoord, its depth, and the draw's
+        // reprojection, as the blur pass does for the camera. The values are the
+        // per-draw block after the guest constants (kVehicleInfoOffset), read
+        // through the ring buffer (pc.constRing) rather than a larger
+        // XenosConstants block.
+        constexpr std::string_view kVehicleVelocityFind = "o_c3 = o_color[3];";
+        constexpr std::string_view kVehicleVelocityHelper = R"GLSL(
+uvec4 sbVehicleInfoBits(uint i)
+{
+    uint w = (pc.constRing + %OFFSET%) / 4u + i * 4u;
+    return uvec4(g_ring[w], g_ring[w + 1u], g_ring[w + 2u], g_ring[w + 3u]);
+}
+vec4 sbVehicleInfo(uint i)
+{
+    return uintBitsToFloat(sbVehicleInfoBits(i));
+}
+)GLSL";
+        // The "not written" marker is the raw bit pattern 1, a subnormal float once bit-cast:
+        // float compares against zero flush it to zero on devices that flush subnormals (RADV),
+        // so it is tested as the integer it is.
+        constexpr std::string_view kVehicleVelocityReplace = R"GLSL({
+        if (sbVehicleInfoBits(5u).x != 0u)
+            o_c3 = vec4(1000.0, 0.0, 0.0, 0.0);
+        else {
+        vec4 sbMap = sbVehicleInfo(4u);
+        vec2 sbNdc = gl_FragCoord.xy * sbMap.xy + sbMap.zw;
+        vec4 sbPrev = sbNdc.x * sbVehicleInfo(0u) + sbNdc.y * sbVehicleInfo(1u) +
+            gl_FragCoord.z * sbVehicleInfo(2u) + sbVehicleInfo(3u);
+        float sbYScale = sbVehicleInfo(5u).y;
+        vec2 sbVelocity = abs(sbPrev.w) > 1e-6 ? (sbPrev.xy / sbPrev.w - sbNdc) * vec2(0.5, sbYScale) : vec2(0.0);
+        // Clamped, not tested with isnan/isinf: Metal's fast math may drop those tests. 16 picture
+        // widths is far beyond any vector, and keeps the half-float store in range.
+        o_c3 = vec4(clamp(sbVelocity, vec2(-16.0), vec2(16.0)), 0.0, 0.0);
+        }
+    })GLSL";
+        // A static opaque draw's velocity variant: it only writes the "not written" marker, so it
+        // needs no per-draw vehicle block and no forced constants upload.
+        constexpr std::string_view kVelocityMarkerReplace = R"GLSL({
+        o_c3 = vec4(1000.0, 0.0, 0.0, 0.0);
+    })GLSL";
+        std::string VehicleVelocityGlsl(std::string_view source)
+        {
+            std::string s(source);
+            const size_t offset = s.find("%OFFSET%");
+            if (offset != std::string::npos)
+                s.replace(offset, std::strlen("%OFFSET%"), std::format("{}u", kVehicleInfoOffset));
+            return s;
+        }
+
+        const ShaderOverride* FindShaderOverride(uint64_t hash)
+        {
+            for (const ShaderOverride& o : kShaderOverrides)
+                if (o.hash == hash)
+                    return &o;
+            return nullptr;
+        }
+
+        std::string PatchedPixelShaderGlsl(const Shader& ps, uint32_t variant, const std::string& source)
+        {
+            const ShaderOverride* o = (variant & (kPipelineVariantMotionBlurOff | kPipelineVariantPerObjectBlur)) ? FindShaderOverride(ps.hash) : nullptr;
+            const bool shot = ps.hash == gpu::bloom::kShotCombinePs && (variant & kPipelineVariantPerObjectBlur);
+            // NFSMW_MV_JFA: the per-object blur reads the JFA dilation map too (never the cutscene
+            // shot's blur, which keeps the original form).
+            const bool jfaBlur = !shot && (variant & kPipelineVariantJfaBlur) != 0;
+            if (!o && !shot && !(variant & (kPipelineVariantVehicleVelocity | kPipelineVariantSkeletalVelocity | kPipelineVariantVelocityMarker)))
+                return source;
+            std::string glsl = source;
+            auto patch = [&](std::string_view find, std::string_view replace) {
+                const bool replaced = gpu::ReplaceShaderStatement(glsl, find, replace, ps.info.registerCount);
+                if (!replaced)
+                    fprintf(stderr, "[renderer] ps_%016llx: expected statement not found for a variant, left as is: %.*s\n",
+                        (unsigned long long)ps.hash, int(find.size()), find.data());
+                return replaced;
+            };
+            if (o && (variant & kPipelineVariantMotionBlurOff))
+                patch(o->find, o->replaceOff);
+            if ((o || shot) && (variant & kPipelineVariantPerObjectBlur))
+            {
+                const size_t main = glsl.rfind("void main()");
+                if (main != std::string::npos)
+                {
+                    if (jfaBlur)  // the blur reads the velocity target (31) and the JFA dilation map (30)
+                        glsl.insert(main, std::string(kVelocityTextureDeclaration) + std::string(kDilationTextureDeclaration));
+                    else
+                        glsl.insert(main, kVelocityTextureDeclaration);
+                }
+            }
+            if ((o || shot) && (variant & kPipelineVariantPerObjectBlur))
+            {
+                const size_t main = glsl.rfind("void main()");
+                if (main != std::string::npos)
+                {
+                    std::string helpers = PerObjectBlurHelpers(shot);
+                    if (jfaBlur)
+                        helpers += kJfaBlurHelpers;
+                    glsl.insert(main, helpers);
+                }
+                if (shot)
+                {
+                    std::string helper(kShotBlurHelper);
+                    const bool longShutter = (variant & kPipelineVariantLongShutter) != 0;
+                    helper.replace(helper.find("%SHUTTER%"), std::strlen("%SHUTTER%"), longShutter ? "0.6" : "0.4");
+                    helper.replace(helper.find("%NITROUS_SHUTTER%"), std::strlen("%NITROUS_SHUTTER%"), longShutter ? "1.0" : "0.6");
+                    glsl.insert(glsl.rfind("void main()"), helper);
+                    bool patched = patch("vec4 tdata = texture(t2d_0, vec2(r[0].x, r[0].y), fetchLodBias(0u));",
+                        "vec4 tdata = sbShotBlur(t2d_0, vec2(r[0].x, r[0].y), 0u);");
+                    patched &= patch("vec4 tdata = texture(t2d_4, vec2(r[0].x, r[0].y), fetchLodBias(4u));",
+                        "vec4 tdata = sbShotBlur(t2d_4, vec2(r[0].x, r[0].y), 4u);");
+                    patched &= patch("vec4 vres = (xmul(r[4].xyzz, r[1].xxxx) + r[2].xyzz);", "vec4 vres = r[2].xyzz;");
+                    if (!patched)
+                    {
+                        fprintf(stderr, "[renderer] cutscene blur shader patch incomplete; refusing the variant\n");
+                        return {};
+                    }
+                }
+                else if (jfaBlur)
+                    patch(kPerObjectBlurFind, JfaBlurReplacement((variant & kPipelineVariantLongShutter) != 0));
+                else
+                    patch(kPerObjectBlurFind, PerObjectBlurReplacement((variant & kPipelineVariantLongShutter) != 0));
+            }
+            if (variant & kPipelineVariantVehicleVelocity)
+            {
+                const size_t main = glsl.rfind("void main()");
+                if (main != std::string::npos)
+                    glsl.insert(main, VehicleVelocityGlsl(kVehicleVelocityHelper));
+                patch(kVehicleVelocityFind, VehicleVelocityGlsl(kVehicleVelocityReplace));
+            }
+            if (variant & kPipelineVariantVelocityMarker)
+                patch(kVehicleVelocityFind, kVelocityMarkerReplace);
+            if (variant & kPipelineVariantSkeletalVelocity)
+            {
+                glsl = skeletal_shader::Pixel(glsl, ps.info.registerCount);
+                if (glsl.empty())
+                    fprintf(stderr, "[skinmv] ps_%016llx: skeletal velocity patch failed\n", (unsigned long long)ps.hash);
+            }
+            return glsl;
+        }
 
         Shader* DepthOnlyPixelShader()
         {
@@ -1639,7 +3319,8 @@ namespace gpu::renderer
         std::vector<uint32_t> CompileGlsl(const std::string& source, glslang_stage_t stage, std::string& log,
             const std::string& shaderPreamble = {})
         {
-            const std::string preamble = s_splitMemory ? "#define SPLIT_MEMORY\n" + shaderPreamble : shaderPreamble;
+            const std::string preamble = (s_xmulBits ? std::string("#define XMUL_BITS\n") : std::string()) +
+                (s_splitMemory ? "#define SPLIT_MEMORY\n" + shaderPreamble : shaderPreamble);
             if (!s_shaderCacheEnabled)
                 return CompileGlslUncached(source, stage, log, preamble);
             std::filesystem::path file = ShaderCacheFile(source, stage, preamble);
@@ -1652,8 +3333,11 @@ namespace gpu::renderer
                 if (size >= 20 && size % 4 == 0)
                 {
                     spirv.resize(size_t(size) / 4);
-                    if (fread(spirv.data(), 4, spirv.size(), f) != spirv.size() || spirv[0] != 0x07230203u)
+                    if (fread(spirv.data(), 4, spirv.size(), f) != spirv.size() || !gpu::store::SpirvWhole(spirv.data(), spirv.size()))
+                    {
+                        fprintf(stderr, "[renderer] stored shader %s isn't whole: compiled again\n", file.filename().string().c_str());
                         spirv.clear();
+                    }
                 }
                 fclose(f);
                 if (!spirv.empty())
@@ -1726,28 +3410,90 @@ namespace gpu::renderer
             return spirv;
         }
 
-        // Vulkan pipeline cache, persisted as GetCachePath()/pipelines.bin.
+        // Vulkan pipeline cache, persisted in GetCachePath() (gpu/shader_store.h).
         // Saved every 600 frames when new pipelines appeared, and at exit.
         VkPipelineCache s_pipelineCache = VK_NULL_HANDLE;
         uint32_t s_pipelinesAtSave = 0;
 
+        // Beside it: store::kSums says what the last saves wrote,
+        // store::kStarts how many starts with the store ended before they had
+        // drawn ten seconds.
+        std::optional<gpu::store::Sum> s_storeOnDisk;   // the good store::kFile there (after the start: under s_pipelineSaveMutex)
+        std::atomic<bool> s_storeStartMarked{ false };  // this start's mark is on disk
+
+        std::optional<std::string> ReadCacheText(const char* name)
+        {
+            FILE* f = fopen((GetCachePath() / name).string().c_str(), "rb");
+            if (!f)
+                return std::nullopt;
+            char text[256];
+            const size_t n = fread(text, 1, sizeof(text), f);
+            fclose(f);
+            return std::string(text, n);
+        }
+
+        bool WriteCacheText(const char* name, const std::string& text)
+        {
+            std::error_code ec;
+            const std::filesystem::path file = GetCachePath() / name;
+            std::filesystem::path temp = file;
+            temp += ".tmp";
+            FILE* f = fopen(temp.string().c_str(), "wb");
+            if (!f)
+                return false;
+            bool ok = fwrite(text.data(), 1, text.size(), f) == text.size();
+            ok = fclose(f) == 0 && ok;
+            if (ok)
+                std::filesystem::rename(temp, file, ec);
+            else
+                std::filesystem::remove(temp, ec);
+            return ok && !ec;
+        }
+
+        // This start got on with the store: ten seconds of pictures, or an end
+        // as it should be.
+        void StoreFine()
+        {
+            std::error_code ec;
+            if (s_storeStartMarked.exchange(false))
+                std::filesystem::remove(GetCachePath() / gpu::store::kStarts, ec);
+        }
+
+        // Whether finished pipelines are kept from one start to the next. Not
+        // on Android's PowerVR drivers (GitHub #154): a Moto g55 5G's (25.1)
+        // hung for 15 and 28 s in the first pass (in vkCmdBeginRendering, says
+        // the one hang report), Android's own interface with it, and then failed
+        // (vkEndCommandBuffer: -1) in two of the three starts that had loaded
+        // the file. The eleven starts without it that got as far as drawing took
+        // 0.2 to 0.5 s there, and with the cache cleared the game opened again.
+        // An older driver for that chip faults on the first compute pipeline
+        // restored this way (Imagination's forum, topic 4334, point 8).
+        // NFSMW_KEEP_PIPELINES=1 keeps them there too, 0 nowhere.
+        bool KeepPipelines()
+        {
+#if defined(__ANDROID__)
+            static const bool keep = [] {
+                VkPhysicalDeviceProperties props;
+                vkGetPhysicalDeviceProperties(s_vk->physical, &props);
+                const char* v = std::getenv("NFSMW_KEEP_PIPELINES");
+                const bool r = v ? v[0] != '0' : props.vendorID != 0x1010;
+                if (!r)
+                    fprintf(stderr, "[renderer] finished pipelines aren't kept for the next start%s\n",
+                        v ? "" : " (PowerVR; NFSMW_KEEP_PIPELINES=1 keeps them)");
+                return r;
+            }();
+            if (!keep)
+                return false;
+#endif
+            return s_shaderCacheEnabled;
+        }
+
         void CreatePipelineCache()
         {
-            std::vector<uint8_t> data;
-            if (s_shaderCacheEnabled)
-                if (FILE* f = fopen((GetCachePath() / "pipelines.bin").string().c_str(), "rb"))
-                {
-                    fseek(f, 0, SEEK_END);
-                    long size = ftell(f);
-                    fseek(f, 0, SEEK_SET);
-                    if (size > 0)
-                    {
-                        data.resize(size_t(size));
-                        if (fread(data.data(), 1, data.size(), f) != data.size())
-                            data.clear();
-                    }
-                    fclose(f);
-                }
+            gpu::store::Loaded store;
+            if (KeepPipelines())
+                store = gpu::store::Load(GetCachePath());
+            std::vector<uint8_t>& data = store.data;
             // A cache another GPU, driver or OS version made is set aside by
             // the driver without a word (MoltenVK's device ID carries the
             // macOS version, so every macOS update does it), and the first
@@ -1758,7 +3504,7 @@ namespace gpu::renderer
             // toast: it isn't something to act on, it would come after every
             // SteamOS and macOS update, and the stutter is a frame or two at
             // the first world entry (a first run with no cache at all has
-            // more, and says nothing either).
+            // more; the picture standing still for it says so: PreparingNote).
             {
                 VkPhysicalDeviceProperties props;
                 vkGetPhysicalDeviceProperties(s_vk->physical, &props);
@@ -1771,6 +3517,33 @@ namespace gpu::renderer
                     data.clear();
                 }
             }
+            // A store with a hole in it, or one that the last starts didn't
+            // survive, isn't handed over either (gpu/shader_store.h).
+            if (!data.empty() && !store.before)
+            {
+                s_storeOnDisk = gpu::store::SumOf(data);
+                if (gpu::store::Check(*s_storeOnDisk, ReadCacheText(gpu::store::kSums)) == gpu::store::Whole::No)
+                {
+                    s_storeOnDisk.reset();
+                    fprintf(stderr, "[renderer] pipeline cache file damaged (not what the last save wrote): rebuilding shaders, "
+                        "expect a brief stutter on first use (%zu KB set aside)\n", data.size() / 1024);
+                    data.clear();
+                }
+            }
+            if (!data.empty())
+            {
+                const gpu::store::Start start = gpu::store::Begin(gpu::store::ReadStarts(ReadCacheText(gpu::store::kStarts).value_or("")));
+                if (start.use)
+                    s_storeStartMarked = WriteCacheText(gpu::store::kStarts, std::to_string(start.starts) + "\n");
+                else
+                {
+                    fprintf(stderr, "[renderer] the last %d starts with this pipeline cache ended within ten seconds: rebuilding "
+                        "shaders, expect a brief stutter on first use (%zu KB set aside)\n", gpu::store::kFailedStarts, data.size() / 1024);
+                    data.clear();
+                    std::error_code ec;
+                    std::filesystem::remove(GetCachePath() / gpu::store::kStarts, ec);
+                }
+            }
             VkPipelineCacheCreateInfo pcci{ VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
             pcci.initialDataSize = data.size();
             pcci.pInitialData = data.empty() ? nullptr : data.data();
@@ -1780,7 +3553,8 @@ namespace gpu::renderer
                 pcci.pInitialData = nullptr;
                 Check(vkCreatePipelineCache(s_dev, &pcci, nullptr, &s_pipelineCache), "vkCreatePipelineCache");
             }
-            fprintf(stderr, "[renderer] pipeline cache: %zu KB loaded\n", data.size() / 1024);
+            fprintf(stderr, "[renderer] pipeline cache: %zu KB loaded%s\n", data.size() / 1024,
+                store.before && !data.empty() ? " (an earlier version's, taken over)" : "");
         }
 
         // Saves are serialized (the background saver and the one at exit).
@@ -1788,7 +3562,7 @@ namespace gpu::renderer
 
         void SavePipelineCache()
         {
-            if (!s_pipelineCache || !s_shaderCacheEnabled)
+            if (!s_pipelineCache || !KeepPipelines())
                 return;
             std::lock_guard saveLock(s_pipelineSaveMutex);
             // Workers may add pipelines between the two calls (VK_INCOMPLETE).
@@ -1805,16 +3579,25 @@ namespace gpu::renderer
                 if (r != VK_INCOMPLETE || attempt == 3)
                     return;
             }
+            data.resize(size);
             std::error_code ec;
             std::filesystem::create_directories(GetCachePath(), ec);
-            std::filesystem::path file = GetCachePath() / "pipelines.bin", temp = file;
+            // The sums first: until the file below is in place, the one there is the second line's.
+            const gpu::store::Sum sum = gpu::store::SumOf(data);
+            if (!WriteCacheText(gpu::store::kSums, gpu::store::SumTextForSave(sum, s_storeOnDisk)))
+                return;  // (a full disk: what is there stays)
+            std::filesystem::path file = GetCachePath() / gpu::store::kFile, temp = file;
             temp += ".tmp";
             if (FILE* f = fopen(temp.string().c_str(), "wb"))
             {
                 bool ok = fwrite(data.data(), 1, size, f) == size;
                 ok = fclose(f) == 0 && ok;
                 if (ok)
+                {
                     std::filesystem::rename(temp, file, ec);
+                    if (!ec)
+                        s_storeOnDisk = sum;
+                }
                 else
                     std::filesystem::remove(temp, ec);
             }
@@ -1833,95 +3616,160 @@ namespace gpu::renderer
         // A pixel shader variant: colour outputs only for bound attachments
         // (Metal rejects others), inputs only for interpolators the vertex
         // shader writes, and the alpha test compiled in only when enabled.
-        VkShaderModule VertexModule(Shader& vs)
+        VkShaderModule VertexModule(Shader& vs, bool rectangles, bool otherWords = false, bool skeletal = false)
         {
             std::lock_guard lock(vs.compileMutex);
-            if (!vs.vertexCompiled)
+            if (skeletal)
             {
-                vs.vertexCompiled = true;
+                if (!vs.skeletalCompiled)
+                {
+                    vs.skeletalCompiled = true;
+                    const std::string glsl = skeletal_shader::Vertex(vs.info.glsl, vs.info.registerCount);
+                    std::string log;
+                    auto spirv = glsl.empty() ? std::vector<uint32_t>{} : CompileGlsl(glsl, GLSLANG_STAGE_VERTEX, log);
+                    if (spirv.empty())
+                        fprintf(stderr, "[skinmv] vs_%016llx: skeletal variant failed: %s\n",
+                            (unsigned long long)vs.hash, glsl.empty() ? "patch not found" : log.c_str());
+                    else
+                        vs.skeletalModule = CreateModule(spirv);
+                }
+                return vs.skeletalModule;
+            }
+            const size_t form = size_t(rectangles) + (otherWords ? 2 : 0);
+            if (!vs.vertexCompiled[form])
+            {
+                vs.vertexCompiled[form] = true;
                 std::string log;
-                auto spirv = CompileGlsl(vs.info.glsl, GLSLANG_STAGE_VERTEX, log);
+                std::string other;
+                if (otherWords)
+                {
+                    gpu::TranslateOptions options;
+                    options.vertexWords = gpu::VertexWordsAhead() ? 0 : 1;
+                    other = TranslateShader(vs.stage, vs.ucode.data(), vs.ucode.size(), options).glsl;
+                }
+                const std::string& glsl = otherWords ? other : vs.info.glsl;
+                const std::string preamble = rectangles ? "" : "#define PLAIN_VERTICES\n";
+#ifdef __ANDROID__
+                auto spirv = CompileGlsl(ConstRingGlsl(glsl, vs.hash), GLSLANG_STAGE_VERTEX, log, preamble);  // (NFSMW_CONST_RING)
+#else
+                auto spirv = CompileGlsl(glsl, GLSLANG_STAGE_VERTEX, log, preamble);
+#endif
                 if (spirv.empty())
                     fprintf(stderr, "[renderer] vs_%016llx: GLSL compile failed:\n%s\n", (unsigned long long)vs.hash, log.c_str());
                 else
-                    vs.module = CreateModule(spirv);
+                    vs.module[form] = CreateModule(spirv);
             }
-            return vs.module;
+            return vs.module[form];
         }
 
-        // The blocker search runs once per 9-tap group (cached per pixel in
-        // globals); each of the game's taps then reads one jittered depth
-        // inside the penumbra, so the game's own 9-tap average becomes the
-        // filter. PCSS_SCALE: filter radius in texels per unit of normalized
-        // depth difference; PCSS_MAX_RADIUS: widest search / filter radius.
-        constexpr char kShadowPcssGlsl[] = R"(
-vec2 g_pcssUv[64];
-int g_pcssGroup = -1;
-float g_pcssRadius = 0.0;
-vec2 g_pcssRotation = vec2(1.0, 0.0);
-const vec2 kPcssPoisson[9] = vec2[9](
-    vec2(-0.202364, -0.096147),
-    vec2(-0.803133, -0.081058),
-    vec2( 0.070341,  0.430444),
-    vec2( 0.334362, -0.304084),
-    vec2(-0.682725,  0.357424),
-    vec2( 0.750426, -0.556983),
-    vec2( 0.430213,  0.835631),
-    vec2(-0.472458,  0.778306),
-    vec2(-0.321404, -0.708171)
-);
-
-vec2 rotatePcssSample(vec2 sampleOffset)
-{
-    return vec2(sampleOffset.x * g_pcssRotation.x - sampleOffset.y * g_pcssRotation.y,
-        sampleOffset.x * g_pcssRotation.y + sampleOffset.y * g_pcssRotation.x);
-}
-
-float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int group, int tap)
-{
-    ivec2 size = textureSize(shadowMap, 0);
-    ivec2 maxPixel = size - ivec2(1);
-    vec2 center = uv * vec2(size);
-    // Radii are in guest (1600-wide) texels: scale them so the penumbra keeps
-    // the same world size at any shadow resolution.
-    float texelScale = float(size.x) / 1600.0;
-    if (g_pcssGroup != group)
-    {
-        g_pcssGroup = group;
-        float angle = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
-        g_pcssRotation = vec2(cos(angle), sin(angle));
-        float blockerDepth = 0.0;
-        int blockerCount = 0;
-        for (int i = 0; i < 8; ++i)
+        VkShaderModule PixelVariant(Shader& ps, uint32_t outputs, uint32_t inputs, bool alphaTest,
+            gpu::sharp_ui::Mode sharp = gpu::sharp_ui::Mode::Off, uint32_t uiMask = 0, uint32_t bloomMask = 0, bool classicEdges = false,
+            uint32_t variant = 0)
         {
-            vec2 offset = rotatePcssSample(kPcssPoisson[i]) * (PCSS_MAX_RADIUS * texelScale);
-            float depth = texelFetch(shadowMap, clamp(ivec2(floor(center + offset)), ivec2(0), maxPixel), 0).x;
-            if (depth < receiverDepth)
-            {
-                blockerDepth += depth;
-                ++blockerCount;
-            }
-        }
-        g_pcssRadius = blockerCount == 0 ? 0.0 :
-            clamp((receiverDepth - blockerDepth / float(blockerCount)) * PCSS_SCALE, 1.0, PCSS_MAX_RADIUS);
-    }
-    if (g_pcssRadius <= 0.0)
-        return receiverDepth + 1.0;
-    vec2 offset = rotatePcssSample(kPcssPoisson[tap]) * (g_pcssRadius * texelScale);
-    float depth = texelFetch(shadowMap, clamp(ivec2(floor(center + offset)), ivec2(0), maxPixel), 0).x;
-    return depth >= receiverDepth ? receiverDepth + 1.0 : receiverDepth - 1.0;
-}
-)";
-        VkShaderModule PixelVariant(Shader& ps, uint32_t outputs, uint32_t inputs, bool alphaTest, uint32_t pcssSlot = 32)
-        {
-            bool pcss = pcssSlot < 32;
-            uint32_t key = (outputs & 0xF) | ((inputs & 0xFFFF) << 4) | (alphaTest ? 1u << 20 : 0) |
-                (pcss ? (1u << 21) | (pcssSlot << 22) : 0);
+            uint64_t key = (outputs & 0xF) | ((inputs & 0xFFFF) << 4) | (alphaTest ? 1u << 20 : 0) | gpu::sharp_ui::VariantBits(sharp) |
+                ((uiMask & 3u) << 24) | (classicEdges ? 1u << 26 : 0);
+            key |= (bloomMask & ((1u << gpu::bloom::kSlotBits) - 1)) << 27;  // NFSMW_BLOOM=filter's slots
+            key |= uint64_t(variant & 0xFF) << 32;
+#ifdef __ANDROID__
+            // NFSMW_BLOOM_HALF: the slots read through H. Bit 40, as key bits 32-39 hold the 8-bit motion variant.
+            key |= uint64_t((bloomMask >> gpu::bloom::kSlotBits) & 1) << 40;
+#endif
             std::lock_guard lock(ps.compileMutex);
             auto it = ps.variants.find(key);
             if (it != ps.variants.end())
                 return it->second;
+            // Sharper UI: the same microcode translated with its 2D fetches
+            // through sharpTex2D (once per shader; the plain GLSL is left
+            // as it is).
+            const std::string* glsl = &ps.info.glsl;
+            if (sharp != gpu::sharp_ui::Mode::Off)
+            {
+                if (!ps.sharpTranslated)
+                {
+                    ps.sharpTranslated = true;
+                    if (!ps.ucode.empty())
+                    {
+                        gpu::TranslateOptions options;
+                        options.sharpFetch2D = true;
+                        TranslatedShader t = TranslateShader(ps.stage, ps.ucode.data(), ps.ucode.size(), options);
+                        if (t.ok && t.sharpFetches)
+                            ps.sharpGlsl = std::move(t.glsl);
+                    }
+                }
+                if (!ps.sharpGlsl.empty())
+                    glsl = &ps.sharpGlsl;
+                else
+                    sharp = gpu::sharp_ui::Mode::Off;  // nothing to reconstruct: the plain module (its own key)
+            }
+            else if (classicEdges && ps.info.shadowPcfGroups)
+            {
+                // Shadow Edges: Classic: a sun shadow receiver translated
+                // without its PCF (once per shader), the 360's 9 tests.
+                if (!ps.classicTranslated)
+                {
+                    ps.classicTranslated = true;
+                    if (!ps.ucode.empty())
+                    {
+                        gpu::TranslateOptions options;
+                        options.shadowPcf = 0;
+                        TranslatedShader t = TranslateShader(ps.stage, ps.ucode.data(), ps.ucode.size(), options);
+                        if (t.ok)
+                            ps.classicGlsl = std::move(t.glsl);
+                    }
+                }
+                if (!ps.classicGlsl.empty())
+                    glsl = &ps.classicGlsl;
+            }
+            else if (bloomMask)
+            {
+                // NFSMW_BLOOM=filter / fill (gpu/bloom.h): the plain translation
+                // with those slots' reads through the B-spline (a combine) or
+                // the 4x4 box (the chain's first pass), its function before
+                // main (once per shader and mask). No read of them: the plain module.
+                auto [it, made] = ps.bloomGlsl.try_emplace(bloomMask);
+                if (made)
+                {
+                    const bool box = ps.hash == gpu::bloom::kDownsamplePs;
+                    std::string text = ps.info.glsl;
+                    const size_t mainAt = text.find("void main()");
+#ifdef __ANDROID__
+                    // NFSMW_BLOOM_HALF (bit kSlotBits): the first pass's slots
+                    // through H, the scene's half-size means (gpu/tiler_passes.h).
+                    const bool half = box && ((bloomMask >> gpu::bloom::kSlotBits) & 1);
+                    if (mainAt != std::string::npos &&
+                        gpu::bloom::RewriteFetches(text, bloomMask, half ? "sbBloomHalf" : box ? "sbBloomBox" : "sbBloomTex"))
+                    {
+                        text.insert(mainAt, half ? gpu::tiler::HalfReadGlsl() : box ? gpu::bloom::FillGlsl() : gpu::bloom::FilterGlsl());
+                        it->second = std::move(text);
+                    }
+                    fprintf(stderr, "[bloom] ps_%016llx: slots 0x%x read through the %s%s\n", (unsigned long long)ps.hash, bloomMask,
+                        half ? "half-size means (NFSMW_BLOOM_HALF)" : box ? "4x4 box" : "B-spline",
+                        it->second.empty() ? ": no such read, the plain shader" : "");
+#else
+                    if (mainAt != std::string::npos && gpu::bloom::RewriteFetches(text, bloomMask, box ? "sbBloomBox" : "sbBloomTex"))
+                    {
+                        text.insert(mainAt, box ? gpu::bloom::FillGlsl() : gpu::bloom::FilterGlsl());
+                        it->second = std::move(text);
+                    }
+                    fprintf(stderr, "[bloom] ps_%016llx: slots 0x%x read through the %s%s\n", (unsigned long long)ps.hash, bloomMask,
+                        box ? "4x4 box" : "B-spline", it->second.empty() ? ": no such read, the plain shader" : "");
+#endif
+                }
+                if (!it->second.empty())
+                    glsl = &it->second;
+            }
             std::string preamble;
+            // NFSMW_SHARP_UI_EXP=1/2 (a diagnostic, the cost's breakdown): sharpTex2D stops after the hardware's
+            // sample, or after its checks (gpu/sharp_ui.h). Measured: neither costs anything; the texel fetches did.
+            static const int sharpExp = [] { const char* v = std::getenv("NFSMW_SHARP_UI_EXP"); return v ? std::atoi(v) : 0; }();
+            if (sharp != gpu::sharp_ui::Mode::Off && (sharpExp == 1 || sharpExp == 2))
+                preamble += std::format("#define SHARP_EXP {}\n", sharpExp);
+            if (sharp == gpu::sharp_ui::Mode::Straight || sharp == gpu::sharp_ui::Mode::Luma)
+                preamble += "#define SHARP_STRAIGHT\n";
+            if (sharp == gpu::sharp_ui::Mode::Luma)
+                preamble += "#define SHARP_SLOT0_ONLY\n";
+            if (sharp != gpu::sharp_ui::Mode::Off && uiMask)
+                preamble += std::format("#define SHARP_UI_MASK {}\n", uiMask & 3u);
             for (int i = 0; i < 4; i++)
                 if (outputs & (1u << i))
                     preamble += std::format("#define OUT{}\n", i);
@@ -1930,42 +3778,21 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                     preamble += std::format("#define IN{}\n", i);
             if (alphaTest)
                 preamble += "#define ALPHA_TEST\n";
-            const std::string fallbackPreamble = preamble;
-            std::string source = ps.info.glsl;
-            if (pcss)
-            {
-                size_t main = source.find("void main()");
-                if (!(ps.info.pcssSlotMask & (1u << pcssSlot)) || main == std::string::npos)
-                {
-                    pcss = false;
-                    key &= ~((1u << 21) | (31u << 22));
-                }
-                else
-                {
-                    static const float pcssScale = [] { const char* v = getenv("NFSMW_PCSS_SCALE"); return v ? float(atof(v)) : 400.0f; }();
-                    static const float pcssMaxRadius = [] { const char* v = getenv("NFSMW_PCSS_MAX_RADIUS"); return v ? float(atof(v)) : 8.0f; }();
-                    preamble += std::format("#define SHADOW_PCSS\n#define SHADOW_PCSS_SLOT {}\n#define PCSS_SCALE {:.4f}\n#define PCSS_MAX_RADIUS {:.4f}\n",
-                        pcssSlot, pcssScale, pcssMaxRadius);
-                    source.insert(main, kShadowPcssGlsl);
-                    static std::unordered_set<uint64_t> loggedProfiles;
-                    uint64_t profileKey = ps.hash ^ (uint64_t(pcssSlot) << 56);
-                    if (loggedProfiles.insert(profileKey).second)
-                        fprintf(stderr, "[shadow-filter] PCSS enabled for ps_%016llx slot %u\n",
-                            (unsigned long long)ps.hash, pcssSlot);
-                }
-            }            std::string log;
-            auto spirv = CompileGlsl(source, GLSLANG_STAGE_FRAGMENT, log, preamble);
-            if (spirv.empty() && pcss)
-            {
-                fprintf(stderr, "[shadow-filter] PCSS compile failed for ps_%016llx slot %u; falling back to Original:\n%s\n",
-                    (unsigned long long)ps.hash, pcssSlot, log.c_str());
-                log.clear();
-                spirv = CompileGlsl(ps.info.glsl, GLSLANG_STAGE_FRAGMENT, log, fallbackPreamble);
-            }
+            std::string log;
+#ifdef __ANDROID__
+            // NFSMW_FP16_PROBE=1 (gpu/tiler2.h): a measurement, not the game's picture.
+            static const bool s_fp16Probe = [] { const char* v = std::getenv("NFSMW_FP16_PROBE"); return v && v[0] == '1'; }();
+            // NFSMW_CONST_RING (gpu/tiler2.h): its constants from the ring.
+            auto spirv = CompileGlsl(ConstRingGlsl(s_fp16Probe ? gpu::tiler2::MediumFloats(PatchedPixelShaderGlsl(ps, variant, *glsl))
+                                                               : PatchedPixelShaderGlsl(ps, variant, *glsl), ps.hash),
+                GLSLANG_STAGE_FRAGMENT, log, preamble);
+#else
+            auto spirv = CompileGlsl(PatchedPixelShaderGlsl(ps, variant, *glsl), GLSLANG_STAGE_FRAGMENT, log, preamble);
+#endif
             VkShaderModule module = VK_NULL_HANDLE;
             if (spirv.empty())
-                fprintf(stderr, "[renderer] ps_%016llx (variant %x): GLSL compile failed:\n%s\n",
-                    (unsigned long long)ps.hash, key, log.c_str());
+                fprintf(stderr, "[renderer] ps_%016llx (variant %llx): GLSL compile failed:\n%s\n",
+                    (unsigned long long)ps.hash, (unsigned long long)key, log.c_str());
             else
                 module = CreateModule(spirv);
             ps.variants[key] = module;
@@ -1979,28 +3806,29 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         VkDescriptorSetLayout s_set0Layout = VK_NULL_HANDLE;
         VkDescriptorPool s_descriptorPool = VK_NULL_HANDLE;
         VkDescriptorSet s_set0 = VK_NULL_HANDLE;
-#ifdef _WIN32
-        // Intel's Windows driver (UHD 620, 101.2135) reads zeros through a
+        // Set 0 once per ring slot, for two kinds of driver. Where the ring is
+        // bound by the slot (s_ringBySlot), a set names its slot's part of it.
+        // And Intel's Windows driver (UHD 620, 101.2135) reads zeros through a
         // dynamic uniform or storage buffer descriptor wherever the dynamic
         // offset plus the read's place in the range reaches 128 MB (2^27);
-        // a descriptor whose own offset is that far in reads right (P3's
-        // uborepro). The draws' constants are a dynamic uniform buffer in
+        // a descriptor whose own offset is that far in reads right (shown by a
+        // small test program). The draws' constants are a dynamic uniform buffer in
         // the 192 MB upload ring: draws whose constants landed in slots 8-11
         // read zeros, their vertices collapsed to w = 0, and every primitive
         // was clipped. A third of all frames were black (the title, menus,
         // races) or lost whole passes (a black world under the HUD). Here
         // set 0 is one set per ring slot with the constants at the slot's
         // start, so the dynamic offset is the offset in the slot (under 16
-        // MB). Elsewhere one set, as before. NFSMW_SLOT_SETS=0 binds the one
-        // set instead (to see whether a newer driver still has the bug:
+        // MB). Everywhere else one set. On Windows NFSMW_SLOT_SETS=0 binds the
+        // one set instead (to see whether a newer driver still has the bug:
         // NFSMW_BLACK_CHECK=1 counts the black frames it brings back).
         VkDescriptorPool s_slotDescriptorPool = VK_NULL_HANDLE;
         VkDescriptorSet s_slotSet0[kSlots] = {};
-        bool s_slotSets = true;
-#endif
+        bool s_slotSets = false;
         VkSampler s_sampler = VK_NULL_HANDLE;
         Image s_dummy[3];  // 2D, 3D, cube: until the texture cache (M4)
         Image s_dummyStorage;  // R32_UINT 1x1: a resolve's texture binding when it stores into none
+        Image s_dummyVelocity;  // RG16F 1x1: "no object", so missing/stale fields use camera motion
 
         struct DrawConstants
         {
@@ -2009,8 +3837,9 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             uint32_t flags;
             float posScale[4];
             uint32_t vfRedirect[4][4];  // guest start, size, ring offset, 0 (vertex data snapshots)
+            uint32_t constRing;         // the constants' ring offset, for relative reads (constRel)
         };
-        static_assert(sizeof(DrawConstants) == 112);
+        static_assert(sizeof(DrawConstants) == 116);
 
         struct TextureLayout
         {
@@ -2020,26 +3849,44 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         };
         std::map<std::array<uint32_t, 6>, std::unique_ptr<TextureLayout>> s_textureLayouts;
 
-        const TextureLayout& GetTextureLayoutUncached(const Shader& vs, const Shader& ps);
+        const TextureLayout& GetTextureLayoutUncached(const Shader& vs, const Shader& ps, uint32_t extraPs2D, bool uiMask = false);
 
-        const TextureLayout& GetTextureLayout(const Shader& vs, const Shader& ps)
+        // `extraPs2D`: 2D texture bindings the renderer adds to the pixel stage (a variant's).
+        const TextureLayout& GetTextureLayout(const Shader& vs, const Shader& ps, uint32_t extraPs2D = 0)
         {
             static const Shader *lastVs = nullptr, *lastPs = nullptr;
+            static uint32_t lastExtra = 0;
             static const TextureLayout* last = nullptr;
-            if (&vs == lastVs && &ps == lastPs)
+            if (&vs == lastVs && &ps == lastPs && extraPs2D == lastExtra)
                 return *last;
             lastVs = &vs;
             lastPs = &ps;
-            last = &GetTextureLayoutUncached(vs, ps);
+            lastExtra = extraPs2D;
+            last = &GetTextureLayoutUncached(vs, ps, extraPs2D);
             return *last;
         }
 
-        const TextureLayout& GetTextureLayoutUncached(const Shader& vs, const Shader& ps)
+        const TextureLayout& GetUiMaskTextureLayout(const Shader& vs, const Shader& ps, uint32_t extraPs2D = 0)
+        {
+            static const Shader *lastVs = nullptr, *lastPs = nullptr;
+            static uint32_t lastExtra = 0;
+            static const TextureLayout* last = nullptr;
+            if (&vs == lastVs && &ps == lastPs && extraPs2D == lastExtra)
+                return *last;
+            lastVs = &vs;
+            lastPs = &ps;
+            lastExtra = extraPs2D;
+            last = &GetTextureLayoutUncached(vs, ps, extraPs2D, true);
+            return *last;
+        }
+
+        const TextureLayout& GetTextureLayoutUncached(const Shader& vs, const Shader& ps, uint32_t extraPs2D, bool uiMask)
         {
             std::array<uint32_t, 3> v = { vs.info.texture2DMask, vs.info.texture3DMask, vs.info.textureCubeMask };
-            std::array<uint32_t, 3> p = { ps.info.texture2DMask, ps.info.texture3DMask, ps.info.textureCubeMask };
+            std::array<uint32_t, 3> p = { ps.info.texture2DMask | extraPs2D, ps.info.texture3DMask, ps.info.textureCubeMask };
             std::array<uint32_t, 6> key = { v[0], v[1], v[2], p[0], p[1], p[2] };
-            auto& slot = s_textureLayouts[key];
+            static std::map<std::array<uint32_t, 6>, std::unique_ptr<TextureLayout>> s_uiMaskLayouts;  // + binding 127 (UI-C)
+            auto& slot = uiMask ? s_uiMaskLayouts[key] : s_textureLayouts[key];
             if (slot)
                 return *slot;
             slot = std::make_unique<TextureLayout>();
@@ -2054,8 +3901,10 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                     if (stages)
                         bindings.push_back({ d * 32 + n, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, stages, nullptr });
                 }
+            if (uiMask)
+                bindings.push_back({ 127, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr });
             VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-            dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            dslci.flags = gpu::pushsets::LayoutFlags();
             dslci.bindingCount = uint32_t(bindings.size());
             dslci.pBindings = bindings.data();
             Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &slot->set), "vkCreateDescriptorSetLayout(textures)");
@@ -2066,7 +3915,7 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             plci.pSetLayouts = sets;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
-            Check(vkCreatePipelineLayout(s_dev, &plci, nullptr, &slot->pipeline), "vkCreatePipelineLayout");
+            Check(gpu::pushsets::CreatePipelineLayout(s_dev, &plci, nullptr, &slot->pipeline), "vkCreatePipelineLayout");
             return *slot;
         }
 
@@ -2085,6 +3934,16 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             bool blendable;
             Image image;
             VkImageView sampleView = VK_NULL_HANDLE;  // depth aspect only, for resolves
+            // NFSMW_CUBE_AA (gpu/cube_aa.h): the car's environment cube
+            // surface with a factor of its own or, with msaa, a 4-sample
+            // image the passes draw into and resolve into `image` (the
+            // colour's average; a depth target's `image` is then not kept
+            // up: nothing reads the cube's depth).
+            bool cube = false;
+            Image msImage;
+            // Its image when it can be lent to a texture (a deferred shadow
+            // resolve's source; image and sampleView are its): see ShadowLend.
+            std::shared_ptr<PooledDepth> shared;
             // NFSMW_UNTILED_AREA: in the last frame untiled draws drew it (until
             // the next one's first), whether one was cut short of the
             // attachments' common size, what those cut draws drew (their host
@@ -2096,8 +3955,83 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             VkExtent2D cutReach{};
             bool cut = false;
             bool wholeArea = false;
+            // NFSMW_UNTILED_AREA_VERIFY: the twin image every pass on this
+            // target is drawn again into (s_uaVerify), its depth view, and
+            // whether it still follows the target (false: never made, or a
+            // pass it couldn't be drawn again in).
+            Image twin;
+            VkImageView twinSample = VK_NULL_HANDLE;
+            bool twinOk = false;
         };
         std::unordered_map<uint64_t, std::unique_ptr<RenderTarget>> s_targets;
+
+        struct ShadowResolveTarget
+        {
+            RenderTarget* source;
+            std::shared_ptr<PooledDepth> depth;
+            gpu::RenderScale scale;
+            uint64_t writeSequence;
+            // What the draws sampling it last read: WriteSequence of
+            // `sampledSize` bytes at its address, and the WriteEpoch() read
+            // before it (0: none yet, the epoch starts at 1). The map is
+            // 10 MB of guest pages and every draw receiving the sun's shadow
+            // looks it up; none of these lookups is kept by the texture cache
+            // (no Texture behind the view), so each one walked all its pages:
+            // 0.9 ms a frame in the city and 1.8 ms at its busiest on the
+            // Steam Deck (GitHub #90). An unchanged epoch means no page
+            // anywhere was written, as in CheckTextureEntry.
+            uint64_t sampledSequence = 0, sampledEpoch = 0;
+            uint32_t sampledSize = 0;
+        };
+        std::unordered_map<uint32_t, ShadowResolveTarget> s_shadowTargetsByResolve;
+
+        void InvalidateShadowResolve(RenderTarget* target)
+        {
+            if (!target || !target->depth || target->pitch != 1600)
+                return;
+            std::erase_if(s_shadowTargetsByResolve, [&](const auto& entry) { return entry.second.source == target; });
+        }
+
+        // The device samples D32_SFLOAT_S8_UINT's depth with linear
+        // filtering: a deferred or direct shadow resolve samples the target
+        // itself, which needs it (-1: not asked yet).
+        int s_depthSampleable = -1;
+        VkFormatFeatureFlags s_depthFeatures = 0;
+
+        bool DepthSampleable()
+        {
+            if (s_depthSampleable < 0)
+            {
+                VkFormatProperties fp{};
+                vkGetPhysicalDeviceFormatProperties(s_vk->physical, VK_FORMAT_D32_SFLOAT_S8_UINT, &fp);
+                constexpr VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                    VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+                s_depthFeatures = fp.optimalTilingFeatures;
+                s_depthSampleable = (s_depthFeatures & need) == need;
+            }
+            return s_depthSampleable == 1;
+        }
+
+        // The device filters this format's texels linearly (a colour target's:
+        // the resolve's one read below 1x).
+        bool LinearlyFiltered(VkFormat format)
+        {
+            static std::map<VkFormat, bool> s_known;
+            auto [it, fresh] = s_known.try_emplace(format, false);
+            if (fresh)
+            {
+                VkFormatProperties fp{};
+                vkGetPhysicalDeviceFormatProperties(s_vk->physical, format, &fp);
+                it->second = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0;
+#ifdef __ANDROID__
+                // NFSMW_TEST_NO_FLOAT32_FILTER=1 (tests): as on a chip without it.
+                if (const char* v = std::getenv("NFSMW_TEST_NO_FLOAT32_FILTER"); v && v[0] == '1' &&
+                    (format == VK_FORMAT_R32_SFLOAT || format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R32G32B32A32_SFLOAT))
+                    it->second = false;
+#endif
+            }
+            return it->second;
+        }
 
         VkFormat ColorFormat(uint32_t format)
         {
@@ -2163,20 +4097,45 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             return !v ? (kLighterPasses ? 1u : 0u) : v[0] == '1' ? 1u : strcmp(v, "alt") == 0 ? 2u : 0u;
         }();
         const bool s_logUntiledArea = [] { const char* v = std::getenv("NFSMW_LOG_UNTILED_AREA"); return v && v[0] == '1'; }();
+        // NFSMW_UNTILED_AREA_VERIFY=1 (the pass-area item's check; a test
+        // switch, off by default, with NFSMW_UNTILED_AREA on): every render
+        // target but the sun's shadow map (lent to textures) and the cube's
+        // 4-sample images gets a twin image, and every pass on twinned
+        // targets is drawn again into the twins right after it as
+        // NFSMW_UNTILED_AREA=0 draws it: each untiled draw cut to its
+        // viewport gets the whole target as its scissor (a counted draw its
+        // viewport inside that), and the pass's pending clears are cleared
+        // inside a pass over the attachments' whole size. Before each
+        // resolve the rectangle it reads is compared, bit for bit, between
+        // the target and its twin (a compute pass), the counts with each
+        // [perf] line: the same frame drawn both ways. =same: the twins get
+        // the targets' own scissors (only the area and the clears as =1).
+        // =exact: the passes replayed as the targets' are (their area, their
+        // load ops): the check's control, which must find nothing. =clears:
+        // the target pass's area, but every clear drawn inside it (the clears
+        // alone as =same changes them). The first 64 texels that differ are
+        // kept and logged with their values. Costs a second drawing of every
+        // pass.
+        const int s_uaVerify = [] {
+            const char* v = std::getenv("NFSMW_UNTILED_AREA_VERIFY");
+            return !v ? 0 : v[0] == '1' ? 1 : strcmp(v, "same") == 0 ? 2 : strcmp(v, "exact") == 0 ? 3 : strcmp(v, "clears") == 0 ? 4 : 0;
+        }();
         struct UntiledAreaCounts
         {
             uint64_t cut = 0, whole = 0, clipOff = 0, noViewport = 0, wholeArea = 0, empty = 0, restarts = 0;
             uint64_t passes = 0, passPixels = 0, passBytes = 0;                // every pass: its area, its attachments' bytes there
             uint64_t untiledPasses = 0, untiledPixels = 0, untiledBytes = 0;  // passes on wide or MSAA-tiled targets
             uint64_t resolvesPast = 0;
+            uint64_t loadOpClears = 0, inPassClears = 0, inPassPasses = 0;  // pending clears taken as load ops, drawn in passes; passes with any
         } s_ua;
 
         // Internal resolution. Render targets of the scene's surface pitches
         // (NFSMW_SCALE_PITCH, default 640-1280: the scene, its side-by-side
         // tiles, the road reflection, the final composite) are created at
-        // guest size x (sx, sy) host pixels; the rest (the 1600x1600 shadow
-        // map, the 256x256 cube faces, the bloom and luminance chain from
-        // 320x180 down) stay 1x. The bloom blurs step in texels: at scale
+        // guest size x (sx, sy) host pixels; the sun's 1600x1600 shadow map
+        // has its own Shadow Resolution setting, and the 256x256 cube faces,
+        // bloom and luminance chain from 320x180 down stay 1x. The bloom blurs
+        // step in texels: at scale
         // they cover a fraction of their area and the game's haze thins (the
         // colour grade visibly changed with 320 scaled), and they are blurry
         // by design anyway. Draws keep the guest's viewport transform in guest pixels
@@ -2188,17 +4147,52 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         // the axis a Vert+ or Hor+ picture extends, the screen's own rows or
         // columns at that density (video::NativeShape: 1x10/9 on a Steam
         // Deck's 1280x800, GitHub #34).
-        // NFSMW_RENDER_SCALE=<n> or <sx>x<sy> (1, 1.5, 2, 3 or 4, or a ratio
+        // Below 1x, 0.75 (3/4: 960x540), for a phone's GPU.
+        // NFSMW_RENDER_SCALE=<n> or <sx>x<sy> (0.75, 1, 1.5, 2, 3 or 4, or a ratio
         // such as 10/9; default 1): exactly that, no native rows or columns.
         // The setting applies live (ApplyLiveSettings): every scaled target,
         // the scaled resolve memory and the scaled textures are made again at
         // the new scale between two frames, and Auto follows the picture's
         // size (the window, fullscreen, the aspect ratio setting).
         gpu::RenderScale s_renderScale;
+        gpu::RenderScale s_shadowScale;
+        // NFSMW_CUBE_AA=off|ss|msaa (gpu/cube_aa.h; default ss since
+        // 2026-11-13; msaa on Android since 2026-12-12): the car's
+        // environment cube surface (the mirror's picture and the car body's
+        // reflections) with the game's four samples a pixel.
+        gpu::cube_aa::Mode s_cubeAA = gpu::cube_aa::kDefault;
+        // NFSMW_CUBE_AA=alt (a test aid, as NFSMW_PASS_BARRIER=alt): off, ss
+        // and msaa in turn, a [perf] window (120 frames) each, so one run
+        // shows the same standing picture and the same scene's GPU time
+        // under all three (CubeAAAlt).
+        bool s_cubeAAAlt = false;
+        bool s_cubeAAMsaaOk = true;
+#ifdef __ANDROID__
+        // NFSMW_CUBE_PAIRS=<frame> (gpu/tiler2.h; a diagnostic, with
+        // NFSMW_CUBE_AA=alt): `mode` the pair frame's (CubeAAAlt takes it),
+        // `now` while one is drawn, and its cube faces' guest ranges (their
+        // resolves: Resolve), written with its front buffer by
+        // PresentFrontBuffer once the GPU has made them.
+        struct CubePairDest { uint32_t base, bytes, pitch, width, height, info; };
+        struct CubePairs
+        {
+            uint64_t first = 0;
+            bool on = false, now = false;
+            gpu::cube_aa::Mode mode = gpu::cube_aa::Mode::Supersample;
+            uint64_t frame = 0;
+            std::vector<CubePairDest> faces;
+        } s_cubePairs;
+        void CubePairsWrite(uint32_t frontBase, uint32_t frontBytes, uint32_t frontPitch, uint32_t width, uint32_t height, uint32_t fetch1);
+#endif
+        int32_t s_shadowResolutionSetting = settings::kShadowResolutionDefault;
+        // Shadow Edges (gpu/shadow_auto.h ShadowEdgesSmooth): -1 until read;
+        // the sun shadow receivers draw their Classic variant while
+        // s_shadowEdgesSmooth is false (PipelineKey::pad bit 4).
+        int32_t s_shadowEdgesSetting = -1;
+        bool s_shadowEdgesSmooth = true;
         uint32_t s_scalePitchMin = 640, s_scalePitchMax = 1280;
         uint32_t s_scaleBudget = 6;  // Auto's most host pixels per guest pixel
         bool s_scaleFixed = false;   // NFSMW_RENDER_SCALE: no live changes
-        int32_t s_shadowFilteringSetting = int32_t(settings::ShadowFilteringMode::Original);
         // Native rows and columns on a Vert+ or Hor+ picture (video::NativeShape);
         // NFSMW_NATIVE_SHAPE=0 keeps the setting's scale on both axes, as
         // before (an A/B switch).
@@ -2206,22 +4200,150 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             const char* v = std::getenv("NFSMW_NATIVE_SHAPE");
             return !(v && v[0] == '0');
         }();
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+        // Whether Auto is the 1x entry's scale here (ReadRenderScale: a
+        // budget of 1, an Intel integrated GPU), and the system for
+        // video::AutoIsOneXEntry: Windows or desktop Linux.
+        bool s_autoOneX = false;
+#ifdef _WIN32
+        constexpr video::System kDesktopSystem = video::System::Windows;
+#else
+        constexpr video::System kDesktopSystem = video::System::Linux;
+#endif
+#endif
 
+        // NFSMW_SHADOW_AB (gpu/shadow_ab.h, a diagnostic, GitHub #90): the
+        // variant in force (-1: none) and each variant's GPU time.
+        struct ShadowAbState
+        {
+            bool started = false;
+            std::chrono::steady_clock::time_point start;
+            int64_t phase = -1;
+            int variant = -1;
+            uint64_t lastExecNs = 0;
+            std::vector<uint64_t> ns, frames;
+        };
+        ShadowAbState s_shadowAb;
+        const gpu::shadow_ab::Variant* ShadowAbVariant()
+        {
+            return s_shadowAb.variant < 0 ? nullptr : &gpu::shadow_ab::EnvPlan().variants[size_t(s_shadowAb.variant)];
+        }
+        // The shadow map's scale when a diagnostic forces it (NFSMW_SHADOW_AB's
+        // variant, else NFSMW_SHADOW_SCALE; gpu/shadow_ab.h), and which one
+        // did; null when Shadow Resolution decides, as always without them.
+        const gpu::RenderScale* ForcedShadowScale(const char** by = nullptr)
+        {
+            if (const gpu::shadow_ab::Variant* v = ShadowAbVariant(); v && v->hasScale)
+            {
+                if (by)
+                    *by = "NFSMW_SHADOW_AB";
+                return &v->scale;
+            }
+            if (by)
+                *by = "NFSMW_SHADOW_SCALE";
+            return gpu::shadow_ab::EnvScale();
+        }
+
+        // The shadow map's scale for Shadow Resolution's `setting`: Auto
+        // (gpu/shadow_auto.h) follows the scene's current scale, so it moves
+        // with Internal Resolution (ApplyLiveSettings).
+        gpu::RenderScale WantedShadowScale(int32_t setting)
+        {
+            if (const gpu::RenderScale* forced = ForcedShadowScale())
+                return *forced;
+            return setting == settings::kShadowResolutionAuto
+                ? gpu::AutoShadowScale(s_renderScale, kAppleGpu, video::ThisSteamDevice(), IntelIntegratedGpu())
+                : gpu::ShadowScale(uint32_t(setting));
+        }
+
+        // For the log: "2x2", "Auto: 2.25x1 (a 3600x1600 map; the scene at
+        // 2x2)" on a Mac ("Auto: 2x2 (a 3200x3200 map; ...)" on other GPUs),
+        // or on a Steam Deck or Frame "Auto: 1x1 (a 1600x1600 map; Steam
+        // Deck; the scene at 2x2)".
+        std::string ShadowResolutionName()
+        {
+            const char* by = nullptr;
+            if (ForcedShadowScale(&by))
+                return std::format("{} (a {}x{} map, {})", gpu::ScaleName(s_shadowScale), gpu::shadow_ab::MapWidth(s_shadowScale),
+                    gpu::shadow_ab::MapHeight(s_shadowScale), by);
+            if (s_shadowResolutionSetting != settings::kShadowResolutionAuto)
+                return gpu::ScaleName(s_shadowScale);
+            const video::SteamDevice device = video::ThisSteamDevice();
+            if (device != video::SteamDevice::Other)
+                return std::format("Auto: {} (a {}x{} map; {}; the scene at {})", gpu::ScaleName(s_shadowScale),
+                    gpu::shadow_ab::MapWidth(s_shadowScale), gpu::shadow_ab::MapHeight(s_shadowScale), video::SteamDeviceName(device),
+                    gpu::ScaleName(s_renderScale));
+            return std::format("Auto: {} (a {}x{} map; the scene at {})", gpu::ScaleName(s_shadowScale), gpu::shadow_ab::MapWidth(s_shadowScale),
+                gpu::shadow_ab::MapHeight(s_shadowScale), gpu::ScaleName(s_renderScale));
+        }
+
+        // For the log: "Smooth", "Classic", "Auto: Smooth", or on a Steam
+        // Deck or Frame "Auto: Classic (Steam Deck)".
+        std::string ShadowEdgesName(int32_t setting, bool smooth)
+        {
+            const char* look = smooth ? "Smooth" : "Classic";
+            if (setting != int32_t(settings::ShadowEdgesMode::Auto))
+                return look;
+            const video::SteamDevice device = video::ThisSteamDevice();
+            if (device != video::SteamDevice::Other)
+                return std::format("Auto: {} ({})", look, video::SteamDeviceName(device));
+            return std::format("Auto: {}", look);
+        }
+
+        // Shadow Edges read, and again when it changes (live: each receiver's
+        // pipelines take the other variant from its next draw, compiled once;
+        // until then its other pipeline draws).
+        void UpdateShadowEdges()
+        {
+            const int32_t setting = settings::GetInt(settings::Id::ShadowEdges);
+            // NFSMW_SHADOW_AB's variant (gpu/shadow_ab.h): -1 none, else Classic or Smooth.
+            static int abWas = -1;
+            const gpu::shadow_ab::Variant* variant = ShadowAbVariant();
+            const int ab = variant ? variant->smooth : -1;
+            if (setting == s_shadowEdgesSetting && ab == abWas)
+                return;
+            s_shadowEdgesSetting = setting;
+            abWas = ab;
+            s_shadowEdgesSmooth = gpu::ShadowEdgesSmooth(setting, video::ThisSteamDevice());
+            if (ab >= 0)
+            {
+                s_shadowEdgesSmooth = ab > 0;
+                fprintf(stderr, "[renderer] shadow edges %s (NFSMW_SHADOW_AB)\n", s_shadowEdgesSmooth ? "Smooth" : "Classic");
+                return;
+            }
+            fprintf(stderr, "[renderer] shadow edges %s\n", ShadowEdgesName(setting, s_shadowEdgesSmooth).c_str());
+        }
+
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+        // Auto where it is the 1x entry's scale (s_autoOneX): the picture's
+        // own rows at 1x (video::OneXRowsAuto: 1x10/9, 1280x800, for a 16:10
+        // picture), or 1x1 with NFSMW_NATIVE_SHAPE=0, as the 1x entry.
+        gpu::RenderScale OneXAuto(uint32_t regionW, uint32_t regionH)
+        {
+            return s_nativeShape ? video::OneXRowsAuto(regionW, regionH) : gpu::RenderScale::Whole(1, 1);
+        }
+
+#endif
         // What the Internal Resolution setting asks for with the picture
         // covering `regionW` x `regionH` of the swapchain.
         // The setting's value is the scale in half steps (settings.h: 2 is
-        // 1x, 3 is 1.5x, 4 is 2x, 6 is 3x): that many host pixels for each
+        // 1x, 3 is 1.5x, 4 is 2x, 6 is 3x; 1 is 0.75x): that many host pixels for each
         // guest one across a Vert+ picture (down a Hor+ one), and on the axis
         // it extends the picture's own shape at that density, 1:1 on the
         // screen at 1x on a Steam Deck (video::NativeShape). A 16:9 picture
-        // gets the setting's scale both ways, as before. Auto (whole scales
+        // gets the setting's scale both ways, as before; so does any picture
+        // at 1x and below on Android (video::StepIsSquare). Auto (whole scales
         // only, for now: video::AutoRenderScale) could pick 1.5x by returning
         // one.
         gpu::RenderScale WantedRenderScale(int32_t setting, uint32_t regionW, uint32_t regionH)
         {
             if (setting > 0)
             {
-                gpu::AxisScale a = gpu::AxisFromHalves(uint32_t(std::clamp(setting, 2, 6)));
+                gpu::AxisScale a = gpu::AxisFromSetting(setting);
+#ifdef __ANDROID__
+                if (video::StepIsSquare(a.num, a.den, video::System::Android))
+                    return gpu::RenderScale{ a, a };
+#endif
                 return s_nativeShape ? video::NativeShape(a, regionW, regionH) : gpu::RenderScale{ a, a };
             }
             uint32_t sx = 1, sy = 1;
@@ -2245,6 +4367,13 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 sx = sy = std::min(sx, sy);
                 return gpu::RenderScale::Whole(sx, sy);
             }
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+            // A budget of 1 here (an Intel integrated GPU): Auto renders the
+            // 1x entry's own rows, 1280x800 for a 16:10 picture, where the
+            // budget's whole 1x1 stretched 720 rows to it (GitHub #121).
+            if (s_autoOneX)
+                return OneXAuto(regionW, regionH);
+#endif
             video::AutoRenderScale(regionW, regionH, s_scaleBudget, sx, sy);
             // A Vert+ or Hor+ picture's own rows or columns at that scale,
             // within the budget too (video::NativeAuto: the Deck's 1x10/9).
@@ -2259,7 +4388,7 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             gpu::RenderScale plain;
             if (setting > 0)
             {
-                const gpu::AxisScale a = gpu::AxisFromHalves(uint32_t(std::clamp(setting, 2, 6)));
+                const gpu::AxisScale a = gpu::AxisFromSetting(setting);
                 plain = { a, a };
             }
             else
@@ -2279,6 +4408,29 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                                hfr::Enabled() && video::HfrOffered() ? ", half the budget for Smooth Motion's two pictures a step" : "");
         }
 
+        // NFSMW_BLOOM=auto (gpu/bloom.h; the default): the mode for the
+        // scale the scene's surfaces have now. Called where that scale is
+        // first read and after every change of it (ApplyRenderScale: the
+        // setting, Auto following the picture, split screen). Fill and the
+        // filter are picked draw by draw, so nothing is made again. For the
+        // log: "auto: fillfilter at 2x2 (the filter from 2x on both axes)",
+        // or on a Steam Deck "auto: fill at 2x2 (Steam Deck: no filter)".
+        void BloomAuto()
+        {
+            if (!s_bloomAuto)
+                return;
+            const uint32_t was = s_bloom;
+            const video::SteamDevice device = video::ThisSteamDevice();
+            s_bloom = gpu::bloom::AutoMode(s_renderScale, device);
+            static bool first = true;
+            const std::string rule = device == video::SteamDevice::Deck
+                ? std::format("{}: no filter", video::SteamDeviceName(device))
+                : std::format("the filter from {}x on both axes", gpu::bloom::kAutoFilterFrom);
+            fprintf(stderr, "[bloom] auto: %s at %s (%s)%s\n", gpu::bloom::ModeName(s_bloom), gpu::ScaleName(s_renderScale).c_str(), rule.c_str(),
+                first ? "" : was == s_bloom ? ", as before" : std::format(", was {}", gpu::bloom::ModeName(was)).c_str());
+            first = false;
+        }
+
         void ReadRenderScale(const VkPhysicalDeviceProperties& props)
         {
             // Settings > Video > Internal Resolution; NFSMW_RENDER_SCALE
@@ -2291,6 +4443,18 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             // (presenter.cpp, IntegratedGpuDefaults).
             if (s_vk->integratedGpuDefaults)
                 s_scaleBudget = 1;
+#elif defined(__linux__) && !defined(__ANDROID__)
+            // Desktop Linux: 1x on an Intel integrated GPU too (video/
+            // scale_budget.h, DeviceScaleBudget; GitHub #121: Auto took 2x2
+            // for an Arrow Lake laptop's 1920x1200 screen), with Windows'
+            // passes and shadow defaults for it but not its Anti-Aliasing and
+            // Anisotropic Filtering (PassDefaultsForDevice,
+            // ShadowDeferForDevice). Any other GPU gets the 6 or 4 above.
+            static_assert(VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU == 1 && VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU == 2);
+            s_scaleBudget = video::DeviceScaleBudget(props.deviceType, props.vendorID, video::System::Linux);
+#endif
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+            s_autoOneX = video::AutoIsOneXEntry(s_scaleBudget, kDesktopSystem);
 #endif
 #if defined(__APPLE__) && TARGET_OS_IOS
             // iPhones and iPads: chip by chip (video/scale_budget), more than
@@ -2305,6 +4469,12 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 fprintf(stderr, "[renderer] Auto internal resolution: at most %u host pixel%s per guest pixel on the %s (%s)\n",
                     s_scaleBudget, s_scaleBudget == 1 ? "" : "s", props.deviceName, mobile.reason);
             }
+#elif defined(__ANDROID__)
+            // Phones: 1x1, as on an iPhone. Pixel 7 Pro (Mali-G710 MP7),
+            // main menu: 2x 16-17 fps (GPU ~60 ms a frame), 1x 31 fps (~32
+            // ms); a race at 2x drew 15 fps (GPU 60-69 ms) (Android M1/M2).
+            s_scaleBudget = 1;
+            fprintf(stderr, "[renderer] Auto internal resolution: 1 host pixel per guest pixel on the %s (a phone)\n", props.deviceName);
 #elif defined(__APPLE__)
             // Apple GPUs are all integrated, but a recent Max or Ultra has
             // the headroom for 3x3 (4K). Scripted race, GPU time a frame, M4
@@ -2334,21 +4504,138 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             else
             {
                 if (fixed)
-                    fprintf(stderr, "[renderer] NFSMW_RENDER_SCALE=%s ignored: each axis takes 1, 1.5, 2, 3 or 4 or a ratio (\"1.5\", \"3x2\", "
+                    fprintf(stderr, "[renderer] NFSMW_RENDER_SCALE=%s ignored: each axis takes 0.75, 1, 1.5, 2, 3 or 4 or a ratio (\"1.5\", \"3x2\", "
                         "\"1x10/9\")\n", fixed);
                 video::FrameRegion(regionW, regionH);
                 s_renderScale = WantedRenderScale(setting, regionW, regionH);
             }
+            s_shadowResolutionSetting = settings::GetInt(settings::Id::ShadowResolution);
+            s_motionBlurSetting = settings::GetInt(settings::Id::MotionBlur);
+            s_longMotionBlurShutter = settings::GetInt(settings::Id::MotionBlurShutter) == settings::kMotionBlurShutterLong;
+            UpdateMotionVectorDemand();
+            s_shadowScale = WantedShadowScale(s_shadowResolutionSetting);
             if (const char* v = std::getenv("NFSMW_SCALE_PITCH"))
                 sscanf(v, "%u-%u", &s_scalePitchMin, &s_scalePitchMax);
             fprintf(stderr, "[renderer] internal resolution %s (%ux%u, %s; surface pitches %u-%u)\n", gpu::ScaleName(s_renderScale).c_str(),
                 s_renderScale.x.Size(1280), s_renderScale.y.Size(720), ScaleReason(setting, regionW, regionH).c_str(), s_scalePitchMin,
                 s_scalePitchMax);
+            fprintf(stderr, "[renderer] shadow resolution %s\n", ShadowResolutionName().c_str());
+            UpdateShadowEdges();
+            if (const char* v = std::getenv("NFSMW_CUBE_AA"))
+            {
+                s_cubeAAAlt = !strcmp(v, "alt");
+                if (!s_cubeAAAlt && !gpu::cube_aa::ParseMode(v, s_cubeAA))
+                    fprintf(stderr, "[renderer] NFSMW_CUBE_AA=%s ignored (off, ss or msaa): %s\n", v, gpu::cube_aa::ModeName(s_cubeAA));
+            }
+            // (Set or not: the default is kDefault, msaa on Android.)
+            {
+                if (s_cubeAA == gpu::cube_aa::Mode::Msaa || s_cubeAAAlt)
+                {
+                    // (The cube's own formats: every pass on it takes 4-sample attachments.
+                    // Without them msaa falls back to ss, not off: WithoutMsaa.)
+                    for (VkFormat format : { ColorFormat(0), VK_FORMAT_D32_SFLOAT_S8_UINT })
+                    {
+                        const bool depth = format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+                        VkImageFormatProperties ifp{};
+                        VkResult r = vkGetPhysicalDeviceImageFormatProperties(s_vk->physical, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
+                            depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp);
+                        if (r != VK_SUCCESS || !(ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT))
+                        {
+                            s_cubeAA = gpu::cube_aa::WithoutMsaa(s_cubeAA);
+                            s_cubeAAMsaaOk = false;
+                            fprintf(stderr, "[renderer] cube AA msaa: no 4-sample %s attachments here (format %d): %s\n",
+                                depth ? "depth" : "colour", int(format), s_cubeAAAlt ? "alt without msaa" : gpu::cube_aa::ModeName(s_cubeAA));
+                        }
+                    }
+                }
+                if ((s_cubeAA != gpu::cube_aa::Mode::Off || s_cubeAAAlt) && !s_untiled)
+                {
+                    fprintf(stderr, "[renderer] cube AA needs untiled rendering (NFSMW_TILING=1 is set): off\n");
+                    s_cubeAA = gpu::cube_aa::Mode::Off;
+                    s_cubeAAAlt = false;
+                }
+                if (s_cubeAAAlt)
+                    fprintf(stderr, "[renderer] cube AA alt (a test aid): off, ss%s in turn, 120 frames each\n", s_cubeAAMsaaOk ? ", msaa" : "");
+#ifdef __ANDROID__
+                // NFSMW_CUBE_PAIRS=<frame> (gpu/tiler2.h; with alt).
+                if (const char* v = std::getenv("NFSMW_CUBE_PAIRS"))
+                {
+                    s_cubePairs.first = strtoull(v, nullptr, 10);
+                    s_cubePairs.on = s_cubeAAAlt && s_cubeAAMsaaOk;
+                    fprintf(stderr, "[tiler] NFSMW_CUBE_PAIRS=%s: %s\n", v, s_cubePairs.on
+                        ? "the six frames after it draw the cube ss, ss, msaa, msaa, ss, ss; their faces and front buffers written to cubepairs/"
+                        : "needs NFSMW_CUBE_AA=alt and 4-sample attachments: off");
+                }
+#endif
+                if (s_cubeAA != gpu::cube_aa::Mode::Off)
+                    fprintf(stderr, "[renderer] cube AA %s: the pitch-%u surface under MSAA %s (%llu pixels shaded for six faces, %llu samples)\n",
+                        gpu::cube_aa::ModeName(s_cubeAA), gpu::cube_aa::kPitch,
+                        s_cubeAA == gpu::cube_aa::Mode::Msaa ? "draws into 4-sample images, resolved each pass"
+                            : "renders 2x2 host pixels a guest pixel, averaged by its resolve",
+                        (unsigned long long)gpu::cube_aa::ShadedPixels(s_cubeAA), (unsigned long long)gpu::cube_aa::StoredSamples(s_cubeAA));
+            }
+            // NFSMW_BLOOM (gpu/bloom.h, GitHub #106; unset: auto).
+            if (const char* v = std::getenv("NFSMW_BLOOM"))
+                if (!gpu::bloom::ParseMode(v, s_bloom, s_bloomAlt, s_bloomAuto))
+                    fprintf(stderr, "[renderer] NFSMW_BLOOM=%s ignored (off, scale, scalefull, filter, both, bothfull, fill, fillfilter, "
+                        "fillscale, all, auto or alt): %s\n", v, s_bloomAuto ? "auto" : "off");
+            BloomAuto();
+            if (const char* v = std::getenv("NFSMW_BLOOM_ALT_FRAMES"))
+            {
+                const int n = std::atoi(v);
+                if (n >= 1 && n <= 100000)
+                    s_bloomAltWindow = uint32_t(n);
+                else
+                    fprintf(stderr, "[renderer] NFSMW_BLOOM_ALT_FRAMES=%s ignored (1 to 100000 frames): %u\n", v, s_bloomAltWindow);
+            }
+            if (const char* v = std::getenv("NFSMW_BLOOM_PS"))
+            {
+                uint64_t list[8];
+                uint32_t n = 0;
+                if (gpu::bloom::ParseShaderList(v, list, n) && n)
+                {
+                    std::copy(list, list + n, s_bloomPs);
+                    s_bloomPsCount = n;
+                }
+                else
+                    fprintf(stderr, "[renderer] NFSMW_BLOOM_PS=%s ignored (hashes of 16 hex digits, comma separated): the default %u\n", v,
+                        s_bloomPsCount);
+            }
+            std::string combines;
+            for (uint32_t n = 0; n < s_bloomPsCount; n++)
+                combines += std::format("{}ps_{:016x}", n ? ", " : "", s_bloomPs[n]);
+            if (s_bloom != gpu::bloom::kOff || s_bloomAlt)
+                fprintf(stderr, "[renderer] bloom %s (%s): chain surfaces of pitch %u and %u %s; combine reads %s (%u shader%s, %s); "
+                    "first pass (ps_%016llx) %s\n",
+                    s_bloomAlt ? std::format("alt (off, scale, filter, both, fill, fillfilter, fillscale, all in turn, {} frames each)",
+                        s_bloomAltWindow).c_str() : gpu::bloom::ModeName(s_bloom),
+                    s_bloomAuto ? "auto" : "a test switch",
+                    gpu::bloom::kPitches[0], gpu::bloom::kPitches[1],
+                    s_bloomAlt ? "in turn" : (s_bloom & gpu::bloom::kScale) ? std::format("at the scene's scale ({}; their first pass reads the scene at {})",
+                        gpu::ScaleName(s_renderScale), (s_bloom & gpu::bloom::kSceneHost) ? "host resolution" : "1x").c_str() : "at 1x",
+                    s_bloomAlt ? "in turn" : (s_bloom & gpu::bloom::kFilter) ? "through a cubic B-spline" : "bilinear", s_bloomPsCount,
+                    s_bloomPsCount == 1 ? "" : "s", combines.c_str(), (unsigned long long)gpu::bloom::kDownsamplePs,
+                    s_bloomAlt ? "in turn" : (s_bloom & gpu::bloom::kFill) ? "reads the whole of its area (each tap 4x4 texels)" : "as the game's (each tap 2x2 texels of 4x4)");
         }
 
         bool ScaledPitch(uint32_t pitch)
         {
             return pitch >= s_scalePitchMin && pitch <= s_scalePitchMax;
+        }
+
+        bool ScaledTarget(const RenderTarget& target)
+        {
+            return ScaledPitch(target.pitch) || (target.depth && target.pitch == 1600) ||
+                gpu::bloom::ScaledPitch(s_bloom, target.pitch, target.depth);
+        }
+
+        // Whether this draw reads a texture `width` guest texels wide on the
+        // scaled path (its scaled copy where valid): every draw into scaled
+        // targets, but for NFSMW_BLOOM=scale's first pass of the chain, which
+        // reads the scene's 1x copy as on the 360 (gpu/bloom.h).
+        bool DrawScaledRead(uint32_t width)
+        {
+            return s_drawScaled && !gpu::bloom::SceneReadAt1x(s_bloom, s_drawIntoBloomChain, width);
         }
 
         // Untiled rendering draws tile 0 over the whole frame (TileShift).
@@ -2360,40 +4647,55 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         // ~5 lookups a draw: a small direct-mapped cache before the map
         // (targets are freed only when the internal resolution changes,
         // which clears it).
+        // The targets asked for last. Every draw asks for its colour and its
+        // depth in turn, so each has a half of its own: with one place for
+        // both, they pushed each other out at every draw (a race's scene, base
+        // 0 and 1024, and its reflections, 0 and 1824), and all lookups went
+        // through s_targets.
         struct RecentTarget { uint64_t key = ~0ull; RenderTarget* target = nullptr; };
         RecentTarget s_recentTargets[16];
+        constexpr uint64_t TargetKey(uint32_t base, uint32_t format, bool depth, uint32_t pitch, bool wide)
+        {
+            return uint64_t(base) | uint64_t(format) << 12 | uint64_t(depth) << 16 | uint64_t(pitch) << 17 | uint64_t(wide) << 31;
+        }
+        constexpr uint32_t RecentSlot(uint64_t key)
+        {
+            return uint32_t(key >> 16 & 1) << 3 | uint32_t(key * 0x9E3779B97F4A7C15ull >> 61);
+        }
+        static_assert(std::size(s_recentTargets) == 16 && RecentSlot(TargetKey(0, 0, false, 1280, true)) < 8 &&
+            RecentSlot(TargetKey(1024, 0, true, 1280, true)) >= 8);
 
-#ifdef _WIN32
-        // EDRAM is one memory: a depth target the game first uses at a base
-        // where it drew with another layout holds, on the console, what that
-        // EDRAM was last cleared to (the game clears depth as it resolves).
-        // The race's first frame does this (depth at base 1312 with pitch
-        // 1280, after pitch 640 with 2x MSAA in the cinematic) and draws with
-        // LEQUAL before any clear of its own: from zero every draw failed and
-        // the frame was black (P3: in every laptop run where that target was
-        // first made at the race start, and whenever it was made anew there
-        // on purpose). So a new depth target starts from the last depth clear
-        // at its base (ClearRect records it), or from zero where there was
-        // none, as before. Limits: the same base only (other overlapping
-        // layouts aren't modelled), and a new target only: one that exists
-        // keeps its own contents after another layout's newer clear at its
-        // base. Every such reuse the review counted (drive and long scripts)
+        // EDRAM is one memory: a depth target the game first uses where it
+        // drew with another layout holds, on the console, what those tiles
+        // were last cleared to (gpu/edram_clears.h). The game does this when
+        // it changes how a frame is tiled, at the race's first frame or
+        // anywhere in a race, and draws with LEQUAL before any clear of its
+        // own: from zero every draw failed and that frame's world was black
+        // under the HUD, once for each layout in a session. So a new depth
+        // target starts from the newest depth clear of its tiles, or from
+        // zero where there was none. Windows had this from its first beta,
+        // for clears at the target's own base only; everywhere, and for
+        // clears at other bases, since v0.2.9 (a player's Pixel 7 Pro made
+        // two such layouts a second apart, half a minute into a race).
+        // NFSMW_DEPTH_START=0: from zero, as before (NFSMW_BLACK_CHECK=1
+        // counts the black frames). A limit: a target that exists keeps its
+        // own contents after another layout's newer clear of its tiles. Every
+        // such reuse at one base the review counted (drive and long scripts)
         // found the target's own last clear, the same 1.0, nothing drawn
-        // since. Windows only for now, though the cause is this renderer, not
-        // a driver: Linux (same pass defaults) can hit it whenever its timing
-        // makes that target at the race start. No Mac run made it there: with
-        // the Mac's defaults it was never made, with Windows defaults in the
-        // cut before the cinematic or not at all.
-        std::unordered_map<uint32_t, VkClearDepthStencilValue> s_lastDepthClear;
-#endif
+        // since.
+        gpu::edram::DepthClears s_depthClears;
+        const bool s_depthStart = [] { const char* v = std::getenv("NFSMW_DEPTH_START"); return !v || v[0] != '0'; }();
         // A new target, at the current scale if its pitch is a scaled one,
         // cleared to zero (new EDRAM contents).
-        std::unique_ptr<RenderTarget> CreateTarget(uint32_t base, uint32_t format, bool depth, uint32_t pitch, bool wide)
+        std::unique_ptr<RenderTarget> CreateTarget(uint32_t base, uint32_t format, bool depth, uint32_t pitch, bool wide,
+            VkFormat forceFormat = VK_FORMAT_UNDEFINED, uint32_t forceRows = 0)
         {
             // Height: whatever fits in EDRAM (2048 tiles of 80x16 32-bit
             // samples) from this base, capped at the 2048-line maximum.
             uint32_t tilesPerRow = std::max(1u, (pitch + 79) / 80) * (!depth && Is64bpp(format) ? 2 : 1);
             uint32_t rows = std::clamp((2048u - std::min(base, 2047u)) / tilesPerRow * 16, 16u, 2048u);
+            if (forceRows)
+                rows = forceRows;
 
             auto rt = std::make_unique<RenderTarget>();
             rt->base = base;
@@ -2403,13 +4705,28 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             rt->wide = wide;
             rt->guestWidth = wide ? kUntiledWidth : pitch;
             rt->guestHeight = rows;
-            if (ScaledPitch(pitch))
+            if (ScaledPitch(pitch) || gpu::bloom::ScaledPitch(s_bloom, pitch, depth))
                 rt->scale = s_renderScale;
+            if (depth && pitch == 1600)
+                rt->scale = s_shadowScale;
+            // NFSMW_CUBE_AA (gpu/cube_aa.h): the cube's surface is sized as
+            // the console's (its draws never leave the face) and gets four
+            // samples a pixel: 2x2 host pixels, or a 4-sample image below.
+            const uint32_t msaaLog2 = uint32_t(Reg<reg::RB_SURFACE_INFO>().msaa_samples);
+            rt->cube = gpu::cube_aa::Applies(s_cubeAA, pitch, wide);
+            if (rt->cube)
+            {
+                const gpu::cube_aa::Size size = gpu::cube_aa::TargetSize(base, pitch, msaaLog2, !depth && Is64bpp(format), rows);
+                rt->guestWidth = size.width;
+                rt->guestHeight = size.height;
+                if (s_cubeAA == gpu::cube_aa::Mode::Supersample)
+                    rt->scale.x = rt->scale.y = gpu::AxisScale{ gpu::cube_aa::kFactor, 1 };
+            }
             // (Rounded up: a pitch that isn't whole blocks at 1.5x still
             // has room for its last host column.)
             rt->width = rt->scale.x.Size(rt->guestWidth);
             rt->height = rt->scale.y.Size(rt->guestHeight);
-            rt->vkFormat = depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : ColorFormat(format);
+            rt->vkFormat = forceFormat != VK_FORMAT_UNDEFINED ? forceFormat : depth ? VK_FORMAT_D32_SFLOAT_S8_UINT : ColorFormat(format);
             VkFormatProperties fp;
             vkGetPhysicalDeviceFormatProperties(s_vk->physical, rt->vkFormat, &fp);
             rt->blendable = (fp.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT) != 0;
@@ -2431,40 +4748,119 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             {
                 rt->sampleView = rt->image.view;
             }
+            const bool multisampled = rt->cube && s_cubeAA == gpu::cube_aa::Mode::Msaa;
+            if (multisampled)
+                rt->msImage = CreateImage(VK_IMAGE_TYPE_2D, rt->vkFormat, { rt->width, rt->height, 1 }, 1,
+                    depth ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_VIEW_TYPE_2D, aspect, 0, 1,
+                    nullptr, nullptr, false, VK_SAMPLE_COUNT_4_BIT);
 
             // New EDRAM contents: zero.
             EndPass();
             Begin();
+            StepBegin(gpu::markers::Kind::Clear, "a new EDRAM target cleared: base %u %s format %u pitch %u, %ux%u%s", base, depth ? "depth" : "color",
+                format, pitch, rt->width, rt->height, multisampled ? " (and its 4-sample image)" : "");
             ToGeneral(rt->image.image, aspect, 1);
+            VkClearValue first{};
             VkImageSubresourceRange range{ aspect, 0, 1, 0, 1 };
             if (depth)
             {
                 VkClearDepthStencilValue v{ 0.0f, 0 };
-#ifdef _WIN32
-                if (auto it = s_lastDepthClear.find(base); it != s_lastDepthClear.end())
+                const gpu::edram::Tiles tiles{ base, base + rows / gpu::edram::kTileLines * tilesPerRow };
+                if (const auto* clear = s_depthStart ? s_depthClears.Newest(tiles) : nullptr)
                 {
-                    v = it->second;
-                    fprintf(stderr, "[renderer] EDRAM target at base %u (pitch %u) starts at the depth last cleared there: %g, stencil %u\n", base,
-                        pitch, v.depth, v.stencil);
+                    v = { clear->depth, clear->stencil };
+                    fprintf(stderr, "[renderer] EDRAM target at base %u (pitch %u) starts at the depth last cleared there: %g, stencil %u "
+                        "(tiles %u-%u)\n", base, pitch, v.depth, v.stencil, clear->tiles.first, clear->tiles.end - 1);
                 }
-#endif
                 vkCmdClearDepthStencilImage(s_cmd, rt->image.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &range);
+                first.depthStencil = v;
             }
             else
             {
                 VkClearColorValue v{};
                 vkCmdClearColorImage(s_cmd, rt->image.image, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &range);
             }
-            FullBarrier();
+            if (multisampled)
+            {
+                // (Every sample the same, by a pass that only clears.)
+                ToGeneral(rt->msImage.image, aspect, 1);
+                VkRenderingAttachmentInfoKHR att{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+                att.imageView = rt->msImage.view;
+                att.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                att.clearValue = first;
+                VkRenderingInfoKHR ri{ VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+                ri.renderArea = { { 0, 0 }, { rt->width, rt->height } };
+                ri.layerCount = 1;
+                if (depth)
+                    ri.pDepthAttachment = ri.pStencilAttachment = &att;
+                else
+                {
+                    ri.colorAttachmentCount = 1;
+                    ri.pColorAttachments = &att;
+                }
+                s_vk->cmdBeginRendering(s_cmd, &ri);
+                s_vk->cmdEndRendering(s_cmd);
+            }
+            // NFSMW_UNTILED_AREA_VERIFY: the twin, made and cleared alike.
+            if (s_uaVerify && !multisampled && !(depth && pitch == 1600))
+            {
+                rt->twin = CreateImage(VK_IMAGE_TYPE_2D, rt->vkFormat, { rt->width, rt->height, 1 }, 1, usage, VK_IMAGE_VIEW_TYPE_2D, aspect);
+                if (depth)
+                {
+                    VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+                    vci.image = rt->twin.image;
+                    vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                    vci.format = rt->vkFormat;
+                    vci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+                    Check(vkCreateImageView(s_dev, &vci, nullptr, &rt->twinSample), "vkCreateImageView(twin depth)");
+                }
+                else
+                {
+                    rt->twinSample = rt->twin.view;
+                }
+                StepBegin(gpu::markers::Kind::Clear, "NFSMW_UNTILED_AREA_VERIFY: the twin of a new EDRAM target cleared (%ux%u)", rt->width, rt->height);
+                ToGeneral(rt->twin.image, aspect, 1);
+                if (depth)
+                    vkCmdClearDepthStencilImage(s_cmd, rt->twin.image, VK_IMAGE_LAYOUT_GENERAL, &first.depthStencil, 1, &range);
+                else
+                    vkCmdClearColorImage(s_cmd, rt->twin.image, VK_IMAGE_LAYOUT_GENERAL, &first.color, 1, &range);
+                rt->twinOk = true;
+            }
+            Moves rest(s_targetLayouts);
+            rest.Add(rt->image.image, depth, VK_IMAGE_LAYOUT_GENERAL, RestLayout(depth));
+            FullBarrier(rest);
 
-            fprintf(stderr, "[renderer] EDRAM target: base %u %s format %u pitch %u -> %ux%u%s\n",
+            fprintf(stderr, "[renderer] EDRAM target: base %u %s format %u pitch %u -> %ux%u%s%s\n",
                 base, depth ? "depth" : "color", format, pitch, rt->guestWidth, rt->guestHeight,
-                !rt->scale.IsOne() ? std::format(" (host {}x{})", rt->width, rt->height).c_str() : "");
+                !rt->scale.IsOne() ? std::format(" (host {}x{})", rt->width, rt->height).c_str() : "",
+                !rt->cube ? "" : std::format(" (cube AA {}: guest msaa {}{})", gpu::cube_aa::ModeName(s_cubeAA), 1u << msaaLog2,
+                    multisampled ? ", 4-sample image" : "").c_str());
             return rt;
         }
 
         void DestroyTarget(RenderTarget& rt)
         {
+            InvalidateShadowResolve(&rt);
+            if (rt.twin.image)
+            {
+                if (rt.twinSample && rt.twinSample != rt.twin.view)
+                    vkDestroyImageView(s_dev, rt.twinSample, nullptr);
+                rt.twinSample = VK_NULL_HANDLE;
+                DestroyImage(rt.twin);
+                rt.twinOk = false;
+            }
+            if (rt.msImage.image)
+                DestroyImage(rt.msImage);
+            if (rt.shared)
+            {
+                // The pool's (a texture or a deferred resolve may still use it).
+                rt.shared.reset();
+                rt.image = {};
+                rt.sampleView = VK_NULL_HANDLE;
+                return;
+            }
             if (rt.sampleView && rt.sampleView != rt.image.view)
                 vkDestroyImageView(s_dev, rt.sampleView, nullptr);
             rt.sampleView = VK_NULL_HANDLE;
@@ -2475,9 +4871,8 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         {
             bool wide = s_untiled && Reg<reg::RB_SURFACE_INFO>().msaa_samples != xenos::MsaaSamples::k1X &&
                 Reg<reg::PA_SU_SC_MODE_CNTL>().vtx_window_offset_enable && pitch < kUntiledWidth;
-            uint64_t key = uint64_t(base) | (uint64_t(format) << 12) | (uint64_t(depth) << 16) | (uint64_t(pitch) << 17) |
-                (uint64_t(wide) << 31);
-            RecentTarget& hit = s_recentTargets[(key ^ (key >> 12) ^ (key >> 17)) & 15];
+            const uint64_t key = TargetKey(base, format, depth, pitch, wide);
+            RecentTarget& hit = s_recentTargets[RecentSlot(key)];
             if (hit.key == key)
                 return hit.target;
             auto& slot = s_targets[key];
@@ -2493,6 +4888,58 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         bool s_passActive = false;
         VkExtent2D s_passExtent{};  // the attachments' common size
         VkRect2D s_passArea{};      // what this pass loads and stores (tile GPUs move only this)
+#ifdef __ANDROID__
+        // NFSMW_PASS_SUBMIT: whether the submit for `why` waits for the open
+        // pass's end (gpu::tiler::HoldsSubmit); then it is held, and true.
+        bool PassSubmitHold(int why)
+        {
+            if (!gpu::tiler::HoldsSubmit(gpu::tiler::LevelAt(s_passSubmit, s_tilerFrame), why, s_passActive))
+                return false;
+            if (!s_submitHeld)
+                s_passSubmitCounts.held++;
+            s_submitHeld = why;
+            return true;
+        }
+        size_t InFlightCount()
+        {
+            std::lock_guard lock(s_submitMutex);
+            return s_inFlight.size();
+        }
+        // Between passes (SubmitIfStarving, after a resolve or an upload: no
+        // pass open, nothing of the next draw recorded or in the ring yet):
+        // the held submit goes now if the GPU still has fewer than two
+        // submissions, as its reason asked. (Not in BeginPass: a draw has
+        // put its constants in this submission's ring slot by then.)
+        void PassSubmitRelease()
+        {
+            if (!s_submitHeld || s_passActive)
+                return;
+            const int why = s_submitHeld;
+            s_submitHeld = 0;
+            if (InFlightCount() < 2)
+            {
+                s_passSubmitCounts.released++;
+                SubmitRecorded(why);
+            }
+            else
+                s_passSubmitCounts.dropped++;
+        }
+#endif
+
+        // Samples a pixel of a pass on these targets (4 colour, depth; any
+        // null): 4 when each one attached has a 4-sample image
+        // (NFSMW_CUBE_AA=msaa: the cube's colour and depth, which share
+        // their surface), else 1 and the pass draws into their own images.
+        uint32_t PassSamples(RenderTarget* const color[4], RenderTarget* depth)
+        {
+            uint32_t with = depth && depth->msImage.image ? 1 : 0, without = depth && !depth->msImage.image ? 1 : 0;
+            for (int i = 0; i < 4; i++)
+                if (color[i])
+                    (color[i]->msImage.image ? with : without)++;
+            if (with && without)
+                LogOnce(0x89ull << 56, "cube AA: a pass attaches targets with and without 4-sample images: drawn with one sample");
+            return with && !without ? gpu::cube_aa::kSamples : 1;
+        }
         // NFSMW_PASS_MERGE bitmask (Draw; default 3 with kFewerPasses, else
         // 0), fewer passes around the sun: 1 skip draws that write nothing (its
         // occlusion quad), 2 draw into the open pass a draw whose targets are
@@ -2503,6 +4950,11 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         // ~0.15-0.25: the glow and flare draws still run).
         PASS_CONST uint32_t s_passMerge = [] { const char* v = std::getenv("NFSMW_PASS_MERGE"); return v ? uint32_t(std::atoi(v)) : kFewerPasses ? 3u : 0u; }();
 
+        // NFSMW_UNTILED_AREA_VERIFY: the open pass is being recorded for its
+        // twins (TwinReplay draws it again when it ends).
+        bool s_twinActive = false;
+        void TwinReplay();
+
         void EndPass()
         {
             if (!s_passActive)
@@ -2512,8 +4964,23 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             s_passActive = false;
             if (s_profiling && !s_passInfos.empty() && s_passInfos.back().query + 1 < s_passQueryNext)
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_passQueries, s_passInfos.back().query + 1);
-            PassEndBarrier();
+            if (s_targetLayouts)
+            {
+                Moves rest(s_targetLayouts);
+                for (RenderTarget* rt : s_passColor)
+                    if (rt)
+                        rest.Add(rt->image.image, false, DrawLayout(false), RestLayout(false));
+                if (s_passDepth)
+                    rest.Add(s_passDepth->image.image, true, DrawLayout(true), RestLayout(true));
+                FullBarrier(rest);
+            }
+            else
+            {
+                PassEndBarrier();
+            }
             SignalWrites();
+            if (s_twinActive)
+                TwinReplay();
         }
 
         // Guest rectangle [x0, x1) x [y0, y1) in host pixels at `scale`: its
@@ -2525,39 +4992,13 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             return { { hx0, hy0 }, { uint32_t(std::max(hx1 - hx0, 0)), uint32_t(std::max(hy1 - hy0, 0)) } };
         }
 
-        bool Contains(const VkRect2D& outer, const VkRect2D& inner)
-        {
-            return inner.offset.x >= outer.offset.x && inner.offset.y >= outer.offset.y &&
-                inner.offset.x + int32_t(inner.extent.width) <= outer.offset.x + int32_t(outer.extent.width) &&
-                inner.offset.y + int32_t(inner.extent.height) <= outer.offset.y + int32_t(outer.extent.height);
-        }
-
-        VkRect2D Union(const VkRect2D& a, const VkRect2D& b)
-        {
-            int32_t x0 = std::min(a.offset.x, b.offset.x), y0 = std::min(a.offset.y, b.offset.y);
-            int32_t x1 = std::max(a.offset.x + int32_t(a.extent.width), b.offset.x + int32_t(b.extent.width));
-            int32_t y1 = std::max(a.offset.y + int32_t(a.extent.height), b.offset.y + int32_t(b.extent.height));
-            return { { x0, y0 }, { uint32_t(x1 - x0), uint32_t(y1 - y0) } };
-        }
-
-        bool Overlaps(const VkRect2D& a, const VkRect2D& b)
-        {
-            return a.offset.x < b.offset.x + int32_t(b.extent.width) && b.offset.x < a.offset.x + int32_t(a.extent.width) &&
-                a.offset.y < b.offset.y + int32_t(b.extent.height) && b.offset.y < a.offset.y + int32_t(a.extent.height);
-        }
-
+        // (Rectangle rules: gpu/pass_area.h.)
+        bool Contains(const VkRect2D& outer, const VkRect2D& inner) { return gpu::pass_area::Contains(outer, inner); }
+        VkRect2D Union(const VkRect2D& a, const VkRect2D& b) { return gpu::pass_area::Union(a, b); }
+        bool Overlaps(const VkRect2D& a, const VkRect2D& b) { return gpu::pass_area::Overlaps(a, b); }
         // Stacked or side by side with a whole edge in common: their union is
         // exactly the two.
-        bool Adjoins(const VkRect2D& a, const VkRect2D& b)
-        {
-            int32_t ax1 = a.offset.x + int32_t(a.extent.width), ay1 = a.offset.y + int32_t(a.extent.height);
-            int32_t bx1 = b.offset.x + int32_t(b.extent.width), by1 = b.offset.y + int32_t(b.extent.height);
-            if (a.offset.x == b.offset.x && ax1 == bx1)
-                return ay1 == b.offset.y || by1 == a.offset.y;
-            if (a.offset.y == b.offset.y && ay1 == by1)
-                return ax1 == b.offset.x || bx1 == a.offset.x;
-            return false;
-        }
+        bool Adjoins(const VkRect2D& a, const VkRect2D& b) { return gpu::pass_area::Adjoins(a, b); }
 
         // `area` (in target pixels) is what the next draw or clear touches; a
         // pass on the same targets is kept while it covers that, else it is
@@ -2602,6 +5043,233 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         // (BeginPass logs one that reaches past its pass).
         PASS_CONST bool s_clearFlushRect = [] { const char* v = std::getenv("NFSMW_CLEAR_FLUSH_RECT"); return v ? v[0] == '1' : kFewerPasses; }();
 
+        // NFSMW_UNTILED_AREA_VERIFY (s_uaVerify): the open pass's twin
+        // attachments, size, the pending clears it took (in order) and its
+        // draws' commands as recorded, replayed into the twins when it ends.
+        struct TwinPass
+        {
+            RenderTarget* color[4] = {};
+            RenderTarget* depth = nullptr;
+            uint32_t w = 0, h = 0;
+            VkRect2D area{};  // the target pass's (=exact replays it)
+            std::vector<PendingClear> clears;
+            std::vector<std::function<void()>> ops;
+        } s_twin;
+        struct TwinCounts
+        {
+            uint64_t passes = 0, draws = 0, wholeScissors = 0, dropped = 0;  // passes and draws drawn again, draws given the whole target, twins dropped
+            uint64_t countedDiffer = 0;                                        // counted draws whose scissor differs from the target's
+            uint64_t resolves = 0;                                             // resolves compared
+        } s_twinCounts;
+
+        void TwinReplay()
+        {
+            s_twinActive = false;
+            FullBarrier();
+            VkRenderingAttachmentInfoKHR colors[4]{};
+            for (int i = 0; i < 4; i++)
+            {
+                colors[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
+                colors[i].imageView = s_twin.color[i] ? s_twin.color[i]->twin.view : VK_NULL_HANDLE;
+                colors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            VkRenderingAttachmentInfoKHR ds{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+            if (s_twin.depth)
+            {
+                ds.imageView = s_twin.depth->twin.view;
+                ds.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ds.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                ds.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            }
+            // NFSMW_UNTILED_AREA=0's area for an untiled pass: the whole
+            // target (its draws' scissor), and every clear inside it. =exact:
+            // the target pass's area, and its clears as BeginPass took them
+            // (one covering the area its attachment's load op, superseding
+            // older ones of it; the rest inside the pass).
+            const bool exact = s_uaVerify == 3, ownArea = s_uaVerify == 3 || s_uaVerify == 4;
+            const VkRect2D area = ownArea ? s_twin.area : VkRect2D{ { 0, 0 }, { s_twin.w, s_twin.h } };
+            std::vector<PendingClear> inPass;
+            for (const PendingClear& pc : s_twin.clears)
+            {
+                VkRenderingAttachmentInfoKHR* att = pc.rt == s_twin.depth ? &ds : nullptr;
+                for (int i = 0; i < 4 && !att; i++)
+                    if (s_twin.color[i] == pc.rt)
+                        att = &colors[i];
+                if (exact && att && gpu::pass_area::ClearAs(pc.rect, area) == gpu::pass_area::ClearOp::Load)
+                {
+                    std::erase_if(inPass, [&](const PendingClear& o) { return o.rt == pc.rt; });
+                    att->loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    att->clearValue = pc.value;
+                }
+                else
+                    inPass.push_back(pc);
+            }
+            VkRenderingInfoKHR ri{ VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+            ri.renderArea = area;
+            ri.layerCount = 1;
+            ri.colorAttachmentCount = 4;
+            ri.pColorAttachments = colors;
+            ri.pDepthAttachment = s_twin.depth ? &ds : nullptr;
+            ri.pStencilAttachment = s_twin.depth ? &ds : nullptr;
+            StepBegin(gpu::markers::Kind::Pass, "NFSMW_UNTILED_AREA_VERIFY: the pass drawn again into its twins (%ux%u, %zu clears, %zu commands)", s_twin.w,
+                s_twin.h, s_twin.clears.size(), s_twin.ops.size());
+            s_vk->cmdBeginRendering(s_cmd, &ri);
+            for (const PendingClear& pc : inPass)
+            {
+                VkClearAttachment ca{};
+                ca.clearValue = pc.value;
+                if (pc.rt == s_twin.depth)
+                    ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+                else
+                {
+                    ca.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                    for (uint32_t i = 0; i < 4; i++)
+                        if (s_twin.color[i] == pc.rt)
+                            ca.colorAttachment = i;
+                }
+                VkClearRect cr{ ownArea ? pc.rect : gpu::pass_area::Clamp(pc.rect, s_twin.w, s_twin.h), 0, 1 };
+                if (cr.rect.extent.width && cr.rect.extent.height)
+                    vkCmdClearAttachments(s_cmd, 1, &ca, 1, &cr);
+            }
+            for (const auto& op : s_twin.ops)
+                op();
+            s_vk->cmdEndRendering(s_cmd);
+            FullBarrier();
+            s_stateEpoch++;  // the draws after it set their state again
+            s_twin.ops.clear();
+            s_twin.clears.clear();
+        }
+
+#ifdef __ANDROID__
+        // NFSMW_SHADOW_CARRY (gpu/tiler_passes.h; Android, off unless set): a
+        // pass that draws on in a lent depth target without clearing it (the
+        // sun map's second pass: the cars over the world's depth) goes on in
+        // a fresh image instead of running the deferred resolve first. The
+        // stencil is copied into it (LendTargetWrite), the pass loads only
+        // that, and its first draw writes the depth from the lent image in
+        // the tile (gpu::tiler::CarryFragmentGlsl: the texel itself). Both
+        // resolves then stay deferred, as NFSMW_SHADOW_COPY=1 leaves them:
+        // its picture (the world map's texture samples the depth in place,
+        // as the cars' map's always has).
+        const gpu::tiler::Switch s_shadowCarry = gpu::tiler::SwitchFromEnv("NFSMW_SHADOW_CARRY");
+        struct ShadowCarry
+        {
+            bool tried = false, ready = false;
+            VkDescriptorSetLayout set = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            bool areaWhole = false;             // the pass being begun covers all of its depth target (BeginPass)
+            std::shared_ptr<PooledDepth> from;  // ... and carries this image's depth (LendTargetWrite)
+            uint64_t carried = 0, refused = 0;  // the [tiler] line's
+            // NFSMW_SHADOW_CARRY_VERIFY=1: each carry checked (LendTargetWrite).
+            const bool verify = [] { const char* v = std::getenv("NFSMW_SHADOW_CARRY_VERIFY"); return v && v[0] == '1'; }();
+        } s_carry;
+
+        // Its pipeline (made once): a full-screen triangle, depth ALWAYS and
+        // written, no stencil test, no colour, in a pass of the renderer's
+        // four colour slots (none attached) and a D32_SFLOAT_S8_UINT target.
+        bool ShadowCarryReady()
+        {
+            if (s_carry.tried)
+                return s_carry.ready;
+            s_carry.tried = true;
+            std::string log;
+            const std::vector<uint32_t> vsSpv = CompileGlsl(gpu::tiler::CarryVertexGlsl(), GLSLANG_STAGE_VERTEX, log);
+            const std::vector<uint32_t> fsSpv = CompileGlsl(gpu::tiler::CarryFragmentGlsl(), GLSLANG_STAGE_FRAGMENT, log);
+            if (vsSpv.empty() || fsSpv.empty())
+            {
+                fprintf(stderr, "[tiler] NFSMW_SHADOW_CARRY: its shaders failed (the resolves run as before):\n%s\n", log.c_str());
+                return false;
+            }
+            VkDescriptorSetLayoutBinding b{ 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr };
+            VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+            dslci.flags = gpu::pushsets::LayoutFlags();
+            dslci.bindingCount = 1;
+            dslci.pBindings = &b;
+            Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_carry.set), "carry set layout");
+            // Set 0 the game's (not bound: the shaders don't read it), set 1
+            // the carried image's (gpu::tiler::CarryFragmentGlsl).
+            VkDescriptorSetLayout sets[] = { s_set0Layout, s_carry.set };
+            VkPipelineLayoutCreateInfo plci{ VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+            plci.setLayoutCount = 2;
+            plci.pSetLayouts = sets;
+            Check(gpu::pushsets::CreatePipelineLayout(s_dev, &plci, nullptr, &s_carry.layout), "carry pipeline layout");
+            VkShaderModule vs = CreateModule(vsSpv), fs = CreateModule(fsSpv);
+            VkPipelineShaderStageCreateInfo stages[2] = {
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_VERTEX_BIT, vs, "main", nullptr },
+                { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT, fs, "main", nullptr },
+            };
+            VkPipelineVertexInputStateCreateInfo vi{ VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO };
+            VkPipelineInputAssemblyStateCreateInfo ia{ VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO };
+            ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+            VkPipelineViewportStateCreateInfo vp{ VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO };
+            vp.viewportCount = 1;
+            vp.scissorCount = 1;
+            VkPipelineRasterizationStateCreateInfo rs{ VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO };
+            rs.polygonMode = VK_POLYGON_MODE_FILL;
+            rs.cullMode = VK_CULL_MODE_NONE;
+            rs.lineWidth = 1.0f;
+            VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
+            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
+            dss.depthTestEnable = VK_TRUE;
+            dss.depthWriteEnable = VK_TRUE;
+            dss.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+            VkPipelineColorBlendAttachmentState att[4]{};
+            VkPipelineColorBlendStateCreateInfo cb{ VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO };
+            cb.attachmentCount = 4;
+            cb.pAttachments = att;
+            VkDynamicState dyn[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+            VkPipelineDynamicStateCreateInfo ds{ VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO };
+            ds.dynamicStateCount = 2;
+            ds.pDynamicStates = dyn;
+            const VkFormat none[4] = { VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED };
+            VkPipelineRenderingCreateInfoKHR rci{ VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+            rci.colorAttachmentCount = 4;
+            rci.pColorAttachmentFormats = none;
+            rci.depthAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+            rci.stencilAttachmentFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+            VkGraphicsPipelineCreateInfo gpci{ VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO };
+            gpci.pNext = &rci;
+            gpci.stageCount = 2;
+            gpci.pStages = stages;
+            gpci.pVertexInputState = &vi;
+            gpci.pInputAssemblyState = &ia;
+            gpci.pViewportState = &vp;
+            gpci.pRasterizationState = &rs;
+            gpci.pMultisampleState = &ms;
+            gpci.pDepthStencilState = &dss;
+            gpci.pColorBlendState = &cb;
+            gpci.pDynamicState = &ds;
+            gpci.layout = s_carry.layout;
+            s_carry.ready = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &s_carry.pipeline) == VK_SUCCESS;
+            vkDestroyShaderModule(s_dev, vs, nullptr);
+            vkDestroyShaderModule(s_dev, fs, nullptr);
+            fprintf(stderr, "[tiler] NFSMW_SHADOW_CARRY: the sun map's second pass carries the first one's depth in the tile%s\n",
+                !s_carry.ready ? ": its pipeline failed (the resolves run as before)" : s_shadowCarry.alt ? " in odd 120-frame windows (alt)" : "");
+            return s_carry.ready;
+        }
+
+        // In the pass just begun, before anything else: the lent image's depth
+        // written where the pass's depth is (all of it: areaWhole).
+        void ShadowCarryDraw(const PooledDepth& from, uint32_t w, uint32_t h)
+        {
+            VkDescriptorImageInfo ii{ VK_NULL_HANDLE, from.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet wr{ VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii,
+                nullptr, nullptr };
+            const VkViewport vp{ 0.0f, 0.0f, float(w), float(h), 0.0f, 1.0f };
+            const VkRect2D sc{ { 0, 0 }, { w, h } };
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_carry.pipeline);
+            vkCmdSetViewport(s_cmd, 0, 1, &vp);
+            vkCmdSetScissor(s_cmd, 0, 1, &sc);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, s_carry.layout, 1, 1, &wr);
+            vkCmdDraw(s_cmd, 3, 1, 0, 0);
+            s_stateEpoch++;  // the pass's own draws set all their state again
+        }
+#endif
+
         void BeginPass(RenderTarget* const color[4], RenderTarget* depth, VkRect2D area)
         {
             bool sameTargets = s_passActive && depth == s_passDepth && std::equal(color, color + 4, s_passColor);
@@ -2619,16 +5287,39 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                     area = Union(area, pc.rect);
             EndPass();
             Begin();
+            if (s_guestPassCut)
+            {
+                s_guestPassCut = false;
+                if (depth == s_passDepth && std::equal(color, color + 4, s_passColor))
+                {
+                    s_stats.cutPasses++;
+                    s_stats.cutAsked += s_guestPassCutWhy == 2;
+                    s_stats.cutIdle += s_guestPassCutWhy == 4;
+                    s_stats.cutFull += s_guestPassCutWhy == 1;
+                }
+            }
             uint32_t w = UINT32_MAX, h = UINT32_MAX;
+            // NFSMW_CUBE_AA=msaa: the 4-sample images are what the pass
+            // loads, draws into and stores; each colour one is resolved (the
+            // samples' average) into the target's own image, which every
+            // reader outside a pass (the resolve) reads as before.
+            const bool multisampled = PassSamples(color, depth) > 1;
             VkRenderingAttachmentInfoKHR colors[4]{};
             for (int i = 0; i < 4; i++)
             {
                 s_passColor[i] = color[i];
                 colors[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
                 colors[i].imageView = color[i] ? color[i]->image.view : VK_NULL_HANDLE;
-                colors[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                colors[i].imageLayout = DrawLayout(false);
                 colors[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 colors[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                if (color[i] && multisampled)
+                {
+                    colors[i].imageView = color[i]->msImage.view;
+                    colors[i].resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT;
+                    colors[i].resolveImageView = color[i]->image.view;
+                    colors[i].resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                }
                 if (color[i])
                 {
                     w = std::min(w, color[i]->width);
@@ -2639,8 +5330,8 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             VkRenderingAttachmentInfoKHR ds{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
             if (depth)
             {
-                ds.imageView = depth->image.view;
-                ds.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                ds.imageView = multisampled ? depth->msImage.view : depth->image.view;
+                ds.imageLayout = DrawLayout(true);
                 ds.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
                 ds.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
                 w = std::min(w, depth->width);
@@ -2648,15 +5339,12 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             }
             s_passExtent = { w, h };
             // Clamp to the attachments.
-            int32_t x0 = std::clamp(area.offset.x, 0, int32_t(w)), y0 = std::clamp(area.offset.y, 0, int32_t(h));
-            int32_t x1 = std::clamp(area.offset.x + int32_t(area.extent.width), x0, int32_t(w));
-            int32_t y1 = std::clamp(area.offset.y + int32_t(area.extent.height), y0, int32_t(h));
-            s_passArea = { { x0, y0 }, { uint32_t(x1 - x0), uint32_t(y1 - y0) } };
+            s_passArea = gpu::pass_area::Clamp(area, w, h);
             if (s_logUntiledArea)
             {
                 // What Metal loads and stores: MoltenVK's render target runs
                 // from (0,0) to the area's far corner. D32S8: 4 + 1 bytes.
-                uint64_t px = uint64_t(x1) * uint64_t(y1), bpp = depth ? 5 : 0;
+                uint64_t px = uint64_t(gpu::pass_area::X1(s_passArea)) * uint64_t(gpu::pass_area::Y1(s_passArea)), bpp = depth ? 5 : 0;
                 bool untiled = depth && depth->wide;
                 for (int i = 0; i < 4; i++)
                     if (color[i])
@@ -2678,7 +5366,7 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             }
 
             // Pending clears of these targets: whole-area ones become load ops.
-            std::vector<PendingClear> inPass;
+            std::vector<PendingClear> inPass, taken;
             for (auto it = s_pendingClears.begin(); it != s_pendingClears.end();)
             {
                 if (!attached(it->rt))
@@ -2686,7 +5374,9 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                     ++it;
                     continue;
                 }
-                bool whole = Contains(it->rect, s_passArea);
+                if (s_uaVerify)
+                    taken.push_back(*it);
+                bool whole = gpu::pass_area::ClearAs(it->rect, s_passArea) == gpu::pass_area::ClearOp::Load;
                 // One reaching past the attachments' common size (a target
                 // larger than another attached) is consumed here, but the
                 // part beyond this pass is never cleared; one not covering
@@ -2694,7 +5384,7 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 // area (invalid usage). A deferred clear relies on its
                 // target's next pass holding it, and NFSMW_CLEAR_FLUSH_RECT
                 // defers more of them: with it, logged once per target.
-                if (s_clearFlushRect && !Contains(s_passArea, it->rect))
+                if (s_clearFlushRect && gpu::pass_area::ReachesPast(it->rect, s_passArea))
                     LogOnce((0x27ull << 56) | (uint64_t(it->rt->base) << 24) | (uint64_t(it->rt->pitch) << 1) | uint64_t(it->rt->depth),
                         "pending clear %ux%u@%d,%d of target b%u p%u%s reaches past its pass (area %ux%u@%d,%d): the rest is not cleared%s",
                         it->rect.extent.width, it->rect.extent.height, it->rect.offset.x, it->rect.offset.y, it->rt->base, it->rt->pitch,
@@ -2720,6 +5410,62 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 }
                 it = s_pendingClears.erase(it);
             }
+            // NFSMW_LOG_UNTILED_AREA=1: the clears this pass takes, as load
+            // ops and inside it, counted with each [perf] line, and each
+            // distinct in-pass one (its target, rectangle and the pass's
+            // area) once.
+            if (s_logUntiledArea)
+            {
+                for (int i = 0; i < 4; i++)
+                    s_ua.loadOpClears += color[i] && colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+                s_ua.loadOpClears += depth && ds.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR;
+                s_ua.inPassClears += inPass.size();
+                s_ua.inPassPasses += !inPass.empty();
+                for (const PendingClear& pc : inPass)
+                {
+                    uint64_t key = (uint64_t(pc.rt->base) << 20) ^ (uint64_t(pc.rt->pitch) << 1) ^ uint64_t(pc.rt->depth);
+                    for (int32_t v : { pc.rect.offset.x, pc.rect.offset.y, int32_t(pc.rect.extent.width), int32_t(pc.rect.extent.height),
+                             s_passArea.offset.x, s_passArea.offset.y, int32_t(s_passArea.extent.width), int32_t(s_passArea.extent.height) })
+                        key = key * 0x9E3779B97F4A7C15ull + uint64_t(uint32_t(v));
+                    LogOnce((0x3Aull << 56) | (key & 0x00FFFFFFFFFFFFFFull),
+                        "pass clears: frame %llu: pending clear %ux%u@%d,%d of target b%u p%u%s doesn't cover its pass (area %ux%u@%d,%d, "
+                        "extent %ux%u): cleared inside it (vkCmdClearAttachments)",
+                        (unsigned long long)s_frame, pc.rect.extent.width, pc.rect.extent.height, pc.rect.offset.x, pc.rect.offset.y, pc.rt->base,
+                        pc.rt->pitch, pc.rt->depth ? " (depth)" : "", s_passArea.extent.width, s_passArea.extent.height, s_passArea.offset.x,
+                        s_passArea.offset.y, w, h);
+                }
+            }
+            // A depth target whose image a texture samples in place (or a
+            // deferred resolve still reads) gets an image of its own first:
+            // a fresh one when this pass clears all of it, else the deferred
+            // resolves run now, as they would have at their resolve.
+            if (depth && depth->shared)
+            {
+                const bool whole = ds.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && s_passArea.offset.x == 0 && s_passArea.offset.y == 0 &&
+                    s_passArea.extent.width == depth->width && s_passArea.extent.height == depth->height;
+#ifdef __ANDROID__
+                s_carry.areaWhole = s_passArea.offset.x == 0 && s_passArea.offset.y == 0 && s_passArea.extent.width == depth->width &&
+                    s_passArea.extent.height == depth->height && !multisampled;  // NFSMW_SHADOW_CARRY may
+#endif
+                LendTargetWrite(depth, whole);
+                ds.imageView = multisampled ? depth->msImage.view : depth->image.view;
+            }
+            if (s_targetLayouts)
+            {
+                // (One the pass clears all of needn't keep its contents.)
+                auto from = [&](const RenderTarget& rt, const VkRenderingAttachmentInfoKHR& a) {
+                    return a.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR && s_passArea.offset.x == 0 && s_passArea.offset.y == 0 &&
+                        s_passArea.extent.width == rt.width && s_passArea.extent.height == rt.height ? VK_IMAGE_LAYOUT_UNDEFINED : RestLayout(rt.depth);
+                };
+                Moves draw(s_targetLayouts);
+                for (int i = 0; i < 4; i++)
+                    if (color[i])
+                        draw.Add(color[i]->image.image, false, from(*color[i], colors[i]), DrawLayout(false));
+                if (depth)
+                    draw.Add(depth->image.image, true, from(*depth, ds), DrawLayout(true));
+                vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, nullptr, 0, nullptr,
+                    draw.count, draw.list);
+            }
             VkRenderingInfoKHR ri{ VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
             ri.renderArea = s_passArea;
             ri.layerCount = 1;
@@ -2727,6 +5473,23 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             ri.pColorAttachments = colors;
             ri.pDepthAttachment = depth ? &ds : nullptr;
             ri.pStencilAttachment = depth ? &ds : nullptr;
+            VkRenderingAttachmentInfoKHR st = ds;
+            if (depth && depth->pitch == 1600 && ShadowExpOn(4))
+            {
+                st.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                st.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+                ri.pStencilAttachment = &st;
+            }
+#ifdef __ANDROID__
+            if (depth && s_carry.from)
+            {
+                // NFSMW_SHADOW_CARRY: the stencil loaded (the copy's), the
+                // depth not (the pass's first draw writes all of it).
+                st = ds;
+                ds.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                ri.pStencilAttachment = &st;
+            }
+#endif
             if (s_profiling && s_passQueryNext + 2 <= 512)
             {
                 char desc[256];
@@ -2737,17 +5500,59 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                         n += snprintf(desc + n, sizeof(desc) - n, " C%d[b%u f%u p%u]", i, color[i]->base, color[i]->format, color[i]->pitch);
                 if (depth)
                     n += snprintf(desc + n, sizeof(desc) - n, " D[b%u p%u]", depth->base, depth->pitch);
+                // The clears it takes: load ops ("clear C0"), and those drawn
+                // inside it with their rectangles ("in-pass D 1280x720@0,0").
+                std::string clears;
+                for (int i = 0; i < 4; i++)
+                    if (color[i] && colors[i].loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                        clears += std::format(" clear C{}", i);
+                if (depth && ds.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
+                    clears += " clear D";
+                for (const PendingClear& pc : inPass)
+                {
+                    int slot = -1;
+                    for (int i = 0; i < 4; i++)
+                        if (color[i] == pc.rt)
+                            slot = i;
+                    clears += std::format(" in-pass {} {}x{}@{},{}", pc.rt == depth ? std::string("D") : std::format("C{}", slot),
+                        pc.rect.extent.width, pc.rect.extent.height, pc.rect.offset.x, pc.rect.offset.y);
+                }
                 vkCmdResetQueryPool(s_cmd, s_passQueries, s_passQueryNext, 2);
                 vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_passQueries, s_passQueryNext);
                 GapCounters now{ s_stats.resolves, s_stats.uploads, s_stats.submits, writewatch::GetGuardStats().uploadBytes };
-                s_passInfos.push_back({ desc, 0, s_slot, s_passQueryNext, uint32_t(now.resolves - s_gapLast.resolves),
+#ifdef __ANDROID__
+                clears += ProfileSubmitWhy();  // (the submits before it, by reason)
+#endif
+                s_passInfos.push_back({ std::string(desc) + clears, 0, s_slot, s_passQueryNext, uint32_t(now.resolves - s_gapLast.resolves),
                     uint32_t(now.uploads - s_gapLast.uploads), uint32_t(now.submits - s_gapLast.submits), (now.shadowBytes - s_gapLast.shadowBytes) / 1024 });
                 s_gapLast = now;
                 s_passQueryNext += 2;
             }
+            if (s_markers.level)
+            {
+                // The pass is one step (its draws counted into its record).
+                char desc[136];
+                int n = snprintf(desc, sizeof(desc), "area %ux%u@%d,%d", s_passArea.extent.width, s_passArea.extent.height,
+                    s_passArea.offset.x, s_passArea.offset.y);
+                for (int i = 0; i < 4 && n > 0 && size_t(n) < sizeof(desc); i++)
+                    if (color[i])
+                        n += snprintf(desc + n, sizeof(desc) - n, " C%d[b%u f%u p%u]", i, color[i]->base, color[i]->format, color[i]->pitch);
+                if (depth && n > 0 && size_t(n) < sizeof(desc))
+                    snprintf(desc + n, sizeof(desc) - n, " D[b%u p%u]%s", depth->base, depth->pitch, multisampled ? " 4x" : "");
+                if (uint32_t id = StepBegin(gpu::markers::Kind::Pass, "%s", desc))
+                    s_markers.pass = s_markers.steps.Find(id, &gpu::markers::Step::id);
+            }
             s_vk->cmdBeginRendering(s_cmd, &ri);
             s_passActive = true;
+            s_guestPassOpen = true;
             s_stats.passes++;
+#ifdef __ANDROID__
+            if (depth && s_carry.from)
+            {
+                ShadowCarryDraw(*s_carry.from, depth->width, depth->height);  // NFSMW_SHADOW_CARRY: before the pass's clears and draws
+                s_carry.from.reset();
+            }
+#endif
             for (const PendingClear& pc : inPass)
             {
                 VkClearAttachment ca{};
@@ -2763,6 +5568,45 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 }
                 VkClearRect cr{ pc.rect, 0, 1 };
                 vkCmdClearAttachments(s_cmd, 1, &ca, 1, &cr);
+            }
+            // NFSMW_UNTILED_AREA_VERIFY: the pass is drawn again into its
+            // targets' twins when it ends (TwinReplay), from the clears it
+            // took; its draws record their state afresh for that. A pass on a
+            // twinned target with one that has none (or is lent to textures)
+            // can't be: those twins stop being compared.
+            if (s_uaVerify)
+            {
+                bool all = true, any = false;
+                for (RenderTarget* rt : { color[0], color[1], color[2], color[3], depth })
+                    if (rt)
+                    {
+                        const bool ok = rt->twinOk && !rt->shared;
+                        all = all && ok;
+                        any = any || rt->twinOk;
+                    }
+                if (all)
+                {
+                    s_twinActive = true;
+                    std::copy(color, color + 4, s_twin.color);
+                    s_twin.depth = depth;
+                    s_twin.w = w;
+                    s_twin.h = h;
+                    s_twin.area = s_passArea;
+                    s_twin.clears = std::move(taken);
+                    s_twin.ops.clear();
+                    s_stateEpoch++;
+                    s_twinCounts.passes++;
+                }
+                else if (any)
+                    for (RenderTarget* rt : { color[0], color[1], color[2], color[3], depth })
+                        if (rt && rt->twinOk)
+                        {
+                            rt->twinOk = false;
+                            s_twinCounts.dropped++;
+                            LogOnce((0x3Dull << 56) | (uint64_t(rt->base) << 24) | (uint64_t(rt->pitch) << 1) | uint64_t(rt->depth),
+                                "untiled area verify: frame %llu target b%u p%u%s drawn in a pass with a target without a twin: no longer compared",
+                                (unsigned long long)s_frame, rt->base, rt->pitch, rt->depth ? " (depth)" : "");
+                        }
             }
         }
 
@@ -2873,7 +5717,14 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             uint32_t colorMask;      // 4 bits per target
             uint32_t depthControl;   // RB_DEPTHCONTROL (0 without a depth target, or one attached for the pass only)
             uint32_t raster;         // cull | front CW << 2 | depth clamp << 3 | depth bias << 4
-            uint32_t pad;
+            uint32_t pad;            // bits 0-1: Sharper UI's gpu::sharp_ui::Mode (0: the plain pixel shader); 2-3: its UI mask kind;
+                                     // 4: Shadow Edges' Classic (a sun shadow receiver's translation without PCF);
+                                     // 5: four samples a pixel (NFSMW_CUBE_AA=msaa: the cube's 4-sample images);
+                                     // 8-12: NFSMW_BLOOM=filter's slots (gpu/bloom.h), read through the B-spline
+                                     // 13: (Android) NFSMW_BLOOM_HALF, the slots read through H;
+                                     // 21: a rectangle list (kPipelineRectangles)
+                                     // 22: NFSMW_SHADOW_AB's other vertex words (kPipelineOtherWords)
+                                     // 24-31: motion blur, shutter, static-marker, object-velocity, JFA and skeletal shader variants (kPipelineMotionMask)
 
             bool operator==(const PipelineKey& o) const { return memcmp(this, &o, sizeof(*this)) == 0; }
         };
@@ -2893,21 +5744,17 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         };
         std::unordered_map<PipelineKey, VkPipeline, PipelineKeyHash> s_pipelines;
 
-        uint32_t ShadowTextureSlot(const Shader& shader)
+        // A pipeline's state in one line, for the log: what a driver's
+        // "failed" leaves out (the same two shaders make several pipelines).
+        std::string PipelineStateText(const PipelineKey& key)
         {
-            uint32_t slots = shader.info.texture2DMask;
-            for (; slots; slots &= slots - 1)
-            {
-                uint32_t slot = uint32_t(__builtin_ctz(slots));
-                xenos::xe_gpu_texture_fetch_t fetch;
-                memcpy(&fetch, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6], sizeof(fetch));
-                uint32_t width = fetch.size_2d.width + 1;
-                uint32_t height = fetch.size_2d.height + 1;
-                if (fetch.type == xenos::FetchConstantType::kTexture && uint32_t(fetch.format) == 22 &&
-                    width == 1600 && height == 1600)
-                    return slot;
-            }
-            return 32;
+            std::string text = std::format("topology {}{}, targets", key.topology, key.restart ? " with restart" : "");
+            for (int i = 0; i < 4; i++)
+                if (key.colorFormats[i])
+                    text += std::format(" {}:format {}{}", i, key.colorFormats[i],
+                        key.blend[i] == ~0u ? std::string() : std::format(" blend {:08X}", key.blend[i]));
+            return text + std::format(", mask {:04X}, depth format {} control {:08X}, raster {:02X}, variant {:08X}", key.colorMask, key.depthFormat,
+                key.depthControl, key.raster, key.pad);
         }
 
         VkBlendFactor BlendFactor(uint32_t f)
@@ -2945,12 +5792,47 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             }
         }
 
+#ifdef __ANDROID__
+        // NFSMW_SHADER_DUMP=1 (Android): each pipeline's shaders as GLSL, in
+        // the cache folder's shader-dump/ (vs_<hash>.vert, ps_<hash>.frag),
+        // written before the driver compiles them: a driver that never
+        // returns (Mali's compiler did) leaves the culprit named, with
+        // NFSMW_PIPELINE_LOG's "building" line.
+        const bool s_shaderDump = [] { const char* v = std::getenv("NFSMW_SHADER_DUMP"); return v && v[0] == '1'; }();
+
+        void DumpShader(const Shader& shader)
+        {
+            std::error_code ec;
+            std::filesystem::path dir = GetCachePath() / "shader-dump";
+            std::filesystem::create_directories(dir, ec);
+            bool vertex = shader.stage == ShaderStage::Vertex;
+            std::filesystem::path file = dir / std::format("{}_{:016x}.{}", vertex ? "vs" : "ps", shader.hash, vertex ? "vert" : "frag");
+            if (std::filesystem::exists(file, ec))
+                return;
+            if (FILE* f = fopen(file.c_str(), "wb"))
+            {
+                fwrite(shader.info.glsl.data(), 1, shader.info.glsl.size(), f);
+                fclose(f);
+            }
+        }
+#endif
+
         // Compiles the pipeline for `key` (and the SPIR-V it needs). Runs on a
         // pipeline worker: touches only its arguments, the shaders' own
         // locked modules and the (internally synchronized) pipeline cache.
         VkPipeline BuildPipeline(const PipelineKey& key, VkPipelineLayout layout, Shader& vs, Shader& ps)
         {
-            VkShaderModule vsModule = VertexModule(vs);
+#ifdef __ANDROID__
+            if (std::getenv("NFSMW_PIPELINE_LOG"))
+                fprintf(stderr, "[pipeline] building vs_%016llx ps_%016llx\n", (unsigned long long)vs.hash, (unsigned long long)ps.hash);
+            if (s_shaderDump)
+            {
+                DumpShader(vs);
+                DumpShader(ps);
+            }
+#endif
+            VkShaderModule vsModule = VertexModule(vs, (key.pad & kPipelineRectangles) != 0, (key.pad & kPipelineOtherWords) != 0,
+                ((key.pad >> kPipelineMotionShift) & kPipelineVariantSkeletalVelocity) != 0);
             if (!vsModule)
                 return VK_NULL_HANDLE;
             VkPipelineShaderStageCreateInfo stages[2]{};
@@ -2962,9 +5844,15 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                     outputs |= 1u << i;
             uint32_t psRegs = std::min(16u, ps.info.registerCount);
             uint32_t inputs = vs.info.interpolatorMask & ((1u << psRegs) - 1);
-            uint32_t pcssSlot = ((key.pad >> 5) & 3) == uint32_t(settings::ShadowFilteringMode::PcssExperimental)
-                ? key.pad & 31 : 32;
-            VkShaderModule psModule = PixelVariant(ps, outputs, inputs, (key.raster >> 5) & 1, pcssSlot);
+#ifdef __ANDROID__
+            // (NFSMW_BLOOM_HALF: bit kSlotBits of the bloom mask, the slots read through H.)
+            VkShaderModule psModule = PixelVariant(ps, outputs, inputs, (key.raster >> 5) & 1, gpu::sharp_ui::Mode(key.pad & 3), (key.pad >> 2) & 3,
+                ((key.pad >> 8) & ((1u << gpu::bloom::kSlotBits) - 1)) | (((key.pad >> 13) & 1u) << gpu::bloom::kSlotBits), (key.pad >> 4) & 1,
+                (key.pad >> kPipelineMotionShift) & 0xFF);
+#else
+            VkShaderModule psModule = PixelVariant(ps, outputs, inputs, (key.raster >> 5) & 1, gpu::sharp_ui::Mode(key.pad & 3), (key.pad >> 2) & 3,
+                (key.pad >> 8) & ((1u << gpu::bloom::kSlotBits) - 1), (key.pad >> 4) & 1, (key.pad >> kPipelineMotionShift) & 0xFF);
+#endif
             if (!psModule)
                 return VK_NULL_HANDLE;
             stages[1] = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -2987,7 +5875,8 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             rs.lineWidth = 1.0f;
 
             VkPipelineMultisampleStateCreateInfo ms{ VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO };
-            ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+            // (NFSMW_CUBE_AA=msaa: a draw into the cube's 4-sample images.)
+            ms.rasterizationSamples = (key.pad >> 5) & 1 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
 
             VkPipelineDepthStencilStateCreateInfo dss{ VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO };
             if (key.depthFormat != 0)
@@ -3071,8 +5960,11 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             VkResult r = vkCreateGraphicsPipelines(s_dev, s_pipelineCache, 1, &gpci, nullptr, &pipeline);
             if (r != VK_SUCCESS)
             {
-                fprintf(stderr, "[renderer] pipeline vs %016llx ps %016llx failed: %d\n",
-                    (unsigned long long)key.vs, (unsigned long long)key.ps, int(r));
+                fprintf(stderr, "[renderer] pipeline vs %016llx ps %016llx failed: %d (%s)\n",
+                    (unsigned long long)key.vs, (unsigned long long)key.ps, int(r), PipelineStateText(key).c_str());
+                static std::atomic<int> s_reasons{ 0 };
+                if (s_reasons.fetch_add(1) < 4)
+                    LogDriverMessages("[renderer]   ");
                 pipeline = VK_NULL_HANDLE;
             }
             return pipeline;
@@ -3084,13 +5976,16 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         // traffic car streaming in mid-race froze it for 2 s. The command
         // processor waits briefly (NFSMW_PIPELINE_WAIT_US a frame, default
         // 3000: disk cache hits make it), then skips the draw until it is
-        // ready, as Xenia does. For 2 s after a loading screen (a frame of
-        // under 64 draws) it waits in full, so scene setup, including
-        // anything the game renders once, is drawn exactly.
+        // ready, as Xenia does. For 2 s after a loading screen it waits in
+        // full, so scene setup, including anything the game renders once, is
+        // drawn exactly: gpu/pipeline_wait.h has the rule
+        // (NFSMW_LOADING_DRAWS=64: as before v0.2.9, tests).
         // NFSMW_PIPELINE_THREADS=<n> (default: a third of the cores, at most
         // 4; 0 compiles on the command processor). Settings > Advanced >
         // Asynchronous Shaders off (NFSMW_ASYNC_PIPELINES=0): always wait.
         // NFSMW_PIPELINE_LOG=1 logs each pipeline's timing.
+        // NFSMW_PIPELINE_DELAY_MS=<n>: each takes that much longer (tests: a
+        // slow driver's waits, and their note, on a fast device).
         struct PendingPipeline
         {
             std::mutex mutex;
@@ -3103,20 +5998,26 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             bool outlasted = false;  // outlasted a frame's wait budget: a real compile, not worth waiting for again
         };
         std::unordered_map<PipelineKey, std::shared_ptr<PendingPipeline>, PipelineKeyHash> s_pendingPipelines;
-        const uint32_t s_pipelineThreads = [] {
+        uint32_t s_pipelineThreads = [] {  // (0 on PowerVR, set before the first pipeline)
             if (const char* v = std::getenv("NFSMW_PIPELINE_THREADS"))
                 return uint32_t(std::atoi(v));
             return std::clamp(std::thread::hardware_concurrency() / 3, 1u, 4u);
         }();
-        const int64_t s_pipelineWaitUs = [] { const char* v = std::getenv("NFSMW_PIPELINE_WAIT_US"); return v ? int64_t(std::atoll(v)) : 3000; }();
+        gpu::pipeline_wait::Rule s_pipelineWait{
+            [] { const char* v = std::getenv("NFSMW_PIPELINE_WAIT_US"); return v ? int64_t(std::atoll(v)) : gpu::pipeline_wait::kFrameUs; }(),
+            [] { const char* v = std::getenv("NFSMW_LOADING_DRAWS"); return v ? uint64_t(std::atoll(v)) : gpu::pipeline_wait::kLoadingDraws; }() };
         const bool s_logPipelines = std::getenv("NFSMW_PIPELINE_LOG") != nullptr;
-        uint64_t s_frame = 0, s_drawsAtSwap = 0, s_waitPipelinesUntil = 120;  // boot: wait in full
+        const int s_pipelineDelayMs = [] { const char* v = std::getenv("NFSMW_PIPELINE_DELAY_MS"); return v ? std::atoi(v) : 0; }();
+        uint64_t s_drawsAtSwap = 0, s_waitPipelinesUntil = 120;  // boot, and after a Motion Blur mode change: wait in full
+        const uint32_t s_shadowExp = [] { const char* v = std::getenv("NFSMW_SHADOW_EXP"); return v ? uint32_t(std::atoi(v)) : 0u; }();
+        const bool s_shadowExpAlt = [] { const char* v = std::getenv("NFSMW_SHADOW_EXP_ALT"); return v && v[0] == '1'; }();
+        bool ShadowExpOn(uint32_t bit) { return (s_shadowExp & bit) && (!s_shadowExpAlt || s_frame / 120 % 2 == 1); }
         uint32_t s_pipelineSkips = 0;         // draws skipped this frame, their pipeline not ready
-        int64_t s_pipelineWaitLeftUs = 0;     // this frame's wait budget left
 
         std::mutex s_compileMutex;
         std::condition_variable s_compileCv;
         std::deque<std::function<void()>> s_compileQueue;
+        std::deque<std::function<void()>> s_compileLater;  // what no picture waits for: after everything in s_compileQueue
         uint32_t s_compileActive = 0;         // jobs running (under s_compileMutex)
         bool s_compileStopping = false;
 
@@ -3129,11 +6030,12 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 std::function<void()> job;
                 {
                     std::unique_lock lock(s_compileMutex);
-                    s_compileCv.wait(lock, [] { return s_compileStopping || !s_compileQueue.empty(); });
+                    s_compileCv.wait(lock, [] { return s_compileStopping || !s_compileQueue.empty() || !s_compileLater.empty(); });
                     if (s_compileStopping)
                         return;
-                    job = std::move(s_compileQueue.front());
-                    s_compileQueue.pop_front();
+                    auto& queue = s_compileQueue.empty() ? s_compileLater : s_compileQueue;
+                    job = std::move(queue.front());
+                    queue.pop_front();
                     s_compileActive++;
                 }
                 job();
@@ -3145,9 +6047,54 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             }
         }
 
+        // Runs `job` on a compile thread (s_pipelineThreads isn't 0); `later`:
+        // after all that pictures wait for.
+        void CompileInBackground(std::function<void()> job, bool later)
+        {
+            static std::once_flag started;
+            std::call_once(started, [] {
+                for (uint32_t i = 0; i < s_pipelineThreads; i++)
+                    std::thread(CompileWorker).detach();
+            });
+            {
+                std::lock_guard lock(s_compileMutex);
+                (later ? s_compileLater : s_compileQueue).push_back(std::move(job));
+            }
+            s_compileCv.notify_all();
+        }
+
+        // The note while the picture stands still for pipelines
+        // (gpu/pipeline_wait.h: Note), a toast: the presenter draws it over
+        // the last picture, which it shows again meanwhile.
+        constexpr const char* kPreparingNote = "Preparing graphics for the first time. This can take a few seconds.";
+        const char* PreparingText()
+        {
+#ifdef __ANDROID__
+            if (!KeepPipelines())
+                return "Preparing graphics. This can take a few seconds.";  // at every start
+#endif
+            return kPreparingNote;
+        }
+        gpu::pipeline_wait::Note s_preparingNote;
+        int64_t s_fullWaitUs = 0;             // this frame's waits in full
+
+        void PreparingNote(int64_t waitedUs)
+        {
+            const bool up = s_preparingNote.Up();
+            if (!s_preparingNote.Waiting(waitedUs, SteadyNs() / 1000))
+                return;
+            if (!up)
+                fprintf(stderr, "[pipelines] frame %llu has waited %.1f s for its pipelines: note \"%s\"\n", (unsigned long long)s_frame,
+                    double(waitedUs) / 1e6, PreparingText());
+            ui::Toast(PreparingText(), double(gpu::pipeline_wait::kNoteKeepUs) / 1e6);
+        }
+
         // The pipeline for `key`; VK_NULL_HANDLE with `pending` set while a
-        // worker still compiles it (the caller skips the draw).
-        VkPipeline GetPipeline(const PipelineKey& key, VkPipelineLayout layout, bool& pending)
+        // worker still compiles it (the caller skips the draw). `waitInFull` waits for
+        // the compile in full instead of the shared async budget: draws that make up
+        // the picture (the motion vector variants, the combine and the full-screen
+        // passes) are never skipped while their pipeline compiles.
+        VkPipeline GetPipeline(const PipelineKey& key, VkPipelineLayout layout, bool& pending, bool waitInFull = false)
         {
             pending = false;
             static PipelineKey lastKey{};
@@ -3174,6 +6121,8 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 Shader* ps = s_shaders[key.ps].get();
                 auto build = [job, key, layout, vs, ps] {
                     auto start = std::chrono::steady_clock::now();
+                    if (s_pipelineDelayMs > 0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(s_pipelineDelayMs));
                     VkPipeline pipeline = BuildPipeline(key, layout, *vs, *ps);
                     // Progress for the hang watchdog: a cold cache's compiles
                     // can hold a frame for 20 s on a slow driver (Windows).
@@ -3189,20 +6138,20 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 if (s_pipelineThreads == 0)
                 {
                     HitchTimer hitchTimer(s_hitch.pipelineMs);
+#ifdef __ANDROID__
+                    // The picture stands still for these too (PowerVR: every
+                    // pipeline), so the note counts them.
+                    const int64_t from = SteadyNs() / 1000 - s_fullWaitUs;
                     build();
+                    s_fullWaitUs = SteadyNs() / 1000 - from;
+                    PreparingNote(s_fullWaitUs);
+#else
+                    build();
+#endif
                 }
                 else
                 {
-                    static std::once_flag started;
-                    std::call_once(started, [] {
-                        for (uint32_t i = 0; i < s_pipelineThreads; i++)
-                            std::thread(CompileWorker).detach();
-                    });
-                    {
-                        std::lock_guard lock(s_compileMutex);
-                        s_compileQueue.push_back(std::move(build));
-                    }
-                    s_compileCv.notify_all();
+                    CompileInBackground(std::move(build), false);
                 }
             }
             {
@@ -3212,18 +6161,22 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 // Waits share one budget a frame (cache hits make it); once it
                 // is spent, draws just check. A per-draw wait made a pipeline
                 // used by 13 draws cost 47 ms a frame while it compiled.
-                if (!settings::GetBool(settings::Id::AsyncShaders) || s_frame < s_waitPipelinesUntil)
-                    job->cv.wait(lock, [&] { return job->done; });
+                const int64_t budget = settings::GetBool(settings::Id::AsyncShaders) ? s_pipelineWait.BudgetUs(s_frame, job->outlasted) : -1;
+                const bool forceFullWait = !settings::GetBool(settings::Id::AsyncShaders) || s_frame < s_waitPipelinesUntil || waitInFull;
+                if (budget < 0 || forceFullWait)
+                {
+                    const int64_t from = SteadyNs() / 1000 - s_fullWaitUs;
+                    while (!job->cv.wait_for(lock, std::chrono::milliseconds(250), [&] { return job->done; }))
+                        PreparingNote(SteadyNs() / 1000 - from);
+                    s_fullWaitUs = SteadyNs() / 1000 - from;
+                    PreparingNote(s_fullWaitUs);
+                }
                 else
                 {
-                    // The budget catches compiles that finish within a few
-                    // milliseconds (cache hits); one that outlasted it once is
-                    // only checked afterwards, not waited for every frame
-                    // (that cost 3 ms a frame for as long as it compiled).
                     auto start = std::chrono::steady_clock::now();
-                    int64_t budget = job->outlasted ? 0 : std::max<int64_t>(s_pipelineWaitLeftUs, 0);
                     bool ready = job->cv.wait_for(lock, std::chrono::microseconds(budget), [&] { return job->done; });
-                    s_pipelineWaitLeftUs -= std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count();
+                    s_pipelineWait.Waited(
+                        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
                     if (!ready && budget > 0)
                         job->outlasted = true;
                     if (!ready)
@@ -3235,10 +6188,10 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 }
             }
             if (s_logPipelines)
-                fprintf(stderr, "[pipeline] vs %016llx ps %016llx: %.1f ms to compile, ready %.1f ms and %llu frames after the first draw\n",
+                fprintf(stderr, "[pipeline] vs %016llx ps %016llx: %.1f ms to compile, ready %.1f ms and %llu frames after the first draw (%s)\n",
                     (unsigned long long)key.vs, (unsigned long long)key.ps, job->createMs,
                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - job->queued).count(),
-                    (unsigned long long)(s_frame - job->queuedFrame));
+                    (unsigned long long)(s_frame - job->queuedFrame), PipelineStateText(key).c_str());
             s_stats.pipelines++;
             s_pipelines[key] = job->pipeline;
             s_pendingPipelines.erase(key);
@@ -3375,6 +6328,67 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
                 return high ? (w >> 16) : (w & 0xFFFF);
             }
         };
+
+        // A front-end draw (the menus, the HUD, the loading screens): the
+        // front-end matrix in c0..c3 as the hook left it (x scale, no
+        // rotation, no projection), ePolys at vertex fetch constant 95, and a
+        // vertex shader that reads both (not just inherits them from the HUD
+        // drawn before it: the mirror's picture, a movie quad, a
+        // post-process pass). The edge-bar rules' test, at every screen
+        // shape: the hook keeps the scales at 16:9 too.
+        bool IsFrontEndDraw()
+        {
+            const float feX = game::FrontEndScaleX();
+            if (!(feX > 0.0f))
+                return false;
+            float c[16];
+            memcpy(c, &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X], sizeof(c));
+            const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 95 * 2];
+            if (!(std::fabs(c[0] - feX) <= feX * 1e-5f && c[1] == 0.0f && c[2] == 0.0f && c[12] == 0.0f && c[13] == 0.0f &&
+                    c[14] == 0.0f && c[15] == 1.0f && (vf[0] & 3) == 3))
+                return false;
+            const auto& vi = s_vs->info;
+            return ((vi.vertexFetchConstants[95 / 32] >> (95 % 32)) & 1) && (vi.constRelative || (vi.constUsed[0] & 0xFull) == 0xFull);
+        }
+
+        // Settings > Graphics > Sharper UI (gpu/sharp_ui.h), as this draw
+        // applies it. NFSMW_SHARP_UI_AB=1 (a diagnostic): whatever the
+        // setting, on and off by turns every 4 images (the image this frame
+        // will submit, video::SubmittedImages() + 1: on when bit 2 is set),
+        // so captures a few frames apart pair off and on in one session;
+        // the presenter names each capture's image and state. (Blocks, not
+        // single frames: a capture's read-back holds the next present, so
+        // consecutive captures land 2 images apart.)
+        bool SharpUiOn()
+        {
+            static const bool ab = [] { const char* v = std::getenv("NFSMW_SHARP_UI_AB"); return v && v[0] == '1'; }();
+            if (!ab)
+                return settings::GetBool(settings::Id::SharpUi);
+            return (((video::SubmittedImages() + 1) >> 2) & 1) != 0;
+        }
+
+        // Movie Upscaling's Sharper at a scaled Internal Resolution
+        // (gpu/sharp_ui.h, video/upscale.h): the XMV player's picture is a
+        // clip-space quad (no viewport transform: PA_CL_VTE_CNTL's scale and
+        // offset enables clear) drawn into the scaled target, its 1280x720
+        // (or 1024x576) planes magnified by bilinear filtering; drawn while a
+        // movie plays, it takes sharpTex2D like a front-end draw. (At 1x the
+        // frame reaches the presenter at 1x and its EASU pass does it.)
+        // NFSMW_SHARP_UI_AB=1 turns it on and off with Sharper UI.
+        bool IsMovieDraw()
+        {
+            const int64_t last = game::LastMovieFrameNs();
+            const int64_t now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+            return last > 0 && now >= last && now - last <= 250'000'000 && (Reg<reg::PA_CL_VTE_CNTL>().value & 0x3F) == 0;
+        }
+
+        bool SharpMovieOn()
+        {
+            static const bool ab = [] { const char* v = std::getenv("NFSMW_SHARP_UI_AB"); return v && v[0] == '1'; }();
+            if (!ab)
+                return settings::GetInt(settings::Id::MovieUpscaling) == int32_t(settings::MovieUpscalingMode::Sharper);
+            return (((video::SubmittedImages() + 1) >> 2) & 1) != 0;
+        }
 
         // NFSMW_LOG_COVERS=1 (gpu/covers.h, game/cover_callers.h): the
         // current draw's quads, if it is a front-end draw (the front-end
@@ -3532,6 +6546,98 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             }
         }
 
+        // NFSMW_SHARP_UI_RECTS=1 (a diagnostic, for Sharper UI's checks): the
+        // host pixels each front-end draw Sharper UI applies to covers (the
+        // bounding box of its vertices, after every rule, in its scissor),
+        // whether or not it is on in that frame, with the largest 2D texture
+        // it samples (":WxH", then "c" when every texture it samples is a
+        // k_8_8_8_8 one of 64x64 or less whose texels are all the same, such
+        // as the game's 32x32 white fill: no filter can change what it
+        // draws); one line per image whose set of boxes differs from
+        // the image before ("from image N"), 20000 lines at most. Outside
+        // them a picture must be the same either way.
+        void NoteSharpRect(uint32_t count, const IndexSource& src, const float posScale[4], const VkRect2D& scissor, float hostW, float hostH)
+        {
+            static const bool on = [] { const char* v = std::getenv("NFSMW_SHARP_UI_RECTS"); return v && v[0] == '1'; }();
+            if (!on || count == 0 || count > 65536)
+                return;
+            static uint64_t image = ~0ull;
+            static std::vector<std::array<int32_t, 7>> current, last;
+            static uint32_t lines = 0;
+            const uint64_t now = video::SubmittedImages() + 1;
+            if (now != image)
+            {
+                std::sort(current.begin(), current.end());
+                current.erase(std::unique(current.begin(), current.end()), current.end());
+                if (image != ~0ull && current != last && lines < 20000)
+                {
+                    lines++;
+                    std::string text;
+                    for (const auto& r : current)
+                        text += std::format(" [{},{})x[{},{}):{}x{}{}", r[0], r[2], r[1], r[3], r[4], r[5], r[6] ? "c" : "");
+                    fprintf(stderr, "[sharp-ui-rects] from image %llu:%s\n", (unsigned long long)image, text.c_str());
+                    last = current;
+                }
+                current.clear();
+                image = now;
+            }
+            float c[8];
+            memcpy(c, &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X], sizeof(c));
+            const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 95 * 2];
+            const uint32_t base = vf[0] & 0x1FFFFFFC, endian = vf[1] & 3;
+            const uint32_t words = (vf[1] >> 2) & 0xFFFFFF, first = s_regs[XE_GPU_REG_VGT_INDX_OFFSET];
+            float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f;
+            for (uint32_t i = 0; i < count; i++)
+            {
+                const uint32_t v = src.Get(i) + first;
+                if ((v + 1) * 8 > words)
+                    return;
+                float p[3];
+                for (uint32_t j = 0; j < 3; j++)
+                {
+                    const uint32_t b = GpuSwap(LoadPhysical(base + (v * 8 + j) * 4), endian);
+                    memcpy(&p[j], &b, 4);
+                }
+                const float x = p[0] * c[0] + p[1] * c[1] + p[2] * c[2] + c[3];
+                const float y = p[0] * c[4] + p[1] * c[5] + p[2] * c[6] + c[7];
+                x0 = std::min(x0, x);
+                x1 = std::max(x1, x);
+                y0 = std::min(y0, y);
+                y1 = std::max(y1, y);
+            }
+            const gpu::bars::Rect host = gpu::bars::ClipToHost(x0, x1, y0, y1, posScale, hostW, hostH);
+            const gpu::covers::Rect r = gpu::covers::Intersect({ host.x0, host.y0, host.x1, host.y1 },
+                { scissor.offset.x, scissor.offset.y, scissor.offset.x + int32_t(scissor.extent.width), scissor.offset.y + int32_t(scissor.extent.height) });
+            int32_t texW = 0, texH = 0;
+            bool constant = true;
+            for (uint32_t n = 0; n < 32; n++)
+                if ((s_ps->info.texture2DMask >> n) & 1)
+                {
+                    xenos::xe_gpu_texture_fetch_t t;
+                    memcpy(&t, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6], sizeof(t));
+                    const int32_t tw = int32_t(t.size_2d.width) + 1, th = int32_t(t.size_2d.height) + 1;
+                    if (tw * th > texW * texH)
+                    {
+                        texW = tw;
+                        texH = th;
+                    }
+                    if (!constant)
+                        continue;
+                    const uint32_t tBase = (uint32_t(t.base_address) << 12) & 0x1FFFFFFFu, tPitch = uint32_t(t.pitch) << 5;
+                    if (uint32_t(t.format) != 6 || tw > 64 || th > 64 || !tPitch)
+                    {
+                        constant = false;
+                        continue;
+                    }
+                    const uint32_t first = LoadPhysical(tBase + gpu::bars::TexelOffset32(0, 0, tPitch, t.tiled));
+                    for (int32_t y = 0; y < th && constant; y++)
+                        for (int32_t x = 0; x < tw && constant; x++)
+                            constant = LoadPhysical(tBase + gpu::bars::TexelOffset32(uint32_t(x), uint32_t(y), tPitch, t.tiled)) == first;
+                }
+            if (r.x1 > r.x0 && r.y1 > r.y0)
+                current.push_back({ r.x0, r.y0, r.x1, r.y1, texW, texH, constant ? 1 : 0 });
+        }
+
         // Get() for a whole draw, written straight into the ring: `out16`
         // keeps 16-bit indices (the pipeline's restart index is then 0xFFFF,
         // so only when restart is off or the guest's reset index is 0xFFFF);
@@ -3581,6 +6687,140 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             }
         }
 
+        // Vertices and index lists that don't change, kept behind the ring's
+        // slots (gpu/still_store.h; NFSMW_STILL): made with the ring.
+        struct StillWatch
+        {
+            static uint64_t Current() { return writewatch::Current(); }
+            static void Watch(uint32_t base, uint32_t size) { writewatch::Watch(base, size); }
+            static bool WrittenSince(uint32_t base, uint32_t size, uint64_t sequence) { return writewatch::HostPagesWrittenSince(base, size, sequence); }
+        };
+        using StillStore = gpu::still::Store<StillWatch>;
+        std::unique_ptr<StillStore> s_still;
+        constexpr VkDeviceSize kNotStill = ~VkDeviceSize(0);
+        // NFSMW_STILL_VERIFY=1: every copy is made in ordinary memory too, and
+        // compared, whenever a draw uses it, with what guest memory gives now.
+        struct StillCheck
+        {
+            std::vector<uint8_t> copies, now;
+            uint64_t compared = 0, raced = 0, differ = 0;
+        } s_stillCheck;
+
+        void StillCompare(const char* what, const StillStore::Entry& e, uint32_t base, uint32_t bytes, const uint8_t* now, uint32_t size, bool wide)
+        {
+            s_stillCheck.compared++;
+            if (e.wide == wide && memcmp(s_stillCheck.copies.data() + e.place, now, size) == 0)
+                return;
+            if (writewatch::WrittenSince(base, bytes, e.since))
+                s_stillCheck.raced++;  // written since the question: the next draw sees it
+            else if (s_stillCheck.differ++ < 10)
+                fprintf(stderr, "[still] NFSMW_STILL_VERIFY: frame %llu: the kept copy of the %s at %08X, %u bytes, isn't what guest memory holds\n",
+                    (unsigned long long)s_frame, what, base, bytes);
+        }
+
+        // Guest memory holds what the GPU is to read there: no resolve of the
+        // GPU's went there that the CPU's copy lacks.
+        bool CpuHolds(uint32_t base, uint32_t size)
+        {
+            return !writewatch::GpuWritePending(base, size) && !writewatch::AnyGpuOwned(base, size);
+        }
+
+        // Where in the ring's buffer the range's copy is kept (made now, if
+        // the range has proved still), or kNotStill: copied for this draw.
+        VkDeviceSize StillVertices(uint32_t base, uint32_t size)
+        {
+            const StillStore::Found f = s_still->Ask(gpu::still::Vertices(base, size), base, size);
+            const bool check = !s_stillCheck.copies.empty();
+            if (f.kept)
+            {
+                if (check)
+                    StillCompare("vertices", *f.entry, base, size, s_sharedHost + base, size, false);
+                return kRingSize + f.entry->place;
+            }
+            if (!f.entry || !CpuHolds(base, size))
+                return kNotStill;
+            const uint32_t place = s_still->Keep(f.entry, size);
+            if (place == gpu::still::kNowhere)
+                return kNotStill;
+            const uint8_t* from = s_sharedHost + base;
+            if (check)
+                from = static_cast<const uint8_t*>(memcpy(s_stillCheck.copies.data() + place, from, size));
+            memcpy(s_ringHost + kRingSize + place, from, size);
+            return kRingSize + place;
+        }
+
+        // The same for a draw's index list, converted (ConvertIndices), with
+        // `indices16` as the draw decides it. With `restart` the reset index
+        // must be 0xFFFF.
+        VkDeviceSize StillIndexList(const IndexSource& src, uint32_t count, bool restart, bool& indices16)
+        {
+            const uint32_t base = src.base & (src.is32 ? 0x1FFFFFFC : 0x1FFFFFFE), bytes = count * (src.is32 ? 4 : 2);
+            const StillStore::Found f = s_still->Ask(gpu::still::Indices(base, count, src.is32, src.endian, restart), base, bytes);
+            const bool check = !s_stillCheck.copies.empty();
+            if (!f.kept && (!f.entry || !CpuHolds(base, bytes)))
+                return kNotStill;
+            bool wide;
+            if (f.kept && !check)
+                wide = f.entry->wide;
+            else
+            {
+                wide = src.is32 || (!restart && gpu::indexscan::HasU16(reinterpret_cast<const uint16_t*>(s_sharedHost + base), count, 0xFFFF));
+                const uint32_t size = count * (wide ? 4 : 2);
+                if (check)
+                {
+                    s_stillCheck.now.resize(size);
+                    ConvertIndices(s_stillCheck.now.data(), src, count, !wide, restart, 0xFFFF);
+                }
+                if (f.kept)
+                {
+                    StillCompare("indices", *f.entry, base, bytes, s_stillCheck.now.data(), size, wide);
+                    wide = f.entry->wide;
+                }
+                else
+                {
+                    const uint32_t place = s_still->Keep(f.entry, size, wide);
+                    if (place == gpu::still::kNowhere)
+                        return kNotStill;
+                    if (check)
+                        memcpy(s_ringHost + kRingSize + place, memcpy(s_stillCheck.copies.data() + place, s_stillCheck.now.data(), size), size);
+                    else
+                        ConvertIndices(s_ringHost + kRingSize + place, src, count, !wide, restart, 0xFFFF);
+                }
+            }
+            indices16 = !wide;
+            return kRingSize + f.entry->place;
+        }
+
+        void StillOnSwap(uint64_t frame)
+        {
+            uint64_t completed;
+            {
+                std::lock_guard lock(s_submitMutex);
+                completed = s_completedSubmission;
+            }
+            s_still->EndFrame(uint32_t(frame), s_submissionCounter, completed);
+            // NFSMW_STILL_LOG=1: what it does, per frame, every 120.
+            static const bool log = std::getenv("NFSMW_STILL_LOG") != nullptr;
+            if ((!log && s_stillCheck.copies.empty()) || frame % 120)
+                return;
+            static gpu::still::Counts last;
+            const gpu::still::Counts& n = s_still->GetCounts();
+            auto per = [](uint64_t now, uint64_t before) { return double(now - before) / 120; };
+            const std::vector<uint32_t> states = s_still->States();
+            fprintf(stderr, "[still] per frame: %.0f of %.0f ranges and lists kept (%.0f KB not read again), %.2f copied to keep (%.1f KB), %.2f written since, "
+                "%.2f without room, %.2f without a place | %.2f watched in %.2f runs | segments given up so far %llu | entries (asked for, KB): ",
+                per(n.kept, last.kept), per(n.asked, last.asked), per(n.keptBytes, last.keptBytes) / 1024, per(n.copied, last.copied),
+                per(n.copiedBytes, last.copiedBytes) / 1024, per(n.changed, last.changed), per(n.full, last.full), per(n.crowded, last.crowded),
+                per(n.watched, last.watched), per(n.runs, last.runs), (unsigned long long)n.givenUp);
+            static const char* const kStates[6] = { "none", "seen", "queued", "watched", "kept", "restless" };
+            for (size_t i = 0; i < 6; i++)
+                fprintf(stderr, "%s%u %s (%.0f, %.0f)", i ? ", " : "", states[i], kStates[i], per(n.passed[i], last.passed[i]), per(n.passedBytes[i], last.passedBytes[i]) / 1024);
+            if (!s_stillCheck.copies.empty())
+                fprintf(stderr, " | NFSMW_STILL_VERIFY: %llu compared, %llu differ, %llu written meanwhile (all so far)", (unsigned long long)s_stillCheck.compared,
+                    (unsigned long long)s_stillCheck.differ, (unsigned long long)s_stillCheck.raced);
+            fprintf(stderr, "\n");
+            last = n;
+        }
 
         // ---------------------------------------------------------------
         // Textures: 2D, cube and 3D, with the guest's mip levels (2D, cube).
@@ -3595,6 +6835,58 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             uint32_t block;     // block width/height in texels
             uint32_t convert;   // 0 copy; 1 565, 2 1555, 3 4444 -> RGBA8; 4 24_8 -> R32F
         };
+
+#ifdef __ANDROID__
+        // Android: convert 5 BC1, 6 BC2, 7 BC3 -> RGBA8, 8 BC5 -> RG8, the
+        // kConvert of a BC format the device can't sample (Mali and most
+        // phone GPUs have no textureCompressionBC): the untile decodes its
+        // blocks (gpu/bc_decode_glsl.h). 0: sampled as BC, copied as is.
+        constexpr uint32_t kConvertBc1 = 5, kConvertBc2 = 6, kConvertBc3 = 7, kConvertBc5 = 8;
+        bool IsBcDecode(uint32_t convert) { return convert >= kConvertBc1 && convert <= kConvertBc5; }
+        // NFSMW_BC_DECODE=1 decodes even where the device has BC (to test
+        // the decode on a GPU that has it), 0 never (the BC image then fails).
+        const int s_bcDecodeEnv = [] { const char* v = std::getenv("NFSMW_BC_DECODE"); return v ? (v[0] == '1' ? 1 : 0) : -1; }();
+        // The untile shader had no place for the decode (CreateUntilePipeline).
+        bool s_bcSpliceMissing = false;
+        // The device samples `format` (with linear filtering) from an
+        // optimal-tiling image: once a format, logged the first time.
+        bool BcSampled(VkFormat format)
+        {
+            static std::unordered_map<VkFormat, bool> s_known;
+            auto [it, fresh] = s_known.try_emplace(format, false);
+            if (fresh)
+            {
+                VkFormatProperties fp{};
+                vkGetPhysicalDeviceFormatProperties(s_vk->physical, format, &fp);
+                constexpr VkFormatFeatureFlags need = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+                    VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+                it->second = (fp.optimalTilingFeatures & need) == need;
+                if (!it->second)
+                    fprintf(stderr, "[renderer] BC format %d can't be sampled on this GPU (features 0x%x): decoded to %s as it's untiled\n",
+                        int(format), unsigned(fp.optimalTilingFeatures), format == VK_FORMAT_BC5_UNORM_BLOCK ? "RG8" : "RGBA8");
+            }
+            return it->second;
+        }
+
+        // fi for a BC format becomes the decoded one where the device
+        // can't sample it (block and guest bytes per block unchanged: the
+        // untile still walks the guest's 4x4 blocks).
+        void BcDecode(TextureFormatInfo& fi)
+        {
+            uint32_t convert = fi.vk == VK_FORMAT_BC1_RGBA_UNORM_BLOCK ? kConvertBc1
+                : fi.vk == VK_FORMAT_BC2_UNORM_BLOCK ? kConvertBc2
+                : fi.vk == VK_FORMAT_BC3_UNORM_BLOCK ? kConvertBc3
+                : fi.vk == VK_FORMAT_BC5_UNORM_BLOCK ? kConvertBc5 : 0;
+            if (!convert || s_bcSpliceMissing || s_bcDecodeEnv == 0 || (s_bcDecodeEnv != 1 && BcSampled(fi.vk)))
+                return;
+            fi.vk = convert == kConvertBc5 ? VK_FORMAT_R8G8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+            fi.convert = convert;
+        }
+
+        // Staging for a decoded BC texture (its rows are texel rows: 4 a
+        // block row): words a texel row, and texel rows.
+        uint32_t BcRowWords(uint32_t convert, uint32_t blocksWide) { return convert == kConvertBc5 ? blocksWide * 2 : blocksWide * 4; }
+#endif
 
         bool GetTextureFormat(uint32_t f, TextureFormatInfo& out)
         {
@@ -3627,9 +6919,9 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
 
         // Stored as resolves write it: one 32-bit word a texel, unconverted
         // (the formats a scaled texture can have).
-        bool ScaledFormat(const TextureFormatInfo& fi)
+        bool ScaledFormat(const TextureFormatInfo& fi, bool shadowMap)
         {
-            return fi.bpbLog2 == 2 && fi.convert == 0 && fi.block == 1;
+            return fi.bpbLog2 == 2 && (fi.convert == 0 || (shadowMap && fi.convert == 4)) && fi.block == 1;
         }
 
         uint32_t Tiled2D(uint32_t x, uint32_t y, uint32_t pitchAligned, uint32_t bppLog2)
@@ -3744,9 +7036,9 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
         // pool (default 512). Scaled textures are stored into straight from
         // the pool through an R32_UINT view; NFSMW_SCALED_DIRECT=0 (or a
         // device that can't) loads them through a scratch buffer and a copy.
-        // Scaled resolves write the pool coalesced (see the resolve shader;
-        // not on Apple GPUs); NFSMW_SCALED_COALESCE=0 has each thread store
-        // its own samples, =1 coalesces on any GPU.
+        // Scaled resolves write the pool coalesced (see the resolve shader)
+        // where that's faster (ScaledCoalesce); NFSMW_SCALED_COALESCE=0 has
+        // each thread store its own samples, =1 coalesces on any GPU.
         constexpr uint32_t kGuestPages = uint32_t(kSharedSize >> 12);
         struct ScaledMemory
         {
@@ -3831,6 +7123,7 @@ float shadowPcssSample(sampler2D shadowMap, vec2 uv, float receiverDepth, int gr
             dirty.erase(std::unique(dirty.begin(), dirty.end()), dirty.end());
             EndPass();
             Begin();
+            StepBegin(gpu::markers::Kind::Copy, "scaled resolve memory: %zu page-table entries updated", dirty.size());
             for (size_t i = 0; i < dirty.size();)
             {
                 size_t j = i + 1;
@@ -4046,6 +7339,7 @@ void main()
             uint32_t levels = 1;
             uint32_t mipStart = 0, mipSize = 0;  // the mip levels' guest memory (size 0: none)
             bool scaled = false;  // host resolution, from the scaled resolve memory
+            bool shadowMap = false;
             uint32_t guestWidth = 0, guestHeight = 0;  // scaled: its guest size (width, height are the host's)
             uint64_t scaledSig = 0;  // scaled: ScaledSignature
             VkImageView storeView = VK_NULL_HANDLE;  // scaled: R32_UINT, stored into by the untile (if the device can)
@@ -4053,6 +7347,9 @@ void main()
             // direct cube (NFSMW_DIRECT_CUBE) has one per face.
             VkImageView storeViews[6] = {};
             std::unordered_map<uint32_t, VkImageView> views;  // by swizzle
+            // Sampled from this depth image instead of its own (a deferred
+            // shadow resolve's source; see ShadowLend), while set.
+            std::shared_ptr<PooledDepth> lend;
             // How the untile reads a direct 1x texture (a resolve can store
             // into it the same way, see Resolve); sliceStride: a cube's guest
             // bytes from one face to the next.
@@ -4063,8 +7360,14 @@ void main()
             // frame it was last checked in.
             std::vector<uint64_t> verifyHashes;
             uint64_t verifyFrame = 0;
+            // Sampled instead while set (gpu/texture_override.h).
+            struct OverrideImage* overrideImage = nullptr;
         };
         void LoadScaledTexture(Texture& t, uint32_t base, uint32_t pitchBlocks, uint32_t endian);
+        // Deferred shadow resolves (see ShadowLend): before `t`'s own image is
+        // written (whole: all of it), and when it goes.
+        void LendTextureWrite(Texture& t, bool whole);
+        void LendTextureGone(Texture& t);
         bool ScaledTextureValid(uint32_t base, uint32_t size, uint64_t sig);
         // A scaled texture's surface: its guest format, size, pitch and
         // endianness (with its first byte and guest size, its cache key's
@@ -4134,6 +7437,15 @@ void main()
         // ... and then only there, where no other reader asks (see Resolve);
         // NFSMW_SCALED_HOLD=0: into the pool as well, always.
         const bool s_scaledHold = [] { const char* v = std::getenv("NFSMW_SCALED_HOLD"); return !v || v[0] != '0'; }();
+        // ... and into the cached scaled textures only where that pays
+        // (gpu::HostScaledResolves: a Steam Deck's native rows, not a Steam
+        // Machine's 3x; on Apple GPUs at every scale); NFSMW_SCALED_HOST=0:
+        // never, 1: at every scale.
+        const int s_scaledHostSetting = [] { const char* v = std::getenv("NFSMW_SCALED_HOST"); return v ? std::atoi(v) : -1; }();
+        bool ScaledHostOn(const gpu::RenderScale& s)
+        {
+            return s_scaledHostSetting >= 0 ? s_scaledHostSetting != 0 : gpu::HostScaledResolves(s, kAppleGpu);
+        }
         // NFSMW_FUSE_PARTIAL=1 (default kFewerPasses; 0: only a resolve
         // covering the whole texture stores into it): a resolve into whole 32x32 tiles
         // inside a direct texture (or a cube's face) stores there too, at
@@ -4359,18 +7671,40 @@ void main()
         int s_autoAnisotropy = 16;      // "Auto": set in CreateSharedMemory
 
         // `maxLevel`: the texture's last mip level (0: base only).
-        VkSampler GetSampler(const xenos::xe_gpu_texture_fetch_t& f, uint32_t maxLevel, bool shadowMap)
+        VkSampler GetSampler(const xenos::xe_gpu_texture_fetch_t& f, uint32_t maxLevel)
         {
             // The setting is part of the key: a change makes new samplers,
             // while command buffers in flight keep theirs (never destroyed).
-            (void)shadowMap;
             int anisotropy = settings::GetInt(settings::Id::Anisotropy);
             if (anisotropy == settings::kAnisotropyAuto)
-                anisotropy = s_autoAnisotropy;
+            {
+                anisotropy = gpu::AutoAnisotropy(s_autoAnisotropy, gpu::kAnisotropyMac, gpu::SceneAtMostOneX(s_renderScale));
+                static int logged = -2;
+                if (anisotropy != logged)
+                {
+                    logged = anisotropy;
+                    fprintf(stderr, "[renderer] anisotropic filtering Auto: %dx%s\n", anisotropy,
+                        anisotropy != s_autoAnisotropy ? " (a Mac at 1x Internal Resolution)" : "");
+                }
+            }
+            // Depth (k_24_8, k_24_8_FLOAT: the sun's shadow map) keeps the
+            // game's own anisotropy: filtered along a line, its depths are
+            // averaged across a decal's edge, and the shadow test there
+            // reads a lit outline (#70: AMD GPUs at 16x).
+            if (uint32_t(f.format) == 22 || uint32_t(f.format) == 23)
+                anisotropy = settings::kAnisotropyGame;
             uint64_t key = uint64_t(f.clamp_x) | (uint64_t(f.clamp_y) << 3) | (uint64_t(f.clamp_z) << 6) |
                 (uint64_t(f.mag_filter) << 9) | (uint64_t(f.min_filter) << 11) | (uint64_t(f.border_color) << 13) |
                 (uint64_t(f.mip_filter) << 15) | (uint64_t(f.aniso_filter) << 17) | (uint64_t(f.mip_min_level) << 20) |
                 (uint64_t(maxLevel) << 24) | (uint64_t(uint8_t(anisotropy)) << 32);
+#ifdef __ANDROID__
+            // 32-bit floats (the sun's shadow map among them) that this chip
+            // doesn't filter linearly are read at their nearest texel.
+            const uint32_t guest = uint32_t(f.format);
+            const bool nearest = (guest == 22 || guest == 23 || (guest >= 36 && guest <= 38)) &&
+                !LinearlyFiltered(guest == 37 ? VK_FORMAT_R32G32_SFLOAT : guest == 38 ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R32_SFLOAT);
+            key |= uint64_t(nearest) << 40;
+#endif
             auto& slot = s_samplers[key];
             if (slot)
                 return slot;
@@ -4385,14 +7719,21 @@ void main()
                 }
             };
             VkSamplerCreateInfo sci{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
-            sci.magFilter =             f.mag_filter == xenos::TextureFilter::kPoint ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
-                        sci.minFilter = f.min_filter == xenos::TextureFilter::kPoint ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+            sci.magFilter = f.mag_filter == xenos::TextureFilter::kPoint ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
+            sci.minFilter = f.min_filter == xenos::TextureFilter::kPoint ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
             sci.addressModeU = address(f.clamp_x);
             sci.addressModeV = address(f.clamp_y);
             sci.addressModeW = address(f.clamp_z);
             // Mips as the fetch constant says: point or linear between
             // levels, or the base level only; its level range and bias.
             sci.mipmapMode = f.mip_filter == xenos::TextureFilter::kLinear ? VK_SAMPLER_MIPMAP_MODE_LINEAR : VK_SAMPLER_MIPMAP_MODE_NEAREST;
+#ifdef __ANDROID__
+            if (nearest)
+            {
+                sci.magFilter = sci.minFilter = VK_FILTER_NEAREST;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            }
+#endif
             bool baseOnly = maxLevel == 0 || f.mip_filter == xenos::TextureFilter::kBaseMap;
             sci.minLod = baseOnly ? 0.0f : float(std::min<uint32_t>(f.mip_min_level, maxLevel));
             sci.maxLod = baseOnly ? 0.0f : float(maxLevel);
@@ -4414,11 +7755,182 @@ void main()
             return slot;
         }
 
-        VkImageView TextureView(Texture& t, uint32_t swizzle)
+        // A texture override on the GPU (gpu/texture_override.h):
+        // BC as it came in, or RGBA8 with a full mip chain. Kept
+        // (views too) until the texture pack unloads or another
+        // minimap file takes over (EvictOverrides).
+        struct OverrideImage
         {
+            Image image;
+            VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
+            uint32_t levels = 1, generation = 0;
+            std::unordered_map<uint32_t, VkImageView> views;  // by swizzle
+        };
+        // By texture_override::Image::id (null: the load failed).
+        std::unordered_map<uint64_t, std::unique_ptr<OverrideImage>>
+            s_overrides;
+        uint32_t s_minimapGeneration = 1;
+
+        // Uploads level 0 through the ring in
+        // bands, then blits the mips (RGBA only).
+        OverrideImage* LoadOverride(const texture_override::Image& src)
+        {
+            // Tried only once: a failed load stays
+            // null (EvictOverrides drops it).
+            auto [it, added] = s_overrides.try_emplace(src.id);
+            auto& slot = it->second;
+            if (!added)
+                return slot.get();
+            using F = texture_override::Format;
+            const uint32_t w = src.width, h = src.height;
+            const bool bc = src.format != F::Rgba8;
+            // A row of texels (of 4x4 blocks for
+            // BC), and how many rows make the image.
+            const uint32_t blockBytes = src.format == F::Dxt1 ? 8 : 16;
+            const uint32_t rowBytes = bc ? (w + 3) / 4 * blockBytes : w * 4;
+            const uint32_t rowCount = bc ? (h + 3) / 4 : h, rowTexels = bc ? 4 : 1;
+            src.Decode();  // a DDS file gets decoded on its first draw
+            if (src.texels.size() < size_t(rowBytes) * rowCount)
+                return nullptr;
+            auto ovr = std::make_unique<OverrideImage>();
+            ovr->generation = src.generation;
+            ovr->format = src.format == F::Dxt1 ? VK_FORMAT_BC1_RGBA_UNORM_BLOCK
+                : src.format == F::Dxt3       ? VK_FORMAT_BC2_UNORM_BLOCK
+                : src.format == F::Dxt5       ? VK_FORMAT_BC3_UNORM_BLOCK
+                                              : VK_FORMAT_R8G8B8A8_UNORM;
+            ovr->levels = bc ? 1 : 32 - uint32_t(__builtin_clz(std::max(w, h)));
+            const VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT
+                | VK_IMAGE_USAGE_TRANSFER_DST_BIT
+                | (bc ? 0 : VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+            ovr->image = CreateImage(VK_IMAGE_TYPE_2D, ovr->format, { w, h, 1 }, 1, usage,
+                VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT, 0, ovr->levels, nullptr,
+                nullptr, true);
+            if (!ovr->image.image)
+            {
+                fprintf(stderr, "[mods] Texture override: can't create a %ux%u image\n",
+                    w, h);
+                src.Release();
+                return nullptr;
+            }
+            const uint32_t band = std::max<uint32_t>(1, uint32_t((8u << 20) / rowBytes));
+            bool first = true;
+            for (uint32_t r = 0; r < rowCount; r += band)
+            {
+                const uint32_t rows = std::min(band, rowCount - r), y = r * rowTexels;
+                VkDeviceSize staging = RingAllocate(VkDeviceSize(rowBytes) * rows);
+                if (staging == ~VkDeviceSize(0))
+                {
+                    fprintf(stderr,
+                        "[mods] Texture override: can't upload a %ux%u image\n", w, h);
+                    DestroyImage(ovr->image);
+                    src.Release();
+                    return nullptr;
+                }
+                memcpy(s_ringHost + staging, src.texels.data() + size_t(r) * rowBytes,
+                    size_t(rowBytes) * rows);
+                EndPass();
+                Begin();
+                if (first)
+                    ToGeneral(ovr->image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                first = false;
+                StepBegin(gpu::markers::Kind::Upload, "texture override %ux%u, from row %u",
+                    w, h, y);
+                VkBufferImageCopy region{};
+                region.bufferOffset = staging;
+                region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                region.imageOffset = { 0, int32_t(y), 0 };
+                region.imageExtent = { w, std::min(rows * rowTexels, h - y), 1 };
+                vkCmdCopyBufferToImage(s_cmd, s_ring, ovr->image.image,
+                    VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+            }
+            for (uint32_t level = 1; level < ovr->levels; level++)
+            {
+                FullBarrier();
+                VkImageBlit blit{};
+                blit.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1 };
+                auto extent = [&](uint32_t l) {
+                    return VkOffset3D{ int32_t(std::max(w >> l, 1u)),
+                        int32_t(std::max(h >> l, 1u)), 1 };
+                };
+                blit.srcOffsets[1] = extent(level - 1);
+                blit.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1 };
+                blit.dstOffsets[1] = extent(level);
+                vkCmdBlitImage(s_cmd, ovr->image.image, VK_IMAGE_LAYOUT_GENERAL,
+                    ovr->image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &blit,
+                    VK_FILTER_LINEAR);
+            }
+            FullBarrier();
+            SubmitIfStarving();
+            src.Release();  // copied to the ring, the GPU image is our copy now
+            slot = std::move(ovr);
+            return slot.get();
+        }
+
+        // Sampled with its own mips, linear in between.
+        VkSampler OverrideSampler(xenos::xe_gpu_texture_fetch_t f,
+            const OverrideImage& ovr)
+        {
+            f.mip_filter = xenos::TextureFilter::kLinear;
+            f.mip_min_level = 0;
+            return GetSampler(f, ovr.levels - 1);
+        }
+
+        // A texture's view as a draw binds it, and whether it is one of a lent
+        // depth image (whose layout isn't the other textures' GENERAL).
+        struct BoundView
+        {
+            VkImageView view;
+            bool depth;
+            BoundView(VkImageView v, bool d = false) : view(v), depth(d) {}
+        };
+        VkImageView LendView(PooledDepth& d, uint32_t swizzle);
+        VkImageView ComponentView(VkImage image, VkFormat format, VkImageViewType type,
+            uint32_t layers, uint32_t swizzle, const void* next = nullptr);
+        BoundView TextureView(Texture& t, uint32_t swizzle)
+        {
+            if (t.overrideImage)
+            {
+                // Texels of an 8888 guest land as B,G,R,A (swapped ARGB), so red
+                // in the fetch swizzle is blue in the override.
+                const bool bgra = t.format == VK_FORMAT_R8G8B8A8_UNORM && t.convert == 0;
+                auto& view = t.overrideImage->views[swizzle | uint32_t(bgra) << 12];
+                if (!view)
+                {
+                    uint32_t s = swizzle;
+                    if (bgra)
+                        for (uint32_t i = 0; i < 4; i++)
+                        {
+                            const uint32_t c = (swizzle >> (3 * i)) & 7;
+                            if (c == 0 || c == 2)
+                                s ^= (c ^ (2 - c)) << (3 * i);
+                        }
+                    const OverrideImage& ovr = *t.overrideImage;
+                    view = ComponentView(ovr.image.image, ovr.format,
+                        VK_IMAGE_VIEW_TYPE_2D, 1, s);
+                }
+                return view;
+            }
+            if (t.lend)
+                return { LendView(*t.lend, swizzle), true };
             auto& view = t.views[swizzle];
             if (view)
                 return view;
+            // Sampled only (the format of a storable scaled
+            // texture doesn't have to support storage).
+            VkImageViewUsageCreateInfo usage{
+                VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr,
+                VK_IMAGE_USAGE_SAMPLED_BIT };
+            const VkImageViewType type = t.cube ? VK_IMAGE_VIEW_TYPE_CUBE
+                : t.volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
+            view = ComponentView(t.image.image, t.format, type, t.cube ? 6u : 1u, swizzle,
+                t.storeView ? &usage : nullptr);
+            return view;
+        }
+
+        // A view with the swizzle from the fetch constant.
+        VkImageView ComponentView(VkImage image, VkFormat format, VkImageViewType type,
+            uint32_t layers, uint32_t swizzle, const void* next)
+        {
             auto comp = [](uint32_t s) {
                 switch (s & 7)
                 {
@@ -4431,15 +7943,15 @@ void main()
                 default: return VK_COMPONENT_SWIZZLE_IDENTITY;
                 }
             };
-            // Sampled only (a storable scaled texture's format need not support storage).
-            VkImageViewUsageCreateInfo usage{ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, nullptr, VK_IMAGE_USAGE_SAMPLED_BIT };
             VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
-            vci.pNext = t.storeView ? &usage : nullptr;
-            vci.image = t.image.image;
-            vci.viewType = t.cube ? VK_IMAGE_VIEW_TYPE_CUBE : t.volume ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D;
-            vci.format = t.format;
+            vci.pNext = next;
+            vci.image = image;
+            vci.viewType = type;
+            vci.format = format;
             vci.components = { comp(swizzle), comp(swizzle >> 3), comp(swizzle >> 6), comp(swizzle >> 9) };
-            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, t.cube ? 6u : 1u };
+            vci.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                VK_REMAINING_MIP_LEVELS, 0, layers };
+            VkImageView view;
             Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(texture)");
             return view;
         }
@@ -4461,7 +7973,7 @@ void main()
         };
 
         // The full lookup (GetTexture below keeps its results).
-        VkImageView LookupTexture(uint32_t slot, TexDim dim, VkSampler& sampler, TextureLookup* out)
+        BoundView LookupTexture(uint32_t slot, TexDim dim, VkSampler& sampler, TextureLookup* out)
         {
             const bool cube = dim == TexDim::kCube, volume = dim == TexDim::k3D;
             xenos::xe_gpu_texture_fetch_t f;
@@ -4487,6 +7999,9 @@ void main()
                 LogOnce(0x3000 + format, "texture format %u not implemented", format);
                 return dummy;
             }
+#ifdef __ANDROID__
+            BcDecode(fi);
+#endif
             if (f.base_address == 0)
             {
                 LogOnce(0x2100, "texture without a base level (mips only)");
@@ -4567,6 +8082,35 @@ void main()
                     mipSize = std::min(mipSize, uint32_t(kSharedSize) - mipBase);
                 }
             }
+            const bool shadowMap = !cube && !volume && format == 22 && width == 1600 && height == 1600 &&
+                pitchTexels == 1600 && maxLevel == 0;
+            if (shadowMap)
+            {
+                auto it = s_shadowTargetsByResolve.find(base);
+                ShadowResolveTarget* resolved = it == s_shadowTargetsByResolve.end() ? nullptr : &it->second;
+                uint64_t sampleSequence = 0;
+                if (resolved)
+                {
+                    // The epoch first: a write during the walk is seen by the next lookup.
+                    const uint64_t epoch = writewatch::WriteEpoch();
+                    if (resolved->sampledEpoch != epoch || resolved->sampledSize != size)
+                    {
+                        resolved->sampledSequence = writewatch::WriteSequence(base, size);
+                        resolved->sampledEpoch = epoch;
+                        resolved->sampledSize = size;
+                    }
+                    sampleSequence = resolved->sampledSequence;
+                    if (resolved->scale == s_shadowScale && resolved->depth && resolved->depth->sampleView &&
+                        DepthSampleable() && f.tiled && pitchTexels == 1600 &&
+                        ((f.endianness == xenos::Endian::kNone && f.swizzle == 0x688) ||
+                            (f.endianness == xenos::Endian::k8in32 && f.swizzle == 0xB48)) &&
+                        sampleSequence == it->second.writeSequence)
+                    {
+                        sampler = GetSampler(f, maxLevel);
+                        return { resolved->depth->sampleView, true };
+                    }
+                }
+            }
             // Drawn into scaled targets: a texture that scaled resolves wrote
             // (and nothing since) is sampled at host resolution, base level
             // only (resolved surfaces have no mips).
@@ -4574,12 +8118,12 @@ void main()
             // At 1.5x only a texture of whole 2x2 blocks (even width and
             // height; gpu/render_scale.h).
             bool scaledCandidate = !cube && !volume && f.tiled && layers == 1 && !f.stacked &&
-                ScaledFormat(fi) && offX == 0 && offY == 0 && maxLevel == 0 && s_scaled.scale.Exact(width, height) &&
-                s_scaled.scale.HostPixels(width, height) * 4 <= s_scaled.scratchSize;
+                ScaledFormat(fi, shadowMap) && offX == 0 && offY == 0 && maxLevel == 0 && s_scaled.scale.Exact(width, height) &&
+                (s_scaled.direct || s_scaled.scale.HostPixels(width, height) * 4 <= s_scaled.scratchSize);
             // Which scaled texture this is (its cache key's surface fields):
             // pages only a scaled texture holds are current for it alone.
             const uint64_t sig = ScaledSignature(format, width, height, pitchAligned, uint32_t(f.endianness));
-            bool scaled = s_drawScaled && s_scaled.enabled && scaledCandidate && ScaledTextureValid(base, size, sig);
+            bool scaled = DrawScaledRead(width) && s_scaled.enabled && scaledCandidate && ScaledTextureValid(base, size, sig);
             sampler = GetSampler(f, maxLevel);
             if (out)
                 *out = { nullptr, base, size, mipBase, mipSize, scaledCandidate, sig };
@@ -4595,10 +8139,12 @@ void main()
                 slotRef = std::make_unique<Texture>();
                 Texture& t = *slotRef;
                 t.format = fi.vk;
+                t.convert = fi.convert;
                 t.width = width;
                 t.height = height;
                 t.guestStart = base;
                 t.guestSize = size;
+                t.shadowMap = shadowMap;
                 t.cube = cube;
                 t.volume = volume;
                 t.layers = layers;
@@ -4717,6 +8263,12 @@ void main()
                 if (!t.uploaded || (scan && (writewatch::WrittenSince(base, size, t.loadedSequence) ||
                         (mipSize && writewatch::WrittenSince(mipBase, mipSize, t.loadedSequence)))))
                 {
+                    // Guest memory a deferred shadow resolve still owes, first;
+                    // and the load rewrites the texture's own image whole.
+                    LendGuestRead(base, size);
+                    if (mipSize)
+                        LendGuestRead(mipBase, mipSize);
+                    LendTextureWrite(t, true);
                     if (s_uploadLog && s_uploadLog->now)
                         LogUpload(t, format, f.tiled != 0);
                     // Snapshot before recording: a store after this faults and
@@ -4743,7 +8295,19 @@ void main()
                     if (mipSize)
                         EnsureShadow(mipBase, mipSize);
                     uint32_t outBpbLog2 = fi.convert == 0 ? fi.bpbLog2 : 2;
+#ifdef __ANDROID__
+                    const bool bcDecode = IsBcDecode(fi.convert);
+                    const uint32_t stagingRows = bcDecode ? bh * 4 : bh;  // texel rows of a decoded BC texture
+#endif
                     uint32_t rowWords, rowTexels;
+#ifdef __ANDROID__
+                    if (bcDecode)
+                    {
+                        rowWords = BcRowWords(fi.convert, bw);
+                        rowTexels = bw * 4;
+                    }
+                    else
+#endif
                     if (fi.convert != 0 || fi.bpbLog2 >= 2)
                     {
                         rowWords = (bw << outBpbLog2) / 4;
@@ -4770,6 +8334,8 @@ void main()
                             };
                             if (!t.uploaded && slice == 0)
                                 ToGeneral(t.image.image, VK_IMAGE_ASPECT_COLOR_BIT, layers);
+                            StepBegin(gpu::markers::Kind::Upload, "texture %08X %ux%u format %u, slice %u: untiled into its image", base, width,
+                                height, format, slice);
                             s_stateEpoch++;
                             vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untileStorePipeline);
                             s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untileStoreLayout, 0, AddSharedParts(w, 2), w);
@@ -4780,7 +8346,11 @@ void main()
                             SubmitIfStarving();
                             continue;
                         }
+#ifdef __ANDROID__
+                        VkDeviceSize staging = RingAllocate(VkDeviceSize(rowWords) * 4 * stagingRows);
+#else
                         VkDeviceSize staging = RingAllocate(VkDeviceSize(rowWords) * 4 * bh);
+#endif
                         if (staging == ~VkDeviceSize(0))
                         {
                             LogOnce(0x2200, "texture %ux%u format %u is too large for a staging slot", width, height, format);
@@ -4791,15 +8361,17 @@ void main()
                         uint32_t layer = volume ? 0 : slice, zSlice = volume ? slice : 0;
                         uint32_t sliceBase = base + (volume ? (f.tiled ? 0 : zSlice * sliceStride) : layer * sliceStride);
                         UntileConstants uc{ sliceBase, f.tiled ? 1u : 0u, f.tiled ? pitchAligned : rowBytes, fi.bpbLog2,
-                            offX, offY, bw, bh, uint32_t(f.endianness), fi.convert, uint32_t(staging / 4), rowWords,
+                            offX, offY, bw, bh, uint32_t(f.endianness), fi.convert, RingForShader(staging) / 4, rowWords,
                             zSlice, heightAligned3D };
                         if (volume && f.tiled)
                             uc.tiled = 2;
-                        VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+                        VkDescriptorBufferInfo ring = RingInfo(staging);
                         VkWriteDescriptorSet w[5] = {
                             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                             { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
                         };
+                        StepBegin(gpu::markers::Kind::Upload, "texture %08X %ux%u format %u, slice %u: untiled to staging", sliceBase, width,
+                            height, format, slice);
                         s_stateEpoch++;
                         vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untilePipeline);
                         s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untileLayout, 0, AddSharedParts(w, 2), w);
@@ -4810,6 +8382,7 @@ void main()
                         FullBarrier();
                         if (!t.uploaded && slice == 0)
                             ToGeneral(t.image.image, VK_IMAGE_ASPECT_COLOR_BIT, layers);
+                        StepBegin(gpu::markers::Kind::Copy, "texture %08X, slice %u: staging copied into its image", sliceBase, slice);
                         VkBufferImageCopy region{};
                         region.bufferOffset = staging;
                         region.bufferRowLength = rowTexels;
@@ -4831,6 +8404,14 @@ void main()
                         uint32_t levelOffX, levelOffY;
                         mips.PackedOffset(level, levelOffX, levelOffY);
                         uint32_t levelRowWords, levelRowTexels;
+#ifdef __ANDROID__
+                        if (bcDecode)
+                        {
+                            levelRowWords = BcRowWords(fi.convert, lbw);
+                            levelRowTexels = lbw * 4;
+                        }
+                        else
+#endif
                         if (fi.convert != 0 || fi.bpbLog2 >= 2)
                         {
                             levelRowWords = (lbw << outBpbLog2) / 4;
@@ -4844,20 +8425,26 @@ void main()
                         }
                         for (uint32_t layer = 0; layer < layers; layer++)
                         {
+#ifdef __ANDROID__
+                            VkDeviceSize staging = RingAllocate(VkDeviceSize(levelRowWords) * 4 * (bcDecode ? lbh * 4 : lbh));
+#else
                             VkDeviceSize staging = RingAllocate(VkDeviceSize(levelRowWords) * 4 * lbh);
+#endif
                             if (staging == ~VkDeviceSize(0))
                                 break;
                             EndPass();
                             Begin();
                             UntileConstants uc{ levelBase + layer * mips.SliceStride(storage), f.tiled ? 1u : 0u,
                                 f.tiled ? mips.PitchBlocks(storage) : mips.RowBytes(storage), fi.bpbLog2,
-                                levelOffX, levelOffY, lbw, lbh, uint32_t(f.endianness), fi.convert, uint32_t(staging / 4), levelRowWords,
+                                levelOffX, levelOffY, lbw, lbh, uint32_t(f.endianness), fi.convert, RingForShader(staging) / 4, levelRowWords,
                                 0, 0 };
-                            VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+                            VkDescriptorBufferInfo ring = RingInfo(staging);
                             VkWriteDescriptorSet w[5] = {
                                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
                             };
+                            StepBegin(gpu::markers::Kind::Upload, "texture %08X mip %u (%ux%u), layer %u: untiled to staging", base, level, lw, lh,
+                                layer);
                             s_stateEpoch++;
                             vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untilePipeline);
                             s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_untileLayout, 0, AddSharedParts(w, 2), w);
@@ -4865,6 +8452,7 @@ void main()
                             uint32_t groupsX = fi.convert != 0 || fi.bpbLog2 >= 2 ? lbw : levelRowWords;
                             vkCmdDispatch(s_cmd, (groupsX + 7) / 8, (lbh + 7) / 8, 1);
                             FullBarrier();
+                            StepBegin(gpu::markers::Kind::Copy, "texture %08X mip %u, layer %u: staging copied into its image", base, level, layer);
                             VkBufferImageCopy region{};
                             region.bufferOffset = staging;
                             region.bufferRowLength = levelRowTexels;
@@ -4876,6 +8464,25 @@ void main()
                         }
                     }
                     t.uploaded = true;
+                    t.overrideImage = nullptr;
+                    std::shared_ptr<const texture_override::Image> image;
+                    if (layers == 1 && !volume)
+                        image = texture_override::Find(base, width, height,
+                            s_sharedHost + base, size);
+                    if (image)
+                        switch (format)
+                        {
+                        // The override reads as RGBA: only guests that land as
+                        // RGBA/BGRA keep the swizzle right. Guards against files from
+                        // other mods (HD HUD: only DXT and 8888).
+                        case 3: case 4: case 6: case 14:
+                        case 15: case 18: case 19: case 20:
+                            t.overrideImage = LoadOverride(*image);
+                            break;
+                        default:
+                            fprintf(stderr, "[mods] Texture override: skipped %08X, "
+                                "guest format %u\n", base, format);
+                        }
                     writewatch::Watch(base, size);
                     GuardGpu(base, size, false, "texture", true);  // the untile runs later
                     if (mipSize)
@@ -4894,6 +8501,8 @@ void main()
             }
             if (out && !t.scaled)
                 out->texture = &t;
+            if (t.overrideImage)
+                sampler = OverrideSampler(f, *t.overrideImage);
             return TextureView(t, f.swizzle);
         }
 
@@ -4990,14 +8599,15 @@ void main()
             return s_textureCache->recent[(h * 0x9E3779B97F4A7C15ull) >> 54];
         }
 
-        VkImageView GetTexture(uint32_t slot, TexDim dim, VkSampler& sampler)
+        BoundView GetTexture(uint32_t slot, TexDim dim, VkSampler& sampler)
         {
             TextureCache& c = *s_textureCache;
             if (!c.on)
                 return LookupTexture(slot, dim, sampler, nullptr);
             const uint32_t* fetch = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6];
             TextureCacheEntry& e = c.slots[uint32_t(dim)][slot & 31];
-            const bool drawScaled = s_drawScaled && s_scaled.enabled;
+            // (The 2D width's bits: NFSMW_BLOOM=scale's rule reads only 2D textures.)
+            const bool drawScaled = DrawScaledRead((fetch[2] & 0x1FFF) + 1) && s_scaled.enabled;
             const uint64_t epoch = writewatch::WriteEpoch();
             uint64_t checked = 0;
             TextureEntryState state = CheckTextureEntry(e, dim, fetch, drawScaled, epoch, checked);
@@ -5019,6 +8629,13 @@ void main()
                 if (!c.verify)
                 {
                     sampler = e.sampler;
+                    if (e.texture->lend || !e.view)
+                    {
+                        // (Lent a new image each frame: the view isn't kept.)
+                        xenos::xe_gpu_texture_fetch_t f;
+                        memcpy(&f, fetch, sizeof(f));
+                        return TextureView(*e.texture, f.swizzle);
+                    }
                     return e.view;
                 }
                 // The full lookup as if this hit hadn't happened: a reload
@@ -5028,19 +8645,19 @@ void main()
                 e.texture->checkedEpoch = checked;
                 uint32_t loads = s_hitch.textures;
                 TextureLookup lookup;
-                VkImageView view = LookupTexture(slot, dim, sampler, &lookup);
+                const BoundView view = LookupTexture(slot, dim, sampler, &lookup);
                 bool reloaded = s_hitch.textures != loads;
                 if (reloaded && writewatch::WriteEpoch() != epoch)
                 {
                     c.raced++;
                     reloaded = false;
                 }
-                if (view != e.view || sampler != e.sampler || lookup.texture != e.texture || reloaded)
+                if ((!view.depth && e.view && view.view != e.view) || sampler != e.sampler || lookup.texture != e.texture || reloaded)
                 {
                     if (c.mismatches++ < 50)
                         fprintf(stderr, "[cpverify] texture slot %u dim %u: cached view %p sampler %p texture %p, full lookup %p %p %p%s "
                             "(fetch %08X %08X %08X %08X %08X %08X, epoch %llu, entry epoch %llu, scaled %d/%d)\n",
-                            slot, uint32_t(dim), (void*)e.view, (void*)e.sampler, (void*)e.texture, (void*)view, (void*)sampler,
+                            slot, uint32_t(dim), (void*)e.view, (void*)e.sampler, (void*)e.texture, (void*)view.view, (void*)sampler,
                             (void*)lookup.texture, reloaded ? ", reloaded" : "", fetch[0], fetch[1], fetch[2], fetch[3],
                             fetch[4], fetch[5], (unsigned long long)epoch, (unsigned long long)e.epoch, int(e.scaledCandidate), int(drawScaled));
                     e.generation = 0;
@@ -5050,7 +8667,7 @@ void main()
             }
             c.misses++;
             TextureLookup lookup;
-            VkImageView view = LookupTexture(slot, dim, sampler, &lookup);
+            const BoundView view = LookupTexture(slot, dim, sampler, &lookup);
             if (!lookup.texture)
             {
                 c.uncached++;
@@ -5064,7 +8681,7 @@ void main()
             e.drawScaled = drawScaled;
             e.epoch = epoch;  // read before the lookup: a write meanwhile is checked next time
             e.texture = lookup.texture;
-            e.view = view;
+            e.view = view.depth ? VK_NULL_HANDLE : view.view;  // (a lent image's isn't the texture's once the lending ends)
             e.sampler = sampler;
             e.base = lookup.base;
             e.size = lookup.size;
@@ -5088,6 +8705,19 @@ void main()
         // whole scales too; [coalesced][x][y] as above.
         VkPipeline s_resolveScaledPipelines[2][3][3] = {};
         VkPipeline ResolvePipeline(bool coalesced, const gpu::RenderScale& scale);
+        // A pipeline for each kind of resolve, with its values written into the
+        // shader (gpu/resolve_case.h), made in the background from the kind's
+        // first resolve on; the general one above, which stores the same words,
+        // until then. NFSMW_RESOLVE_CASES=0: the general ones alone. On Android
+        // only ARM's chips have them (OwnPipelines).
+        bool s_resolveCases = false;
+        // A resolve's pipeline, and whether its groups are 32x2 pixels
+        // (COALESCED, SB_ROWS) rather than 8x8.
+        struct ResolveForm
+        {
+            VkPipeline pipeline;
+            bool wide;
+        };
         // A coalesced group's samples fit its shared memory (64 x 16 words):
         // every scale but a texel axis's beside 4x (1x10/9 has 2 a texel,
         // 3x10/3 12).
@@ -5097,13 +8727,44 @@ void main()
             return blocks * scale.SamplesPerBlock() <= 64 * 16;
         }
 
-        // Coalesced scaled resolves: 2.8 -> 1.1 ms of scaled resolves a frame
-        // on the Steam Machine (RADV), but 2.6-3.4 -> 4.1-4.4 ms on an M1 Pro
-        // (MoltenVK), so not on Apple GPUs unless NFSMW_SCALED_COALESCE=1.
-        bool ScaledCoalesce(const VkPhysicalDeviceProperties& props)
+        // Whether scaled resolves store their samples coalesced (COALESCED in
+        // the shader) or each thread its own pixel's: coalesced from more than
+        // four samples a guest pixel up. NFSMW_SCALED_COALESCE=0, 1: never,
+        // always. Microseconds of a 1280x720 colour resolve into the pool with
+        // its own pipeline, each thread -> coalesced (resolve_case_test --time):
+        //                    0.75x         1.5x          2x            2.5x          3x
+        //   Steam Machine    59 -> 61      86 -> 123     56 -> 61      1114 -> 268   450 -> 282
+        //   M1 Pro           70 -> 119     167 -> 313    157 -> 217    1364 -> 683   1441 -> 515
+        //   Steam Frame      204 -> 227    500 -> 593    727 -> 734    1222 -> 1346  1535 -> 1553
+        //   Intel UHD 620    752 -> 1463   2110 -> 3325  1868 -> 2884                4252 -> 5807
+        // Never on an Intel integrated GPU, then, nor on Arm's (a Mali has no
+        // shared memory of its own: a workgroup's is in the system's): 5.3 ->
+        // 8.0 ms of resolves in a menu's frame on a Mali-G710 at 0.75x.
+        bool ScaledCoalesce(const VkPhysicalDeviceProperties& props, const gpu::RenderScale& scale)
         {
-            const char* coalesce = std::getenv("NFSMW_SCALED_COALESCE");
-            return coalesce ? coalesce[0] != '0' : props.vendorID != 0x106B;
+            if (const char* v = std::getenv("NFSMW_SCALED_COALESCE"))
+                return v[0] != '0';
+            return !IntelIntegratedGpu() && props.vendorID != 0x13B5 && scale.PixelsNum() > 4 * scale.PixelsDen();
+        }
+
+        // Below 1x a resolve's 1x word (what the glow and the exposure read)
+        // is the box filter's average of the up to 2x2 host pixels it touches,
+        // as at every other scale, by one bilinear read placed between them
+        // (sbNextOverlap) in place of up to four. (One host pixel alone would
+        // be cheaper still, but counts a thin bright line once or twice by
+        // where it stands: a glow that comes and goes in motion, GitHub #106.)
+        // NFSMW_SCALED_WORD=box: read one by one, as at the other scales; =own
+        // (a measurement): the pixel's own sample.
+        enum class ScaledWord { kBox, kOneRead, kOwn };
+        ScaledWord ScaledWordFor(const gpu::RenderScale& s)
+        {
+            static const ScaledWord want = [] {
+                const char* v = std::getenv("NFSMW_SCALED_WORD");
+                return v && std::string_view(v) == "box" ? ScaledWord::kBox : v && std::string_view(v) == "own" ? ScaledWord::kOwn : ScaledWord::kOneRead;
+            }();
+            if (!s.BelowOne())
+                return ScaledWord::kBox;
+            return want == ScaledWord::kOneRead && !s.OneReadBox() ? ScaledWord::kBox : want;
         }
 
         // The resolve pipelines a scale will use, made now (at start or at a
@@ -5117,52 +8778,38 @@ void main()
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(s_vk->physical, &props);
             ResolvePipeline(false, scale);
-            if (ScaledCoalesce(props) && CoalescedFits(scale))
+            if (ScaledCoalesce(props, scale) && CoalescedFits(scale))
                 ResolvePipeline(true, scale);
         }
         VkPipelineLayout s_resolveLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout s_resolveSetLayout = VK_NULL_HANDLE;
+        // The same for SB_ONE_READ's pipelines (ScaledWord::kOneRead): the
+        // source with a sampler, [1] linear, or [0] nearest where the shader
+        // only fetches texels (depth, or a format the device can't filter).
+        VkPipelineLayout s_resolveOneReadLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_resolveOneReadSetLayout = VK_NULL_HANDLE;
+        VkSampler s_resolveSamplers[2] = {};
 
-        struct ResolveConstants
-        {
-            int32_t originX, originY;
-            uint32_t width, height;
-            uint32_t destBase, destPitch;
-            uint32_t format, endian;
-            uint32_t flags;  // bit 0: swap red/blue; bit 1: depth source
-            float expScale;
-            uint32_t srcWidth, srcHeight;
-            int32_t srcOriginX, srcOriginY;  // host pixels
-            uint32_t scaleX, scaleY;         // host pixels per guest pixel in the source (/ the pipeline's SB_DEN_X, SB_DEN_Y)
-            uint32_t scaledWrite, slotWords; // also write the samples to the scaled memory
-            // A texel axis's (SB_TEXEL_X, SB_TEXEL_Y) denominator, and the
-            // rectangle's first pixel in the source target in guest pixels
-            // (r + the tile shift), which its host pixels count from.
-            uint32_t denX, denY;
-            int32_t srcGuestX, srcGuestY;
-            // Also store into a cached direct texture (binding 4), as its
-            // untile would have from the words (see Resolve); texX, texY:
-            // where the destination's texel 0,0 is in it (NFSMW_FUSE_PARTIAL,
-            // NFSMW_DIRECT_CUBE; pushed only with either, see s_resolvePush).
-            uint32_t texWrite, texEndian, texConvert, texWidth, texHeight;
-            uint32_t texX, texY;
-            // A scaled resolve's samples also into a cached scaled texture
-            // (binding 5), where its untile would have put them (see
-            // Resolve): hostX, hostY: the destination's texel 0,0 in it; its
-            // guest size and endianness. Pushed (and in the shader:
-            // SCALED_FUSE) only to the pipelines of scaled sources.
-            uint32_t hostWrite, hostX, hostY, hostWidth, hostHeight, hostEndian;
-        };
+        using ResolveConstants = gpu::resolve_case::Constants;
         // The constants pushed to the resolve shader: without NFSMW_FUSE_PARTIAL
         // and NFSMW_DIRECT_CUBE, those before texX, as before them, and the
         // shader is built without TEX_OFFSET (the same code and push).
+        ResolveForm ResolveFormFor(bool coalesced, const gpu::RenderScale& scale, const ResolveConstants& rc);
         PASS_CONST uint32_t s_resolvePush = s_fusePartial || s_directCube ? offsetof(ResolveConstants, hostWrite) : offsetof(ResolveConstants, texX);
 
         const char* kResolveGlsl = R"(#version 460
 #extension GL_EXT_samplerless_texture_functions : require
+#ifdef SB_ROWS
+layout(local_size_x = 64) in;
+#else
 layout(local_size_x = 8, local_size_y = 8) in;
+#endif
 layout(std430, set = 0, binding = 0) buffer SharedMemory { uint g_mem[]; };)" GLSL_SHARED_MEMORY_WRITE R"(
+#ifdef SB_ONE_READ
+layout(set = 0, binding = 1) uniform sampler2D src;  // (linear unless flags & 8, clamped to its edges)
+#else
 layout(set = 0, binding = 1) uniform texture2D src;
+#endif
 layout(std430, set = 0, binding = 2) buffer ScaledPool { uint s_pool[]; };
 layout(std430, set = 0, binding = 3) readonly buffer ScaledTable { uint s_table[]; };
 layout(set = 0, binding = 4, r32ui) writeonly uniform uimage2D t_image;
@@ -5189,7 +8836,7 @@ layout(push_constant) uniform P
     // Also each host sample into a cached scaled texture (binding 5) where
     // its untile would put it: its texel of the destination's 0,0 (whole
     // tiles), its guest size, its endianness.
-    uint hostWrite, hostX, hostY, hostWidth, hostHeight, hostEndian;
+    uint hostWrite, hostX, hostY, hostWidth, hostHeight, hostEndian, hostConvert;
 #endif
 } p;
 )" GLSL_SCALE_CODE R"(
@@ -5197,6 +8844,9 @@ layout(push_constant) uniform P
 // pair of pipelines for each, made at the first resolve that needs it), not
 // push constants: at a whole scale (1, 1) every block and weight expression
 // folds back to the arithmetic from before 1.5x, with no integer division.
+#if defined(SCALED_FUSE) && !defined(SB_DEN_X) && !defined(SB_DEN_Y) && !defined(SB_TEXEL_X) && !defined(SB_TEXEL_Y)
+#define SB_WHOLE  // a scaled source at a whole scale
+#endif
 #ifndef SB_DEN_X
 #define SB_DEN_X 1u
 #endif
@@ -5204,6 +8854,11 @@ layout(push_constant) uniform P
 #define SB_DEN_Y 1u
 #endif
 const uvec2 kDen = uvec2(SB_DEN_X, SB_DEN_Y);
+// How many samples an average is over. Spelled so that it stays a push constant
+// in a pipeline made for one kind of resolve too (gpu/resolve_case.h replaces
+// p.scale.x and p.scale.y): dividing by a constant rounds otherwise on some
+// drivers (RADV at 3x2: 6 samples).
+float samples() { return float(p.scale.r * p.scale.g); }
 // A texel axis (a den above 2, gpu/render_scale.h: a Steam Deck's native rows,
 // 10/9): its num / den from the constants and no blocks (kDen 1 there), each
 // pixel's host pixels counted from where it is in the source target
@@ -5259,7 +8914,7 @@ vec4 pxFraction(uint x, uint y)
         for (uint i = sbHostEdge(x, p.scale.x, kDen.x); i < x1; i++)
             v += float(sbOverlap(x, i, p.scale.x, kDen.x) * sbOverlap(y, j, p.scale.y, kDen.y)) *
                 texelFetch(src, clamp(p.srcOrigin + ivec2(i, j), ivec2(0), ivec2(p.srcSize) - 1), 0);
-    v /= float(p.scale.x * p.scale.y);
+    v /= samples();
     v *= p.expScale;
     if ((p.flags & 1u) != 0u) v = v.bgra;
     return v;
@@ -5274,15 +8929,31 @@ vec4 pxTexel(uint x, uint y)
 {
     uvec2 n = TEXEL_NUM, d = texelDen();
     uvec2 g = uvec2(p.srcGuest) + uvec2(x, y);
+#ifdef SB_OWN_WORD
+    vec4 o = texelFetch(src, clamp(ivec2(sbCenterHost(g.x, n.x, d.x), sbCenterHost(g.y, n.y, d.y)), ivec2(0), ivec2(p.srcSize) - 1), 0);
+    if ((p.flags & 2u) != 0u) return o;
+    o *= p.expScale;
+    return (p.flags & 1u) != 0u ? o.bgra : o;
+#endif
     if ((p.flags & 2u) != 0u)
         return texelFetch(src, clamp(ivec2(sbCenterHost(g.x, n.x, d.x), sbCenterHost(g.y, n.y, d.y)), ivec2(0), ivec2(p.srcSize) - 1), 0);
     vec4 v = vec4(0.0);
-    uint x1 = sbHostSize(g.x + 1u, n.x, d.x), y1 = sbHostSize(g.y + 1u, n.y, d.y);
-    for (uint j = g.y * n.y / d.y; j < y1; j++)
-        for (uint i = g.x * n.x / d.x; i < x1; i++)
-            v += float(sbOverlap(g.x, i, n.x, d.x) * sbOverlap(g.y, j, n.y, d.y)) *
-                texelFetch(src, clamp(ivec2(i, j), ivec2(0), ivec2(p.srcSize) - 1), 0);
-    v /= float(n.x * n.y);
+#ifdef SB_ONE_READ
+    // Between the centres of the two host pixels it touches on each axis, as
+    // far as the second one's share.
+    if ((p.flags & 8u) == 0u)
+        v = textureLod(src, (vec2(g * n / d) + 0.5 + vec2(sbNextOverlap(g.x, n.x, d.x), sbNextOverlap(g.y, n.y, d.y)) / vec2(n)) /
+            vec2(textureSize(src, 0)), 0.0);
+    else  // (a format without linear filtering)
+#endif
+    {
+        uint x1 = sbHostSize(g.x + 1u, n.x, d.x), y1 = sbHostSize(g.y + 1u, n.y, d.y);
+        for (uint j = g.y * n.y / d.y; j < y1; j++)
+            for (uint i = g.x * n.x / d.x; i < x1; i++)
+                v += float(sbOverlap(g.x, i, n.x, d.x) * sbOverlap(g.y, j, n.y, d.y)) *
+                    texelFetch(src, clamp(ivec2(i, j), ivec2(0), ivec2(p.srcSize) - 1), 0);
+        v /= float(n.x * n.y);
+    }
     v *= p.expScale;
     if ((p.flags & 1u) != 0u) v = v.bgra;
     return v;
@@ -5306,7 +8977,7 @@ vec4 px(uint x, uint y)
             for (uint i = 0u; i < p.scale.x; i++)
                 if (i + j > 0u)
                     v += texelFetch(src, clamp(c + ivec2(i, j), ivec2(0), ivec2(p.srcSize) - 1), 0);
-        v /= float(p.scale.x * p.scale.y);
+        v /= samples();
     }
     v *= p.expScale;
     if ((p.flags & 1u) != 0u) v = v.bgra;
@@ -5361,7 +9032,7 @@ void main()
 {
     uint bl = bppLog2(p.format);
     uint perWord = bl >= 2u ? 1u : (4u >> bl);
-#ifdef COALESCED
+#if defined(COALESCED) || defined(SB_ROWS)  // 32x2 pixels, the threads in the order of their words
     uint l = gl_LocalInvocationIndex;
     uvec2 id = gl_WorkGroupID.xy * uvec2(32u, 2u) + uvec2((l & 3u) | ((l >> 3u) << 2u), (l >> 2u) & 1u);
 #else
@@ -5375,6 +9046,17 @@ void main()
     uint x = uint(p.origin.x) + gx, y = uint(p.origin.y) + gy;
     uint word = ((p.destBase + tiled2D(x, y, p.destPitch, bl)) & 0x1FFFFFFFu) >> 2;
     uint w;
+#ifdef SB_OWN_WORD
+    // Below 1x: the 1x word is the pixel's first own sample, read below.
+    bool own = false;
+    uint ownWord = 0u;
+#endif
+#ifdef SB_WHOLE
+    // At a whole scale: a colour's 1x word is the average of the samples the
+    // pool gets, so each is read once for both (px() reads them again).
+    bool summed = false;
+    vec4 sum = vec4(-0.0);  // (-0.0 + v is v)
+#endif
     if (bl == 2u && p.scaledWrite != 0u)
     {
         // Each host sample this guest pixel owns into its block's place in
@@ -5428,10 +9110,16 @@ void main()
                     vec4 v = texelFetch(src, clamp(c, ivec2(0), ivec2(p.srcSize) - 1), 0);
                     if ((p.flags & 2u) == 0u)
                     {
+#ifdef SB_WHOLE
+                        sum += v;
+#endif
                         v *= p.expScale;
                         if ((p.flags & 1u) != 0u) v = v.bgra;
                     }
                     uint word32 = swapWord(pack32(v), p.endian);
+#ifdef SB_OWN_WORD
+                    if (!own) { own = true; ownWord = word32; }
+#endif
 #ifdef COALESCED
                     g_samples[lb * s + j * sX + i] = word32;
 #elif defined(SCALED_FUSE)
@@ -5452,10 +9140,18 @@ void main()
                         uint hx = sbReaderHost(tx, subX, i, p.scale.x, kDen.x), hy = sbReaderHost(ty, subY, j, p.scale.y, kDen.y);
 #endif
                         if (hx != ~0u && hy != ~0u)
-                            imageStore(h_image, ivec2(int(hx), int(hy)), uvec4(swapWord(word32, p.hostEndian), 0u, 0u, 0u));
+                        {
+                            uint hostWord = swapWord(word32, p.hostEndian);
+                            if (p.hostConvert == 4u)
+                                hostWord = floatBitsToUint(float(hostWord >> 8) / 16777215.0);
+                            imageStore(h_image, ivec2(int(hx), int(hy)), uvec4(hostWord, 0u, 0u, 0u));
+                        }
                     }
 #endif
                 }
+#ifdef SB_WHOLE
+            summed = (p.flags & 2u) == 0u;
+#endif
         }
 #ifdef COALESCED
 #ifdef SCALED_FUSE
@@ -5489,12 +9185,31 @@ void main()
         memStore(word + 1u, w1);
         return;
     }
-    if (bl == 2u) w = pack32(px(gx, gy));
-    else if (bl == 1u) w = pack16(px(gx, gy)) | (pack16(px(gx + 1u, gy)) << 16);
-    else w = unorm(px(gx, gy).r, 255.0) | (unorm(px(gx + 1u, gy).r, 255.0) << 8) |
-        (unorm(px(gx + 2u, gy).r, 255.0) << 16) | (unorm(px(gx + 3u, gy).r, 255.0) << 24);
-    uint m = swapWord(w, p.endian);
-    memStore(word, m);
+    uint m;
+#ifdef SB_OWN_WORD
+    if (own)
+        m = ownWord;
+    else
+#endif
+    {
+#ifdef SB_WHOLE
+        if (summed)
+        {
+            sum /= samples();
+            sum *= p.expScale;
+            if ((p.flags & 1u) != 0u) sum = sum.bgra;
+            w = pack32(sum);
+        }
+        else
+#endif
+        if (bl == 2u) w = pack32(px(gx, gy));
+        else if (bl == 1u) w = pack16(px(gx, gy)) | (pack16(px(gx + 1u, gy)) << 16);
+        else w = unorm(px(gx, gy).r, 255.0) | (unorm(px(gx + 1u, gy).r, 255.0) << 8) |
+            (unorm(px(gx + 2u, gy).r, 255.0) << 16) | (unorm(px(gx + 3u, gy).r, 255.0) << 24);
+        m = swapWord(w, p.endian);
+    }
+    if ((p.flags & 4u) == 0u)  // (4: into the cached texture alone)
+        memStore(word, m);
     // A cached direct 1x texture of this surface: its texel as the untile
     // would read the word (its endianness, D24 -> float). Or (TEX_OFFSET) one
     // holding it whole tiles in: 32-bit texels make a 4 KB tile, and
@@ -5569,30 +9284,33 @@ void main()
             return int32_t(v + (v < 0 ? -0.5f : 0.5f));
         }
 
+        // What a depth clear writes to a target of this format (RB_DEPTH_CLEAR).
+        VkClearDepthStencilValue DepthClearValue(uint32_t format)
+        {
+            uint32_t v = s_regs[XE_GPU_REG_RB_DEPTH_CLEAR];
+            float depth;
+            if (xenos::DepthRenderTargetFormat(format) == xenos::DepthRenderTargetFormat::kD24FS8)
+            {
+                // 20e4 float: 4-bit exponent (bias 15), 20-bit mantissa.
+                uint32_t f24 = v >> 8;
+                uint32_t e = f24 >> 20, m = f24 & 0xFFFFF;
+                depth = e == 0 ? std::ldexp(float(m), -34) : std::ldexp(1.0f + float(m) / 1048576.0f, int(e) - 15);
+            }
+            else
+            {
+                depth = float(v >> 8) / 16777215.0f;
+            }
+            return { std::clamp(depth, 0.0f, 1.0f), v & 0xFF };
+        }
+
         // Clear a rectangle of a target (resolve with clear enabled).
         void ClearRect(RenderTarget* rt, const Rect& r)
         {
             VkClearAttachment ca{};
             if (rt->depth)
             {
-                uint32_t v = s_regs[XE_GPU_REG_RB_DEPTH_CLEAR];
                 ca.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
-                float depth;
-                if (xenos::DepthRenderTargetFormat(rt->format) == xenos::DepthRenderTargetFormat::kD24FS8)
-                {
-                    // 20e4 float: 4-bit exponent (bias 15), 20-bit mantissa.
-                    uint32_t f24 = v >> 8;
-                    uint32_t e = f24 >> 20, m = f24 & 0xFFFFF;
-                    depth = e == 0 ? std::ldexp(float(m), -34) : std::ldexp(1.0f + float(m) / 1048576.0f, int(e) - 15);
-                }
-                else
-                {
-                    depth = float(v >> 8) / 16777215.0f;
-                }
-                ca.clearValue.depthStencil = { std::clamp(depth, 0.0f, 1.0f), v & 0xFF };
-#ifdef _WIN32
-                s_lastDepthClear[rt->base] = ca.clearValue.depthStencil;  // (see s_lastDepthClear)
-#endif
+                ca.clearValue.depthStencil = DepthClearValue(rt->format);
             }
             else
             {
@@ -5672,9 +9390,149 @@ void main()
                         }
                         break;
                     }
+            // NFSMW_LOG_UNTILED_AREA=1: each distinct pending clear (its
+            // target and rectangle, joined to the last one as above), once.
+            if (s_logUntiledArea)
+            {
+                uint64_t key = (uint64_t(rt->base) << 20) ^ (uint64_t(rt->pitch) << 1) ^ uint64_t(rt->depth);
+                for (int32_t v : { rect.offset.x, rect.offset.y, int32_t(rect.extent.width), int32_t(rect.extent.height) })
+                    key = key * 0x9E3779B97F4A7C15ull + uint64_t(uint32_t(v));
+                LogOnce((0x3Cull << 56) | (key & 0x00FFFFFFFFFFFFFFull), "pending clear: frame %llu target b%u p%u%s (host %ux%u%s): %ux%u@%d,%d",
+                    (unsigned long long)s_frame, rt->base, rt->pitch, rt->depth ? " (depth)" : "", rt->width, rt->height, rt->wide ? ", wide" : "",
+                    rect.extent.width, rect.extent.height, rect.offset.x, rect.offset.y);
+            }
             // A newer clear covering an older one replaces it.
             std::erase_if(s_pendingClears, [&](const PendingClear& pc) { return pc.rt == rt && Contains(rect, pc.rect); });
             s_pendingClears.push_back({ rt, rect, ca.clearValue });
+        }
+
+        // The vehicles' velocity (the motion vectors of objects, see
+        // kPipelineVariantVehicleVelocity): a host-only target of the
+        // picture's rows (720, where its depth target has 1024), attached as
+        // colour 3 of every draw into the scene, and cleared to "no object"
+        // (x = 1000) by the first of each picture. RG16F: the velocity in
+        // texture coordinates, where a vehicle was drawn. Every scene draw
+        // stays inside the picture (the captures' writes all do, split view
+        // included), so its rows are the ones the blur reads: a pass that
+        // would reach past them is clamped to them (BeginPass).
+        std::unique_ptr<RenderTarget> s_velocityTarget;
+        uint64_t s_velocityClearedPicture = ~0ull;
+        std::unique_ptr<RenderTarget> s_heldVelocityTarget;  // a paused picture's scene writes (HeldSceneVelocityTarget)
+        uint64_t s_heldVelocityClearedPicture = ~0ull;
+        std::array<motionvectors::BlurPause, motionvectors::kViewCount> s_blurPause;
+
+        // NFSMW_MV_JFA: the JFA velocity dilation of the picture's object velocities, read by the
+        // per-object blur (kPipelineVariantJfaBlur). 640x360 grid (the guest 1280x720 / 2): the
+        // ping-pong RGBA16F buffers hold each texel's chosen seed (seed texel x, seed texel y,
+        // velocity x, velocity y, velocity in picture pixels); `output` is the dilated object
+        // velocity in uv (x = 1000 where none). Created at the first dilation.
+        struct VelocityDilation
+        {
+            Image buffer[2];
+            Image output;
+            uint32_t width = 0, height = 0;
+            uint32_t passes = 0;
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+            uint64_t picture = ~0ull;  // the velocity picture (s_velocityClearedPicture) `output` was computed for
+        };
+        VelocityDilation s_dilation;
+
+        void ResetBlurPause()
+        {
+            for (auto& pause : s_blurPause)
+                pause.Reset();
+        }
+
+        bool HoldSceneVelocity()
+        {
+            const uint64_t picture = gpu::FrameCount();
+            const bool split = SplitFrame();
+            static bool previousSplit = false;
+            if (split != previousSplit)
+            {
+                ResetBlurPause();
+                previousSplit = split;
+            }
+            if (s_blurPause[0].Picture() != picture)
+            {
+                const size_t count = split ? 2 : 1;
+                for (size_t i = 0; i < count; ++i)
+                {
+                    motionvectors::BlurMotion motion;
+                    const bool have = motionvectors::LookupBlurMotion(picture, motion, i);
+                    s_blurPause[i].BeginPicture(picture, have ? &motion : nullptr,
+                        s_velocityClearedPicture, s_motionVectorsRequired);
+                }
+                if (split && s_blurPause[0].Holding() != s_blurPause[1].Holding())
+                    for (auto& pause : s_blurPause)
+                        pause.BeginPicture(picture, nullptr, s_velocityClearedPicture, true);
+            }
+            return s_blurPause[0].Holding() && (!split || s_blurPause[1].Holding());
+        }
+
+        // Every texel "no object" (x = 1000), outside a pass: from its resting
+        // layout and back (gpu/target_layouts.h; on most devices GENERAL).
+        void ClearVelocityTarget(const RenderTarget& rt, const char* which, uint64_t picture)
+        {
+            const VkImageLayout layout =
+                gpu::target_layouts::On(s_targetLayouts, false) ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+            Moves there(s_targetLayouts), back(s_targetLayouts);
+            there.Add(rt.image.image, false, VK_IMAGE_LAYOUT_UNDEFINED, layout);  // all of it is written
+            back.Add(rt.image.image, false, layout, RestLayout(false));
+            EndPass();
+            Begin();
+            if (there.count)
+                FullBarrier(there);
+            StepBegin(gpu::markers::Kind::Clear, "%s velocity target cleared for picture %llu", which, (unsigned long long)picture);
+            VkClearColorValue none{};
+            none.float32[0] = 1000.0f;
+            const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(s_cmd, rt.image.image, layout, &none, 1, &range);
+            FullBarrier(back);
+        }
+
+        RenderTarget* SceneVelocityTarget(bool wide)
+        {
+            if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+                for (auto& pause : s_blurPause)
+                    pause.NoteWrite();
+            if (!s_velocityTarget)
+            {
+                s_velocityTarget = CreateTarget(0, 0, false, 1280, wide, VK_FORMAT_R16G16_SFLOAT, 720);
+                s_velocityClearedPicture = ~0ull;
+            }
+            RenderTarget* rt = s_velocityTarget.get();
+            const uint64_t picture = gpu::FrameCount();
+            if (s_velocityClearedPicture != picture)
+            {
+                s_velocityClearedPicture = picture;
+                ClearVelocityTarget(*rt, "object", picture);
+            }
+            return rt;
+        }
+
+        // A paused picture holds the velocity image (s_blurPause: the blur samples it unchanged), so its
+        // scene draws write into this image of the same format instead. They keep the velocity attachment
+        // and shader variant they had while the game ran, and with them the pipelines already compiled: the
+        // plain versions they took without it were no motion variant and were skipped (the geometry gone)
+        // while the first pause compiled them.
+        RenderTarget* HeldSceneVelocityTarget(bool wide)
+        {
+            if (!s_heldVelocityTarget)
+            {
+                s_heldVelocityTarget = CreateTarget(0, 0, false, 1280, wide, VK_FORMAT_R16G16_SFLOAT, 720);
+                s_heldVelocityClearedPicture = ~0ull;
+            }
+            RenderTarget* rt = s_heldVelocityTarget.get();
+            const uint64_t picture = gpu::FrameCount();
+            if (s_heldVelocityClearedPicture != picture)
+            {
+                s_heldVelocityClearedPicture = picture;
+                ClearVelocityTarget(*rt, "held object", picture);
+            }
+            return rt;
         }
 
         // NFSMW_LOG_SHADOWMAP=1 (diagnostic): every 5 s, the first depth
@@ -5844,6 +9702,7 @@ void main()
             mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
             vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
             VkBufferCopy copy{ rangeBase, 0, rangeBytes };
+            StepBegin(gpu::markers::Kind::Copy, "NFSMW_SHADOWMAP probe: guest memory %08X (%u bytes) copied for the host", rangeBase, rangeBytes);
             vkCmdCopyBuffer(s_cmd, s_shared, p.buffer, 1, &copy);
             mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
             mb.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
@@ -5890,9 +9749,834 @@ void main()
                 p.srcBase, p.rect, p.frame, p.seconds }).detach();
         }
 
+        void CreateComputePipeline(const char* glsl, const VkDescriptorSetLayoutBinding* bindings, uint32_t bindingCount,
+            uint32_t pushSize, VkDescriptorSetLayout& setLayout, VkPipelineLayout& layout, VkPipeline& pipeline,
+            const char* preamble);
+
+        // ---------------------------------------------------------------
+        // Deferred shadow resolves (gpu/shadow_lend.h). NFSMW_SHADOW_DEFER=1
+        // (default on Apple and Android, the tile GPUs, and on Windows, where
+        // an Intel UHD 620 measured 4.4-5 ms less GPU time a frame in menus
+        // and 1.4-2.9 ms in races; 0 off, alt: in odd 120-frame [perf]
+        // windows only, for A/B in one run) where the device samples its
+        // depth format with linear filtering. On desktop Linux on by default
+        // with Turnip (the Steam Frame) and with RADV on a Steam Deck
+        // (ShadowDeferForDevice; gpu/shadow_defer_default.h): on the Frame at
+        // 1x the start line's GPU executing -0.58 ms (-6.2 %), the city drive
+        // +0.22 fps, at 2x the city +0.88 fps, the run ranges apart,
+        // NFSMW_SHADOW_VERIFY 0 texels differ in 11,432 resolves; at 2x +17
+        // [hitch] lines in the city at the same late-frame rate
+        // (measured on a Steam Frame, 2026-11-28). On a Steam Deck OLED
+        // handheld GPU executing -0.41 ms (-3.6 %), apart in 16 of 16 runs,
+        // no fps change, hitches no worse pooled; at 1080 +1.11 fps (+2.0 %),
+        // apart, the same clock and watts, one run of 5 with 9 [hitch] lines
+        // at its heaviest moment; 0 texels differ in 16,940 resolves
+        // (measured 2026-11-28; the LCD Deck not measured, the same APU family
+        // and driver). And on an Intel integrated GPU, as on Windows (the
+        // presenter's integratedGpuDefaults; GitHub #121: with the shadow
+        // map's copy and the five pass toggles, the second shadow-depth
+        // resolve 0.81-0.84 -> ~0.005 ms and GPU executing -1.3 to -2.6 ms a
+        // race frame on an Arrow Lake laptop with ANV, no error or dropped
+        // resolve). The Steam Machine (RADV, no gain measured), other Linux
+        // machines and drivers: off until measured there.
+        // All that is about the 360's own 1600x1600 map. A scaled one is
+        // sampled from its target's image on every device that can, so its
+        // resolves are put off on all of them (ShadowDeferOn(true)): at 2x the
+        // Steam Machine's GPU has 10 % less work a picture for it, at 3x 3 %,
+        // an M1 Pro 0 and 1 % (its busy time by its clock, 2026-12-29).
+        // NFSMW_SHADOW_VERIFY=1: each deferred resolve also runs (so the
+        // texture's own image holds the resolve's texels) and a compute pass
+        // compares every texel with the lent depth image; the [shadow] line
+        // counts texels and those whose stored value isn't exactly the
+        // resolve's packing of the lent depth.
+#if defined(__APPLE__) || defined(__ANDROID__) || defined(_WIN32)
+        constexpr int kShadowDeferDefault = 1;
+#else
+        constexpr int kShadowDeferDefault = 0;
+#endif
+#if defined(__linux__) && !defined(__ANDROID__)
+        // Off until the device is known: ShadowDeferForDevice (Initialize,
+        // before the first frame) turns it on with Turnip, with RADV on a
+        // Steam Deck, or on an Intel integrated GPU. The variable wins.
+        int s_shadowDefer = gpu::ShadowDeferValue(std::getenv("NFSMW_SHADOW_DEFER"), kShadowDeferDefault);
+        void ShadowDeferForDevice(uint32_t driverId, bool intelIntegrated)
+        {
+            const bool deck = video::ThisSteamDevice() == video::SteamDevice::Deck;
+            s_shadowDefer = gpu::ShadowDeferValue(std::getenv("NFSMW_SHADOW_DEFER"), gpu::ShadowDeferDefault(driverId, deck, intelIntegrated));
+            fprintf(stderr, "[renderer] shadow defer %s (%s; NFSMW_SHADOW_DEFER overrides)\n",
+                s_shadowDefer == 2 ? "alt" : s_shadowDefer ? "on" : "off", gpu::ShadowDeferWhy(driverId, deck, intelIntegrated));
+        }
+#else
+        const int s_shadowDefer = [] {
+            const char* v = std::getenv("NFSMW_SHADOW_DEFER");
+            return !v ? kShadowDeferDefault : std::strcmp(v, "alt") == 0 ? 2 : v[0] == '1' ? 1 : 0;
+        }();
+#endif
+        const bool s_shadowVerify = [] { const char* v = std::getenv("NFSMW_SHADOW_VERIFY"); return v && v[0] == '1'; }();
+        // NFSMW_SHADOW_DEFER_SCALED (gpu/shadow_lend.h ScaledGuestOnly).
+        const int s_shadowDeferScaled = [] { const char* v = std::getenv("NFSMW_SHADOW_DEFER_SCALED"); return v ? std::atoi(v) : -1; }();
+        bool ShadowDeferOn(bool scaled = false)
+        {
+            // (A scaled map: whatever the device's default, unless set by hand.)
+            static const bool byHand = std::getenv("NFSMW_SHADOW_DEFER") != nullptr;
+            const int on = scaled && !byHand ? 1 : s_shadowDefer;
+            if (!on || s_logShadowMap || s_textureVerify || s_exp != 0 || (on == 2 && s_frame / 120 % 2 == 0))
+                return false;
+            static bool logged = false;
+            const bool sampleable = DepthSampleable();
+            if (!logged)
+            {
+                logged = true;
+                fprintf(stderr, "[renderer] deferred shadow resolves%s: D32_SFLOAT_S8_UINT features 0x%x (%s)\n",
+                    s_shadowDefer == 2 ? " (NFSMW_SHADOW_DEFER=alt: odd windows)" : "", unsigned(s_depthFeatures),
+                    sampleable ? "its depth sampled in place" : "no linear filtering of depth: resolved as before");
+            }
+            return sampleable;
+        }
+
+        struct ShadowLend
+        {
+            std::shared_ptr<PooledDepth> src;  // the target's image as the resolve read it (never written since)
+            ResolveConstants rc{};             // the resolve as it would have run (guest memory and the texture)
+            gpu::RenderScale scale;            // the target's (not 1x: guest memory alone is owed)
+            gpu::shadow_lend::WriteSet writes;
+            uint32_t rangeBase = 0, rangeBytes = 0;
+            uint64_t written = 0;              // MarkWritten's sequence for the range
+            Texture* texture = nullptr;        // samples src (null: has its own texels)
+            bool guestOwed = true;             // guest memory not written yet
+        };
+        std::vector<ShadowLend> s_lends;
+        // The [shadow] line: deferred resolves, fresh target images, deferred
+        // resolves run (their texture part, their guest part, for a vertex
+        // fetch), guest parts superseded by the same resolve again or dropped
+        // for a CPU store; NFSMW_SHADOW_VERIFY's counts.
+        struct LendCounts { uint64_t deferred, fresh, copies, textureRuns, guestRuns, vertexRuns, superseded, cpuDropped; } s_lendCounts{};
+        // NFSMW_SHADOW_COPY (LendTargetWrite): a lent target drawn into again
+        // goes on in a copy of its image; both resolves stay deferred. On
+        // Windows on by default with the Intel integrated-GPU profile
+        // (PassDefaultsForDevice; gpu/shadow_copy_default.h): on a UHD 620
+        // in the race's HIGH scene -1.33 ms GPU executing and +0.96 fps, 5
+        // runs an arm with their ranges apart, no added hitches, the copy
+        // check 0 depth and 0 stencil texels differ in 3,284 copies; the LOW
+        // scene not measured (a ThinkPad T14, 2026-11-28). On desktop Linux
+        // the same on an Intel integrated GPU (GitHub #121: an Arrow Lake
+        // laptop with ANV, with deferred shadow resolves and the five pass
+        // toggles). Off everywhere else (on an M1 Pro the copy cost what the
+        // resolve did; other Linux GPUs unmeasured). The variable wins.
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+        bool s_shadowCopy = gpu::ShadowCopyOn(std::getenv("NFSMW_SHADOW_COPY"), false);
+#else
+        const bool s_shadowCopy = [] { const char* v = std::getenv("NFSMW_SHADOW_COPY"); return v && v[0] == '1'; }();
+#endif
+        // (NFSMW_SHADOW_COPY=alt: in odd 120-frame [perf] windows only, for A/B
+        // in one run, as NFSMW_SHADOW_DEFER=alt.)
+        bool ShadowCopyNow()
+        {
+            static const bool alt = [] { const char* v = std::getenv("NFSMW_SHADOW_COPY"); return v && std::strcmp(v, "alt") == 0; }();
+            return alt ? s_frame / 120 % 2 != 0 : s_shadowCopy;
+        }
+        const bool s_shadowCopyMutate = [] { const char* v = std::getenv("NFSMW_SHADOW_COPY_VERIFY_MUTATE"); return v && v[0] == '1'; }();
+
+        VkImageView LendView(PooledDepth& d, uint32_t swizzle)
+        {
+            auto& view = d.views[swizzle];
+            if (view)
+                return view;
+            auto mapped = gpu::shadow_lend::DepthSwizzle(swizzle);
+            auto comp = [](gpu::shadow_lend::Component c) {
+                return c == gpu::shadow_lend::Component::kR ? VK_COMPONENT_SWIZZLE_R
+                    : c == gpu::shadow_lend::Component::kOne ? VK_COMPONENT_SWIZZLE_ONE : VK_COMPONENT_SWIZZLE_ZERO;
+            };
+            VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+            vci.image = d.image.image;
+            vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vci.format = d.format;
+            vci.components = { comp(mapped[0]), comp(mapped[1]), comp(mapped[2]), comp(mapped[3]) };
+            vci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+            Check(vkCreateImageView(s_dev, &vci, nullptr, &view), "vkCreateImageView(lent depth)");
+            LogOnce(0x2A00 + (swizzle & 0xFFF), "deferred shadow resolve: a texture samples a depth image in place (swizzle %03X -> %d%d%d%d)",
+                swizzle & 0xFFF, int(mapped[0]), int(mapped[1]), int(mapped[2]), int(mapped[3]));
+            return view;
+        }
+
+        // Runs `L`'s texture part (if its texture still samples src) and its
+        // guest part (if owed), as the resolve would have recorded them.
+        void RunLend(ShadowLend& L, bool texture, bool guest)
+        {
+            texture = texture && L.texture;
+            guest = guest && L.guestOwed;
+            if (guest && writewatch::WrittenSince(L.rangeBase, L.rangeBytes, L.written))
+            {
+                // A CPU store since the resolve: it came later, so it wins
+                // (writing the resolve's bytes now would undo it).
+                LogOnce((0x2Bull << 56) | L.rangeBase, "deferred shadow resolve to %08X: the CPU wrote its memory since: its guest part dropped",
+                    L.rc.destBase);
+                s_lendCounts.cpuDropped++;
+                L.guestOwed = false;
+                guest = false;
+            }
+            if (texture || guest)
+            {
+                EndPass();
+                Begin();
+                ResolveConstants rc = L.rc;
+                rc.texWrite = texture ? 1u : 0u;
+                if (!guest)
+                    rc.flags |= 4u;  // the texture alone
+                VkDescriptorImageInfo ii{ VK_NULL_HANDLE, L.src->sampleView, RestLayout(true) };
+                VkDescriptorImageInfo ti{ VK_NULL_HANDLE, texture ? L.texture->storeViews[0] : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
+                VkDescriptorImageInfo hi{ VK_NULL_HANDLE, s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
+                VkDescriptorBufferInfo pool = DummyStorage(s_scaled.pool);
+                VkDescriptorBufferInfo table = DummyStorage(s_scaled.table);
+                VkWriteDescriptorSet w[9]{};
+                w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1,
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr };
+                w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1,
+                    VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ii, nullptr, nullptr };
+                w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1,
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &pool, nullptr };
+                w[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1,
+                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &table, nullptr };
+                w[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1,
+                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ti, nullptr, nullptr };
+                w[5] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1,
+                    VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hi, nullptr, nullptr };
+                s_stateEpoch++;
+                StepBegin(gpu::markers::Kind::Resolve, "a deferred shadow resolve run: %ux%u depth -> %08X (%s%s)", rc.width, rc.height,
+                    rc.destBase, texture ? "its texture" : "", guest ? (texture ? " and guest memory" : "guest memory") : "");
+                // (A scaled one through its scale's pipeline, as Resolve.)
+                const bool oneRead = ScaledWordFor(L.scale) == ScaledWord::kOneRead;
+                const VkPipelineLayout layout = oneRead ? s_resolveOneReadLayout : s_resolveLayout;
+                if (oneRead)
+                {
+                    ii.sampler = s_resolveSamplers[0];
+                    w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                    rc.flags |= 8u;
+                }
+                const ResolveForm form = ResolveFormFor(false, L.scale, rc);
+                vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, form.pipeline);
+                s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, layout, 0, AddSharedParts(w, 6), w);
+                vkCmdPushConstants(s_cmd, layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, L.scale.IsOne() ? s_resolvePush : uint32_t(sizeof(ResolveConstants)), &rc);
+                vkCmdDispatch(s_cmd, form.wide ? (rc.width + 31) / 32 : (rc.width + 7) / 8, form.wide ? (rc.height + 1) / 2 : (rc.height + 7) / 8, 1);
+                ResolveBarrier(guest ? L.rangeBase : 0, guest ? L.rangeBytes : 0, texture ? L.texture->guestStart : 0);
+                if (guest)
+                {
+                    GuardGpu(L.rangeBase, L.rangeBytes, true, "resolve");
+                    writewatch::MarkGpuOwned(L.rangeBase, L.rangeBytes);
+                    s_lendCounts.guestRuns++;
+                }
+                if (texture)
+                    s_lendCounts.textureRuns++;
+                // (No SubmitIfStarving: callers go on recording into this
+                // command buffer, BeginPass among them.)
+            }
+            if (texture)
+            {
+                L.texture->lend.reset();
+                L.texture = nullptr;
+            }
+            if (guest)
+                L.guestOwed = false;
+        }
+
+        void LendCollect()
+        {
+            std::erase_if(s_lends, [](const ShadowLend& L) { return !L.texture && !L.guestOwed; });
+        }
+
+        void LendGuestRead(uint32_t base, uint32_t size)
+        {
+            if (s_lends.empty() || size == 0)
+                return;
+            base &= 0x1FFFFFFF;
+            bool ran = false;
+            for (ShadowLend& L : s_lends)
+                if (L.guestOwed && uint64_t(base) < uint64_t(L.rangeBase) + L.rangeBytes && uint64_t(L.rangeBase) < uint64_t(base) + size)
+                {
+                    RunLend(L, false, true);
+                    ran = true;
+                }
+            if (ran)
+                LendCollect();
+        }
+
+        void LendTextureWrite(Texture& t, bool whole)
+        {
+            if (!t.lend)
+                return;
+            for (ShadowLend& L : s_lends)
+                if (L.texture == &t)
+                {
+                    if (!whole)
+                        RunLend(L, true, false);
+                    L.texture = nullptr;
+                }
+            t.lend.reset();
+            LendCollect();
+        }
+
+        void LendTextureGone(Texture& t)
+        {
+            for (ShadowLend& L : s_lends)
+                if (L.texture == &t)
+                    L.texture = nullptr;
+            t.lend.reset();
+            LendCollect();
+        }
+
+        // A fresh image for `rt` (the pool's, or a new one): this pass clears
+        // all of it.
+        void FreshTargetImage(RenderTarget& rt)
+        {
+            PooledDepth* d = nullptr;
+            auto& pool = DepthPool();
+            for (auto it = pool.begin(); it != pool.end(); ++it)
+                if ((*it)->format == rt.vkFormat && (*it)->width == rt.width && (*it)->height == rt.height)
+                {
+                    d = *it;
+                    pool.erase(it);
+                    break;
+                }
+            if (!d)
+            {
+                d = new PooledDepth;
+                d->format = rt.vkFormat;
+                d->width = rt.width;
+                d->height = rt.height;
+                VkImageAspectFlags aspect = VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+                d->image = CreateImage(VK_IMAGE_TYPE_2D, rt.vkFormat, { rt.width, rt.height, 1 }, 1,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_IMAGE_VIEW_TYPE_2D, aspect);
+                VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+                vci.image = d->image.image;
+                vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vci.format = rt.vkFormat;
+                vci.subresourceRange = { VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1 };
+                Check(vkCreateImageView(s_dev, &vci, nullptr, &d->sampleView), "vkCreateImageView(pooled depth)");
+                ToGeneral(d->image.image, aspect, 1, RestLayout(true));
+                fprintf(stderr, "[renderer] deferred shadow resolves: depth image %u made (%ux%u)\n", ++s_lendImages, rt.width, rt.height);
+            }
+            rt.shared = ShareDepth(d);
+            rt.image = d->image;
+            rt.sampleView = d->sampleView;
+            s_lendCounts.fresh++;
+        }
+
+        // NFSMW_SHADOW_VERIFY with NFSMW_SHADOW_COPY (or a direct shadow
+        // sample's snapshot): right after the copy, before anything draws into
+        // it, a compute pass compares the copy with the image it was copied
+        // from, texel by texel: the depth's float bits and the stencil.
+        const char* kShadowCopyVerifyGlsl = R"(#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D depthFrom;
+layout(set = 0, binding = 1) uniform texture2D depthCopy;
+layout(set = 0, binding = 2) uniform utexture2D stencilFrom;
+layout(set = 0, binding = 3) uniform utexture2D stencilCopy;
+layout(std430, set = 0, binding = 4) buffer Counts { uint compared, depthDiffer, stencilDiffer; } c;
+layout(push_constant) uniform P { uint width, height; } p;
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.width || id.y >= p.height) return;
+    uint a = floatBitsToUint(texelFetch(depthFrom, ivec2(id), 0).r);
+    uint b = floatBitsToUint(texelFetch(depthCopy, ivec2(id), 0).r);
+    uint sa = texelFetch(stencilFrom, ivec2(id), 0).r;
+    uint sb = texelFetch(stencilCopy, ivec2(id), 0).r;
+    atomicAdd(c.compared, 1u);
+    if (a != b) atomicAdd(c.depthDiffer, 1u);
+    if (sa != sb) atomicAdd(c.stencilDiffer, 1u);
+}
+)";
+        VkPipeline s_shadowCopyVerifyPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_shadowCopyVerifyLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_shadowCopyVerifySetLayout = VK_NULL_HANDLE;
+        VkBuffer s_shadowCopyVerifyBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory s_shadowCopyVerifyMemory = VK_NULL_HANDLE;
+        volatile uint32_t* s_shadowCopyVerifyCounts = nullptr;  // (GPU) texels compared, depth differ, stencil differ
+        uint64_t s_shadowCopyVerifyRuns = 0;                     // copies compared
+        // Draws into a 1600-pitch depth target (the sun shadow map's) with
+        // the stencil test on, and all draws into one (NFSMW_SHADOW_VERIFY
+        // only): whether the copy's stencil matters to the cars' pass.
+        uint64_t s_shadowTargetDraws = 0, s_shadowTargetStencilDraws = 0;
+
+        VkImageView StencilView(PooledDepth& d)
+        {
+            if (!d.stencilView)
+            {
+                VkImageViewCreateInfo vci{ VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+                vci.image = d.image.image;
+                vci.viewType = VK_IMAGE_VIEW_TYPE_2D;
+                vci.format = d.format;
+                vci.subresourceRange = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 };
+                Check(vkCreateImageView(s_dev, &vci, nullptr, &d.stencilView), "vkCreateImageView(shadow copy verify stencil)");
+            }
+            return d.stencilView;
+        }
+
+        void ShadowCopyVerify(PooledDepth& from, PooledDepth& copy)
+        {
+            if (!s_shadowCopyVerifyPipeline)
+            {
+                VkDescriptorSetLayoutBinding b[5] = {
+                    { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 2, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 3, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 4, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                CreateComputePipeline(kShadowCopyVerifyGlsl, b, 5, 8, s_shadowCopyVerifySetLayout, s_shadowCopyVerifyLayout,
+                    s_shadowCopyVerifyPipeline, "");
+                VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+                bci.size = 256;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_shadowCopyVerifyBuffer), "vkCreateBuffer(shadow copy verify)");
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, s_shadowCopyVerifyBuffer, &req);
+                VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                Check(vkAllocateMemory(s_dev, &mai, nullptr, &s_shadowCopyVerifyMemory), "vkAllocateMemory(shadow copy verify)");
+                vkBindBufferMemory(s_dev, s_shadowCopyVerifyBuffer, s_shadowCopyVerifyMemory, 0);
+                void* map = nullptr;
+                Check(vkMapMemory(s_dev, s_shadowCopyVerifyMemory, 0, VK_WHOLE_SIZE, 0, &map), "vkMapMemory(shadow copy verify)");
+                memset(map, 0, 256);
+                s_shadowCopyVerifyCounts = static_cast<volatile uint32_t*>(map);
+                fprintf(stderr, "[renderer] NFSMW_SHADOW_VERIFY: each shadow depth copy is compared with its source (depth bits and stencil)%s\n",
+                    s_shadowCopyMutate ? " (NFSMW_SHADOW_COPY_VERIFY_MUTATE: each copy overwritten first, a test of the check)" : "");
+            }
+            EndPass();
+            Begin();
+            VkDescriptorImageInfo da{ VK_NULL_HANDLE, from.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo db{ VK_NULL_HANDLE, copy.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo sa{ VK_NULL_HANDLE, StencilView(from), VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo sb{ VK_NULL_HANDLE, StencilView(copy), VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo bi{ s_shadowCopyVerifyBuffer, 0, 16 };
+            VkWriteDescriptorSet w[5]{};
+            w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &da, nullptr, nullptr };
+            w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &db, nullptr, nullptr };
+            w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sa, nullptr, nullptr };
+            w[3] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &sb, nullptr, nullptr };
+            w[4] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr };
+            s_stateEpoch++;
+            uint32_t size[2] = { std::min(from.width, copy.width), std::min(from.height, copy.height) };
+            StepBegin(gpu::markers::Kind::Compute, "NFSMW_SHADOW_VERIFY: a shadow depth copy compared with its source (%ux%u)", size[0], size[1]);
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_shadowCopyVerifyPipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_shadowCopyVerifyLayout, 0, 5, w);
+            vkCmdPushConstants(s_cmd, s_shadowCopyVerifyLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, size);
+            vkCmdDispatch(s_cmd, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
+            FullBarrier();
+            s_shadowCopyVerifyRuns++;
+        }
+
+        void LendTargetWrite(RenderTarget* rt, bool whole)
+        {
+            const bool lent = rt->shared && rt->shared.use_count() > 1;
+            const bool directShadowSnapshot = rt->shared && std::any_of(s_shadowTargetsByResolve.begin(), s_shadowTargetsByResolve.end(),
+                [&](const auto& entry) { return entry.second.depth == rt->shared; });
+            switch (gpu::shadow_lend::BeforeTargetWrite(lent, whole))
+            {
+            case gpu::shadow_lend::TargetWrite::kInPlace:
+                return;
+            case gpu::shadow_lend::TargetWrite::kFreshImage:
+                FreshTargetImage(*rt);
+                return;
+            case gpu::shadow_lend::TargetWrite::kRunDeferred:
+#ifdef __ANDROID__
+                // NFSMW_SHADOW_CARRY: the target goes on in a fresh image with
+                // the stencil copied; BeginPass's first draw writes the depth.
+                if (gpu::tiler::LevelAt(s_shadowCarry, s_tilerFrame) && !s_shadowCopy && !directShadowSnapshot)
+                {
+                    if (s_carry.areaWhole && rt->depth && rt->vkFormat == VK_FORMAT_D32_SFLOAT_S8_UINT && !rt->msImage.image &&
+                        !s_shadowVerify && !s_uaVerify && ShadowCarryReady())
+                    {
+                        std::shared_ptr<PooledDepth> old = rt->shared;
+                        FreshTargetImage(*rt);
+                        FullBarrier();
+                        VkImageCopy region{};
+                        region.srcSubresource = { VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 };
+                        region.dstSubresource = region.srcSubresource;
+                        region.extent = { rt->width, rt->height, 1 };
+                        StepBegin(gpu::markers::Kind::Copy, "NFSMW_SHADOW_CARRY: a lent depth target's stencil (base %u pitch %u, %ux%u) copied into a "
+                            "fresh image", rt->base, rt->pitch, rt->width, rt->height);
+                        vkCmdCopyImage(s_cmd, old->image.image, VK_IMAGE_LAYOUT_GENERAL, rt->image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
+                        FullBarrier();
+                        s_carry.carried++;
+                        if (s_carry.verify)
+                        {
+                            // NFSMW_SHADOW_CARRY_VERIFY=1: the depth carried by a
+                            // pass of its own, then the image compared with the
+                            // lent one texel by texel (ShadowCopyVerify: the
+                            // depth's bits, the stencil); the pass then loads it.
+                            VkRenderingAttachmentInfoKHR none[4]{};
+                            for (auto& c : none)
+                                c.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR;
+                            VkRenderingAttachmentInfoKHR d{ VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+                            d.imageView = rt->image.view;
+                            d.imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+                            d.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+                            d.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+                            VkRenderingAttachmentInfoKHR sten = d;
+                            sten.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+                            VkRenderingInfoKHR ri{ VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+                            ri.renderArea = { { 0, 0 }, { rt->width, rt->height } };
+                            ri.layerCount = 1;
+                            ri.colorAttachmentCount = 4;
+                            ri.pColorAttachments = none;
+                            ri.pDepthAttachment = &d;
+                            ri.pStencilAttachment = &sten;
+                            s_vk->cmdBeginRendering(s_cmd, &ri);
+                            ShadowCarryDraw(*old, rt->width, rt->height);
+                            s_vk->cmdEndRendering(s_cmd);
+                            FullBarrier();
+                            ShadowCopyVerify(*old, *rt->shared);
+                            return;
+                        }
+                        s_carry.from = std::move(old);
+                        return;
+                    }
+                    s_carry.refused++;
+                }
+#endif
+                if (ShadowCopyNow() || directShadowSnapshot)
+                {
+                    // NFSMW_SHADOW_COPY=1: the target goes on in a copy of
+                    // its image instead; or, a direct shadow sample still
+                    // uses this image, so preserve it while rendering on.
+                    std::shared_ptr<PooledDepth> old = rt->shared;
+                    FreshTargetImage(*rt);
+                    const bool moved = s_targetLayouts & 2;
+                    const VkImageLayout fromLayout = moved ? VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                    const VkImageLayout toLayout = moved ? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+                    Moves copy(s_targetLayouts), rest(s_targetLayouts);
+                    copy.Add(old->image.image, true, RestLayout(true), fromLayout);
+                    copy.Add(rt->image.image, true, VK_IMAGE_LAYOUT_UNDEFINED, toLayout);
+                    rest.Add(old->image.image, true, fromLayout, RestLayout(true));
+                    rest.Add(rt->image.image, true, toLayout, RestLayout(true));
+                    FullBarrier(copy);
+                    VkImageCopy region{};
+                    region.srcSubresource = { VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1 };
+                    region.dstSubresource = region.srcSubresource;
+                    region.extent = { rt->width, rt->height, 1 };
+                    StepBegin(gpu::markers::Kind::Copy, "a lent depth target (base %u pitch %u, %ux%u) copied into a fresh image", rt->base, rt->pitch,
+                        rt->width, rt->height);
+                    vkCmdCopyImage(s_cmd, old->image.image, fromLayout, rt->image.image, toLayout, 1, &region);
+                    FullBarrier(rest);
+                    if (s_shadowVerify)
+                    {
+                        // NFSMW_SHADOW_COPY_VERIFY_MUTATE=1 (a test of the
+                        // check, with NFSMW_SHADOW_VERIFY only): the copy is
+                        // overwritten (depth 0.5, stencil 0x5A) before it is
+                        // compared, so the check must count texels that
+                        // differ. The cars' shadows are wrong with it.
+                        if (s_shadowCopyMutate)
+                        {
+                            const VkClearDepthStencilValue bad{ 0.5f, 0x5A };
+                            const VkImageSubresourceRange range{ VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1 };
+                            StepBegin(gpu::markers::Kind::Clear, "NFSMW_SHADOW_COPY_VERIFY_MUTATE: the depth copy overwritten (%ux%u)", rt->width, rt->height);
+                            vkCmdClearDepthStencilImage(s_cmd, rt->image.image, VK_IMAGE_LAYOUT_GENERAL, &bad, 1, &range);
+                            FullBarrier();
+                        }
+                        ShadowCopyVerify(*old, *rt->shared);
+                    }
+                    s_lendCounts.copies++;
+                    return;
+                }
+                for (ShadowLend& L : s_lends)
+                    if (L.src == rt->shared)
+                        RunLend(L, true, true);
+                LendCollect();
+                // Whatever still holds it now (nothing should) gets the old
+                // image's contents only through a fresh copy: not done; log.
+                if (rt->shared.use_count() > 1)
+                    LogOnce(0x2C00, "deferred shadow resolve: target b%u still lent after its resolves ran", rt->base);
+                return;
+            }
+        }
+
+        // Before a draw whose vertex shader fetches vertices or indices from
+        // memory a deferred resolve still owes (never seen: they're shadow
+        // maps): its guest part, then a full barrier.
+        void LendVertexCheck(uint32_t indexBase, uint32_t indexBytes)
+        {
+            if (s_lends.empty())
+                return;
+            bool owed = false;
+            auto overlaps = [&](uint32_t base, uint32_t size) {
+                base &= 0x1FFFFFFF;
+                for (const ShadowLend& L : s_lends)
+                    if (L.guestOwed && size && uint64_t(base) < uint64_t(L.rangeBase) + L.rangeBytes && uint64_t(L.rangeBase) < uint64_t(base) + size)
+                        return true;
+                return false;
+            };
+            for (uint32_t word = 0; word < 3 && !owed; word++)
+                for (uint32_t bits = s_vs->info.vertexFetchConstants[word]; bits && !owed; bits &= bits - 1)
+                {
+                    const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + (word * 32 + uint32_t(__builtin_ctz(bits))) * 2];
+                    owed = overlaps(vf[0] & 0x1FFFFFFC, ((vf[1] >> 2) & 0xFFFFFF) * 4);
+                }
+            owed = owed || overlaps(indexBase, indexBytes);
+            if (!owed)
+                return;
+            LogOnce(0x2D00, "deferred shadow resolve: a draw fetches vertices or indices from its memory: its guest part runs first");
+            for (ShadowLend& L : s_lends)
+                if (L.guestOwed)
+                    RunLend(L, false, true);
+            LendCollect();
+            s_lendCounts.vertexRuns++;
+            EndPass();
+            Begin();
+            FullBarrier();
+        }
+
+        // NFSMW_SHADOW_VERIFY: compares a texture's own texels (the resolve's)
+        // with the lent depth image's, texel by texel.
+        const char* kShadowVerifyGlsl = R"(#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D depthImage;
+layout(set = 0, binding = 1, r32ui) readonly uniform uimage2D texels;
+layout(std430, set = 0, binding = 2) buffer Counts { uint compared, differ, maxDiffBits; } c;
+layout(push_constant) uniform P { uint width, height; } p;
+)" GLSL_DEPTH24_PACK R"(
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.width || id.y >= p.height) return;
+    float d = texelFetch(depthImage, ivec2(id), 0).r;
+    // What the resolve stores for d (its D24 word, then the untile's float).
+    uint expect = floatBitsToUint(float(packDepth24(d)) / 16777215.0);
+    uint stored = imageLoad(texels, ivec2(id)).r;
+    atomicAdd(c.compared, 1u);
+    if (stored != expect) atomicAdd(c.differ, 1u);
+    // |d - stored| (non-negative floats order as their bits).
+    atomicMax(c.maxDiffBits, floatBitsToUint(abs(d - uintBitsToFloat(stored))));
+}
+)";
+        VkPipeline s_shadowVerifyPipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_shadowVerifyLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_shadowVerifySetLayout = VK_NULL_HANDLE;
+        VkBuffer s_shadowVerifyBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory s_shadowVerifyMemory = VK_NULL_HANDLE;
+        volatile uint32_t* s_shadowVerifyCounts = nullptr;  // (GPU) texels compared, differ, max |d - stored| (float bits)
+        uint64_t s_shadowVerifyRuns = 0;                     // resolves compared
+
+        void ShadowVerify(PooledDepth& src, Texture& t)
+        {
+            if (!s_shadowVerifyPipeline)
+            {
+                VkDescriptorSetLayoutBinding b[3] = {
+                    { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                CreateComputePipeline(kShadowVerifyGlsl, b, 3, 8, s_shadowVerifySetLayout, s_shadowVerifyLayout, s_shadowVerifyPipeline, "");
+                VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+                bci.size = 256;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_shadowVerifyBuffer), "vkCreateBuffer(shadow verify)");
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, s_shadowVerifyBuffer, &req);
+                VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                Check(vkAllocateMemory(s_dev, &mai, nullptr, &s_shadowVerifyMemory), "vkAllocateMemory(shadow verify)");
+                vkBindBufferMemory(s_dev, s_shadowVerifyBuffer, s_shadowVerifyMemory, 0);
+                void* map = nullptr;
+                Check(vkMapMemory(s_dev, s_shadowVerifyMemory, 0, VK_WHOLE_SIZE, 0, &map), "vkMapMemory(shadow verify)");
+                memset(map, 0, 256);
+                s_shadowVerifyCounts = static_cast<volatile uint32_t*>(map);
+            }
+            EndPass();
+            Begin();
+            VkDescriptorImageInfo di{ VK_NULL_HANDLE, src.sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo ti{ VK_NULL_HANDLE, t.storeViews[0], VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo bi{ s_shadowVerifyBuffer, 0, 16 };
+            VkWriteDescriptorSet w[3]{};
+            w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &di, nullptr, nullptr };
+            w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &ti, nullptr, nullptr };
+            w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr };
+            s_stateEpoch++;
+            StepBegin(gpu::markers::Kind::Compute, "NFSMW_SHADOW_VERIFY: a deferred shadow resolve's image checked (%ux%u)", t.width, t.height);
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_shadowVerifyPipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_shadowVerifyLayout, 0, 3, w);
+            uint32_t size[2] = { t.width, t.height };
+            vkCmdPushConstants(s_cmd, s_shadowVerifyLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, size);
+            vkCmdDispatch(s_cmd, (t.width + 7) / 8, (t.height + 7) / 8, 1);
+            FullBarrier();
+            s_shadowVerifyRuns++;
+        }
+
+        // NFSMW_UNTILED_AREA_VERIFY: a rectangle of a target and of its twin,
+        // compared bit for bit (a depth target's depth alone), into running
+        // counts: texels compared, texels that differ, and the first one
+        // (the dispatch's tag, its x and y).
+        const char* kTwinCompareGlsl = R"(#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform texture2D target;
+layout(set = 0, binding = 1) uniform texture2D twin;
+layout(std430, set = 0, binding = 2) buffer Counts { uint compared, differ, firstSet, firstTag, firstX, firstY, samples, maxDiff; uint s[768]; } c;
+layout(push_constant) uniform P { int x0, y0; uint width, height, tag, depthOnly; } p;
+void main()
+{
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= p.width || id.y >= p.height) return;
+    ivec2 q = ivec2(p.x0, p.y0) + ivec2(id);
+    vec4 fa = texelFetch(target, q, 0), fb = texelFetch(twin, q, 0);
+    uvec4 a = floatBitsToUint(fa);
+    uvec4 b = floatBitsToUint(fb);
+    atomicAdd(c.compared, 1u);
+    bool same = p.depthOnly != 0u ? a.x == b.x : a == b;
+    if (!same)
+    {
+        atomicAdd(c.differ, 1u);
+        vec4 d = abs(fa - fb);
+        float m = p.depthOnly != 0u ? d.x : max(max(d.x, d.y), max(d.z, d.w));
+        atomicMax(c.maxDiff, floatBitsToUint(m));
+        if (atomicCompSwap(c.firstSet, 0u, 1u) == 0u)
+        {
+            c.firstTag = p.tag;
+            c.firstX = uint(q.x);
+            c.firstY = uint(q.y);
+        }
+        uint k = atomicAdd(c.samples, 1u);
+        if (k < 64u)
+        {
+            c.s[k * 12u + 0u] = p.tag;
+            c.s[k * 12u + 1u] = uint(q.x);
+            c.s[k * 12u + 2u] = uint(q.y);
+            for (uint i = 0u; i < 4u; i++)
+            {
+                c.s[k * 12u + 3u + i] = a[i];
+                c.s[k * 12u + 7u + i] = b[i];
+            }
+            c.s[k * 12u + 11u] = p.depthOnly;
+        }
+    }
+}
+)";
+        VkPipeline s_twinComparePipeline = VK_NULL_HANDLE;
+        VkPipelineLayout s_twinCompareLayout = VK_NULL_HANDLE;
+        VkDescriptorSetLayout s_twinCompareSetLayout = VK_NULL_HANDLE;
+        VkBuffer s_twinCompareBuffer = VK_NULL_HANDLE;
+        VkDeviceMemory s_twinCompareMemory = VK_NULL_HANDLE;
+        volatile uint32_t* s_twinCompareCounts = nullptr;  // (GPU) compared, differ, firstSet, firstTag, firstX, firstY, samples, maxDiff, 64 x 12 words
+
+        // Before a resolve reads `read` (host pixels) of `source`.
+        void TwinCompare(RenderTarget* source, const VkRect2D& read)
+        {
+            if (!source->twinOk || !read.extent.width || !read.extent.height)
+                return;
+            if (!s_twinComparePipeline)
+            {
+                VkDescriptorSetLayoutBinding b[3] = {
+                    { 0, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                CreateComputePipeline(kTwinCompareGlsl, b, 3, 24, s_twinCompareSetLayout, s_twinCompareLayout, s_twinComparePipeline, "");
+                VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+                bci.size = 4096;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_twinCompareBuffer), "vkCreateBuffer(twin compare)");
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, s_twinCompareBuffer, &req);
+                VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                Check(vkAllocateMemory(s_dev, &mai, nullptr, &s_twinCompareMemory), "vkAllocateMemory(twin compare)");
+                vkBindBufferMemory(s_dev, s_twinCompareBuffer, s_twinCompareMemory, 0);
+                void* map = nullptr;
+                Check(vkMapMemory(s_dev, s_twinCompareMemory, 0, VK_WHOLE_SIZE, 0, &map), "vkMapMemory(twin compare)");
+                memset(map, 0, 4096);
+                s_twinCompareCounts = static_cast<volatile uint32_t*>(map);
+            }
+            EndPass();
+            Begin();
+            FullBarrier();
+            VkDescriptorImageInfo ai{ VK_NULL_HANDLE, source->sampleView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo bi{ VK_NULL_HANDLE, source->twinSample, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo ci{ s_twinCompareBuffer, 0, 32 + 768 * 4 };
+            VkWriteDescriptorSet w[3]{};
+            w[0] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &ai, nullptr, nullptr };
+            w[1] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, &bi, nullptr, nullptr };
+            w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ci, nullptr };
+            s_stateEpoch++;
+            StepBegin(gpu::markers::Kind::Compute, "NFSMW_UNTILED_AREA_VERIFY: target b%u p%u and its twin compared (%ux%u)", source->base, source->pitch,
+                read.extent.width, read.extent.height);
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_twinComparePipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_twinCompareLayout, 0, 3, w);
+            const uint32_t pcv[6] = { uint32_t(read.offset.x), uint32_t(read.offset.y), read.extent.width, read.extent.height,
+                (source->base << 16) | (source->pitch << 1) | uint32_t(source->depth), source->depth ? 1u : 0u };
+            vkCmdPushConstants(s_cmd, s_twinCompareLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pcv), pcv);
+            vkCmdDispatch(s_cmd, (read.extent.width + 7) / 8, (read.extent.height + 7) / 8, 1);
+            FullBarrier();
+            s_twinCounts.resolves++;
+            // NFSMW_UNTILED_AREA_VERIFY_DUMP=<frame>: in that frame, each
+            // 8-bit colour rectangle compared is also saved from the target
+            // and from its twin (build/twin-f<frame>-<n>-b<base>p<pitch>-
+            // <target|twin>.ppm; the GPU waited for once a rectangle).
+            static const int64_t dumpFrame = [] { const char* v = std::getenv("NFSMW_UNTILED_AREA_VERIFY_DUMP"); return v ? std::atoll(v) : -1; }();
+            static int dumped = 0;
+            if (int64_t(s_frame) == dumpFrame && !source->depth && source->vkFormat == VK_FORMAT_R8G8B8A8_UNORM && dumped < 16)
+            {
+                const VkDeviceSize one = VkDeviceSize(read.extent.width) * read.extent.height * 4;
+                VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+                bci.size = 2 * one;
+                bci.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+                VkBuffer buf = VK_NULL_HANDLE;
+                Check(vkCreateBuffer(s_dev, &bci, nullptr, &buf), "vkCreateBuffer(twin dump)");
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, buf, &req);
+                VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                VkDeviceMemory mem = VK_NULL_HANDLE;
+                Check(vkAllocateMemory(s_dev, &mai, nullptr, &mem), "vkAllocateMemory(twin dump)");
+                vkBindBufferMemory(s_dev, buf, mem, 0);
+                StepBegin(gpu::markers::Kind::Copy, "NFSMW_UNTILED_AREA_VERIFY_DUMP: target b%u p%u and its twin read back (%ux%u)", source->base,
+                    source->pitch, read.extent.width, read.extent.height);
+                VkBufferImageCopy region{};
+                region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+                region.imageOffset = { read.offset.x, read.offset.y, 0 };
+                region.imageExtent = { read.extent.width, read.extent.height, 1 };
+                vkCmdCopyImageToBuffer(s_cmd, source->image.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &region);
+                region.bufferOffset = one;
+                vkCmdCopyImageToBuffer(s_cmd, source->twin.image, VK_IMAGE_LAYOUT_GENERAL, buf, 1, &region);
+                FullBarrier();
+                Flush();
+                Begin();
+                void* map = nullptr;
+                Check(vkMapMemory(s_dev, mem, 0, VK_WHOLE_SIZE, 0, &map), "vkMapMemory(twin dump)");
+                const uint8_t* px = static_cast<const uint8_t*>(map);
+                for (int k = 0; k < 2; k++)
+                {
+                    const std::string name = std::format("build/twin-f{}-{}-b{}p{}-{}.ppm", s_frame, dumped, source->base, source->pitch, k ? "twin" : "target");
+                    if (FILE* f = fopen(name.c_str(), "wb"))
+                    {
+                        fprintf(f, "P6\n%u %u\n255\n", read.extent.width, read.extent.height);
+                        for (VkDeviceSize i = 0; i < one; i += 4)
+                            fwrite(px + k * one + i, 1, 3, f);
+                        fclose(f);
+                    }
+                    fprintf(stderr, "[ua-verify] dump: %s (rectangle %ux%u@%d,%d)\n", name.c_str(), read.extent.width, read.extent.height, read.offset.x,
+                        read.offset.y);
+                }
+                vkUnmapMemory(s_dev, mem);
+                vkDestroyBuffer(s_dev, buf, nullptr);
+                vkFreeMemory(s_dev, mem, nullptr);
+                dumped++;
+            }
+        }
+
         void Resolve()
         {
+#ifdef __ANDROID__
+            gpu::cptune::Release();  // NFSMW_CP_COPY_REUSE: memory a resolve writes
+#endif
             s_stats.resolves++;
+            s_guestPassOpen = s_guestPassCut = false;  // it is over
             auto copyControl = Reg<reg::RB_COPY_CONTROL>();
             auto surfaceInfo = Reg<reg::RB_SURFACE_INFO>();
             uint32_t pitch = surfaceInfo.surface_pitch;
@@ -5952,9 +10636,15 @@ void main()
             static const bool logResolves = std::getenv("NFSMW_LOG_RESOLVES") != nullptr;
             static const int logPitch = [] { const char* v = std::getenv("NFSMW_LOG_RESOLVES_PITCH"); return v ? std::atoi(v) : -1; }();
             static uint32_t logged = 0;
-            if ((logResolves || (logPitch >= 0 && pitch == uint32_t(logPitch))) && logged < 200)
+            // (NFSMW_BLOOM_LOG: where the chain's surfaces are resolved to.)
+            if (s_bloomLog && !depthSource && gpu::bloom::ScaledPitch(gpu::bloom::kScale, pitch, false))
+                s_bloomLogDests.insert(s_regs[XE_GPU_REG_RB_COPY_DEST_BASE] & 0x1FFFFFFF);
+            // (NFSMW_LOG_DRAWS_DETAIL: every resolve of the logged frame too, beside its draws.)
+            const bool inLoggedFrame = s_logDrawsNow && s_logDrawDetail;
+            if (((logResolves || (logPitch >= 0 && pitch == uint32_t(logPitch))) && logged < 200) || inLoggedFrame)
             {
-                logged++;
+                if (!inLoggedFrame)
+                    logged++;
                 auto wo = Reg<reg::PA_SC_WINDOW_OFFSET>();
                 fprintf(stderr, "[resolve] rect (%d,%d)-(%d,%d) wo (%d,%d) woEn %u src %u pitch %u msaa %u | dest %08X pitch %u h %u info %08X "
                     "(fmt %u endian %u swap %u bias %d) | ctl %08X color %08X depth %08X clear c%08X d%08X\n",
@@ -6002,8 +10692,30 @@ void main()
             {
                 auto [extentStart, extentEnd] = ResolveExtent(r, (destPitch.copy_dest_pitch + 31) & ~31u, ResolveBppLog2(format));
                 uint32_t rangeBase = (destBase & 0x1FFFFFFF) + extentStart, rangeBytes = extentEnd - extentStart;
+#ifdef __ANDROID__
+                if (s_cubePairs.now && source->cube && !depthSource && extentStart == 0)  // NFSMW_CUBE_PAIRS: a face (from its tile 0)
+                    s_cubePairs.faces.push_back({ rangeBase, rangeBytes, (destPitch.copy_dest_pitch + 31) & ~31u, uint32_t(r.x1),
+                        uint32_t(r.y1), s_regs[XE_GPU_REG_RB_COPY_DEST_INFO] });
+#endif
+                // A deferred resolve's guest bytes this one writes: the same
+                // resolve again rewrites them all (nothing to run); any other
+                // overlap runs it first, in order.
+                const gpu::shadow_lend::WriteSet writes{ destBase & 0x1FFFFFFF, (destPitch.copy_dest_pitch + 31) & ~31u, format, r.x0, r.y0, r.x1, r.y1 };
+                if (!s_lends.empty() && ResolveFormatSupported(format))
+                {
+                    for (ShadowLend& L : s_lends)
+                        if (L.guestOwed)
+                            switch (gpu::shadow_lend::ResolveOverlap(L.writes, L.rangeBase, L.rangeBytes, writes, rangeBase, rangeBytes))
+                            {
+                            case gpu::shadow_lend::Overlap::kNone: break;
+                            case gpu::shadow_lend::Overlap::kSuperseded: L.guestOwed = false; s_lendCounts.superseded++; break;
+                            case gpu::shadow_lend::Overlap::kRunFirst: RunLend(L, false, true); break;
+                            }
+                    LendCollect();
+                }
                 // Shadow mode: pages the resolve covers only in part keep
                 // the CPU's latest data around it.
+                writewatch::BeforeResolve(rangeBase, rangeBytes);
                 EnsureShadow(rangeBase, rangeBytes);
                 if (destInfo.copy_dest_array)
                     LogOnce(0x200, "resolve to a 3D/array destination is not implemented (copying slice 0)");
@@ -6015,6 +10727,25 @@ void main()
                 {
                     EndPass();
                     Begin();
+                    // NFSMW_LOG_UNTILED_AREA=1: each distinct rectangle a
+                    // resolve reads from a target (host pixels, at screen
+                    // coordinates where untiled) and whether it clears, once.
+                    if (s_logUntiledArea)
+                    {
+                        auto [shiftX, shiftY] = TileShift();
+                        const int32_t x0 = source->scale.x.EdgeAt(r.x0 + shiftX), y0 = source->scale.y.EdgeAt(r.y0 + shiftY);
+                        const int32_t x1 = std::min(source->scale.x.EdgeAt(r.x1 + shiftX), int32_t(source->width));
+                        const int32_t y1 = std::min(source->scale.y.EdgeAt(r.y1 + shiftY), int32_t(source->height));
+                        uint64_t key = (uint64_t(source->base) << 20) ^ (uint64_t(source->pitch) << 1) ^ uint64_t(source->depth);
+                        for (int32_t v : { x0, y0, x1, y1, int32_t(copyControl.value & 0x300) })
+                            key = key * 0x9E3779B97F4A7C15ull + uint64_t(uint32_t(v));
+                        LogOnce((0x3Bull << 56) | (key & 0x00FFFFFFFFFFFFFFull),
+                            "resolve reads: frame %llu target b%u p%u%s (host %ux%u%s): %dx%d@%d,%d%s%s (guest rect (%d,%d)-(%d,%d), window offset %d,%d)",
+                            (unsigned long long)s_frame, source->base, source->pitch, source->depth ? " (depth)" : "", source->width, source->height,
+                            source->wide ? ", wide" : "", std::max(x1 - x0, 0), std::max(y1 - y0, 0), x0, y0,
+                            copyControl.color_clear_enable ? ", clears colour" : "", copyControl.depth_clear_enable ? ", clears depth" : "",
+                            r.x0, r.y0, r.x1, r.y1, -shiftX, -shiftY);
+                    }
                     // NFSMW_UNTILED_AREA: a resolve reading, inside what the
                     // untiled draws cut to their viewports could reach (their
                     // attachments' common size), past what they drew in the
@@ -6069,6 +10800,18 @@ void main()
                     }
                     EndPass();
                     Begin();
+                    // NFSMW_UNTILED_AREA_VERIFY: what this resolve reads, in
+                    // the target and in its twin (as above, clamped).
+                    if (s_uaVerify)
+                    {
+                        auto [shiftX, shiftY] = TileShift();
+                        auto texel = [](int32_t v, uint32_t size) { return std::clamp(v, 0, int32_t(size) - 1); };
+                        const int32_t x0 = texel(source->scale.x.EdgeAt(r.x0 + shiftX), source->width);
+                        const int32_t y0 = texel(source->scale.y.EdgeAt(r.y0 + shiftY), source->height);
+                        const int32_t x1 = texel(source->scale.x.EdgeAt(r.x1 + shiftX) - 1, source->width) + 1;
+                        const int32_t y1 = texel(source->scale.y.EdgeAt(r.y1 + shiftY) - 1, source->height) + 1;
+                        TwinCompare(source, VkRect2D{ { x0, y0 }, { uint32_t(x1 - x0), uint32_t(y1 - y0) } });
+                    }
                     ResolveConstants rc{};
                     rc.originX = r.x0;
                     rc.originY = r.y0;
@@ -6100,15 +10843,52 @@ void main()
                     const bool wholeBlocks = (r.x0 + shiftX) >= 0 && (r.y0 + shiftY) >= 0 &&
                         source->scale.x.Exact(uint32_t(r.x0 + shiftX)) && source->scale.y.Exact(uint32_t(r.y0 + shiftY)) &&
                         source->scale.x.Exact(uint32_t(r.x0)) && source->scale.y.Exact(uint32_t(r.y0));
+                    const bool directShadowEndian = uint32_t(destInfo.copy_dest_endian) == uint32_t(xenos::Endian::kNone) ||
+                        uint32_t(destInfo.copy_dest_endian) == uint32_t(xenos::Endian::k8in32);
+                    const bool directShadowResolve = depthSource && source->depth && source->pitch == 1600 &&
+                        source->scale == s_shadowScale && !source->scale.IsOne() && format == 22 &&
+                        !destInfo.copy_dest_array && directShadowEndian &&
+                        !destInfo.copy_dest_swap && destInfo.copy_dest_exp_bias == 0 && rc.destPitch == 1600 &&
+                        r.x0 == 0 && r.y0 == 0 && r.x1 == 1600 && r.y1 == 1600;
+                    // Its guest memory put off (gpu/shadow_lend.h): nothing else
+                    // of it is written, no scaled memory and no 1x texture (one
+                    // cached there loads again if anything still samples it).
+                    const bool deferScaled = gpu::shadow_lend::ScaledGuestOnly(ShadowDeferOn(true) && !s_shadowVerify, directShadowResolve && wholeBlocks,
+                        s_shadowDeferScaled);
                     if (!wholeBlocks)
                         LogOnce(0x2500, "resolve at (%d,%d) (tile shift %d,%d) from a %s target isn't whole blocks: kept at 1x only, "
                             "its 1x average up to half a host pixel off", r.x0, r.y0, shiftX, shiftY, gpu::ScaleName(source->scale).c_str());
                     uint32_t bl = ResolveBppLog2(format);
                     uint32_t firstPage = rangeBase >> 12;
                     uint32_t lastPage = std::min<uint32_t>((rangeBase + rangeBytes - 1) >> 12, kGuestPages - 1);
-                    // A 32-bit resolve from a scaled target keeps its samples.
+                    // Retain a scaled-memory fallback only at the target's
+                    // scale; the shadow texture samples its render target
+                    // directly when the scene and shadow scales differ.
+                    const bool shadowFallbackWanted = directShadowResolve && !deferScaled && !s_renderScale.IsOne();
+                    const bool scaledTextureWanted = !directShadowResolve && ScaledWanted(rangeBase, rangeBytes);
+                    // (Nor for the cube's own factor, NFSMW_CUBE_AA=ss, which
+                    // may equal the scene's: its samples are only averaged
+                    // into the 256x256 face its readers expect.)
+                    const bool scaledMemoryNeeded = shadowFallbackWanted ||
+                        (!directShadowResolve && !source->cube && !source->scale.IsOne() && source->scale == s_renderScale);
+                    if (source->cube)
+                    {
+                        // NFSMW_CUBE_AA: what the trimmed, or 4-sample,
+                        // target can't give a resolve as before (none seen:
+                        // every resolve of the cube's surface is a face's
+                        // colour, 256x256 at 0,0).
+                        if (depthSource && source->msImage.image)
+                            LogOnce((0x89ull << 56) | 2, "cube AA: frame %llu resolve of the cube's depth (dest %08X): its 4-sample image isn't "
+                                "resolved, the copy is stale", (unsigned long long)s_frame, destBase);
+                        if (r.x0 + shiftX < 0 || r.y0 + shiftY < 0 || r.x1 + shiftX > int32_t(source->guestWidth) ||
+                            r.y1 + shiftY > int32_t(source->guestHeight))
+                            LogOnce((0x89ull << 56) | 3, "cube AA: frame %llu resolve (%d,%d)-(%d,%d) (tile shift %d,%d) reads past the cube's "
+                                "%ux%u surface (dest %08X)", (unsigned long long)s_frame, r.x0, r.y0, r.x1, r.y1, shiftX, shiftY,
+                                source->guestWidth, source->guestHeight, destBase);
+                    }
+                    const bool scaledMemoryReady = scaledMemoryNeeded && EnsureScaledMemory() && source->scale == s_scaled.scale;
                     bool scaledWrite = !source->scale.IsOne() && wholeBlocks && bl == 2 && !destInfo.copy_dest_array &&
-                        EnsureScaledMemory() && source->scale == s_scaled.scale && ScaledWanted(rangeBase, rangeBytes);
+                        scaledMemoryReady && (shadowFallbackWanted || scaledTextureWanted);
                     bool freshSlots = false;  // a page here had no current scaled copy before this
                     // Pages whose samples only a scaled texture holds (see
                     // below): their slots are filled from the 1x data too
@@ -6162,8 +10942,8 @@ void main()
                     // (a D24 texture, never scaled) and its colour where a
                     // draw into a 1x target (the bloom chain) samples it were
                     // loaded again every frame at native rows.
-                    const bool fuseHere = !scaledWrite || s_scaledFuse;
-                    const char* unfused = !s_resolveToTexture ? "off" : !fuseHere ? "scaled resolve" : bl != 2 ? "not 32-bit"
+                    const bool fuseHere = !deferScaled && (!scaledWrite || s_scaledFuse);
+                    const char* unfused = !s_resolveToTexture ? "off" : deferScaled ? "deferred" : !fuseHere ? "scaled resolve" : bl != 2 ? "not 32-bit"
                         : "no direct texture there";
                     // Whether `t` can take this resolve's words as its texels at all.
                     auto unfit = [&](const Texture& t) -> const char* {
@@ -6259,10 +11039,14 @@ void main()
                     // Its other texels must still be what it loaded: checked
                     // again after MarkWritten. NFSMW_SCALED_FUSE=0: not.
                     Texture* hosted = nullptr;
+                    const bool hostHere = ScaledHostOn(source->scale);
                     const char* unhosted = !scaledWrite ? nullptr : !s_scaledFuse || !s_resolveToTexture ? "off"
-                        : freshSlots ? "fresh slots" : "no scaled texture there";
+                        : !hostHere ? "not at this scale" : freshSlots ? "fresh slots" : "no scaled texture there";
                     uint32_t hostX = 0, hostY = 0;
-                    if (scaledWrite && s_scaledFuse && s_resolveToTexture && !freshSlots)
+                    if (scaledWrite && !hostHere && s_scaledFuse && s_resolveToTexture)
+                        LogOnce(0x2901, "scaled resolves at %s don't store into cached scaled textures (untiled from the pool before use)",
+                            gpu::ScaleName(source->scale).c_str());
+                    if (scaledWrite && source->scale == s_scaled.scale && s_scaledFuse && hostHere && s_resolveToTexture && !freshSlots)
                         for (auto it = s_scaledByStart.upper_bound(rc.destBase); !hosted && it != s_scaledByStart.begin();)
                         {
                             if (rc.destBase - (--it)->first >= s_maxScaledSize)
@@ -6321,6 +11105,7 @@ void main()
                         rc.hostWidth = hosted->guestWidth;
                         rc.hostHeight = hosted->guestHeight;
                         rc.hostEndian = hosted->endian;
+                        rc.hostConvert = hosted->convert;
                         LogOnce(0x2900, "scaled resolves store into cached scaled textures too (the first: %ux%u host at %08X, texels from %u,%u)",
                             hosted->width, hosted->height, rc.destBase, hostX, hostY);
                     }
@@ -6364,7 +11149,86 @@ void main()
                                 fused->width, fused->height, fused->cube ? " cube" : "", rc.destBase, texX, texY);
                     }
 
-                    VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source->sampleView, VK_IMAGE_LAYOUT_GENERAL };
+                    const bool shadowExpMap = depthSource && pitch == 1600 && bl == 2;
+                    if (shadowExpMap && fused && !partial && ShadowExpOn(1))
+                        rc.flags |= 4u;
+                    // Deferred (gpu/shadow_lend.h): the texture samples the
+                    // target's depth image in place, and this runs only if
+                    // something needs what it writes.
+                    bool defer = deferScaled;
+                    if (fused && ShadowDeferOn())
+                    {
+                        gpu::shadow_lend::Candidate c;
+                        c.depthSource = depthSource && source->depth;
+                        c.format = format;
+                        c.bppLog2 = bl;
+                        c.scaledSource = !source->scale.IsOne();
+                        c.scaledWrite = scaledWrite;
+                        c.fusedExact = !partial;
+                        c.texConvert = fused->convert;
+                        c.texCube = fused->cube;
+                        c.texLevels = fused->levels;
+                        c.texLayers = fused->layers;
+                        c.texWidth = fused->width;
+                        c.texHeight = fused->height;
+                        c.srcWidth = source->width;
+                        c.srcHeight = source->height;
+                        c.rectX0 = r.x0;
+                        c.rectY0 = r.y0;
+                        c.rectWidth = rc.width;
+                        c.rectHeight = rc.height;
+                        c.srcOriginX = rc.srcOriginX;
+                        c.srcOriginY = rc.srcOriginY;
+                        const char* why = gpu::shadow_lend::Ineligible(c);
+                        defer = !why;
+                        if (why && depthSource && bl == 2)
+                            LogOnce((0x2Eull << 56) | (uint64_t(rc.destBase) << 8) | uint64_t(why[0]), "depth resolve to %08X (%ux%u) not deferred: %s",
+                                rc.destBase, rc.width, rc.height, why);
+                    }
+                    // A texture sampling a deferred resolve's image: this
+                    // stores into its own image now (or lends it a new one).
+                    if (fused && fused->lend)
+                        LendTextureWrite(*fused, defer || (!partial && r.x0 == 0 && r.y0 == 0 && rc.width >= fused->width && rc.height >= fused->height));
+                    if (defer)
+                    {
+                        if (!source->shared)
+                        {
+                            // The target's own image becomes shareable.
+                            auto* d = new PooledDepth;
+                            d->image = source->image;
+                            d->sampleView = source->sampleView;
+                            d->format = source->vkFormat;
+                            d->width = source->width;
+                            d->height = source->height;
+                            source->shared = ShareDepth(d);
+                        }
+                        ShadowLend L;
+                        L.src = source->shared;
+                        L.rc = rc;
+                        L.scale = source->scale;
+                        L.writes = writes;
+                        L.rangeBase = rangeBase;
+                        L.rangeBytes = rangeBytes;
+                        L.texture = fused;  // (a scaled map: none)
+                        if (fused)
+                            fused->lend = source->shared;
+                        s_lends.push_back(L);
+                        s_lendCounts.deferred++;
+                        LogOnce(0x2F00, "deferred shadow resolves: the first %ux%u to %08X (its texture samples the target's depth in place)",
+                            rc.width, rc.height, rc.destBase);
+                        if (deferScaled)
+                            LogOnce(0x2F01, "deferred shadow resolves: a %s map's too, its guest memory (the first %ux%u to %08X)",
+                                gpu::ScaleName(source->scale).c_str(), rc.width, rc.height, rc.destBase);
+                        // Vertex stages that sample it wait for the target's
+                        // writes (level 2: on demand; else at once, as after
+                        // the resolve's dispatch).
+                        const uint32_t sampledBase = fused ? fused->guestStart : rc.destBase;
+                        if (s_passBarrier < 2)
+                            FullBarrier();
+                        else if (std::find(s_vertexPendingTextures.begin(), s_vertexPendingTextures.end(), sampledBase) == s_vertexPendingTextures.end())
+                            s_vertexPendingTextures.push_back(sampledBase);
+                    }
+                    VkDescriptorImageInfo ii{ VK_NULL_HANDLE, source->sampleView, RestLayout(source->depth) };
                     VkDescriptorImageInfo ti{ VK_NULL_HANDLE, fused ? fused->storeViews[layer] : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
                     VkDescriptorImageInfo hi{ VK_NULL_HANDLE, hosted ? hosted->storeView : s_dummyStorage.view, VK_IMAGE_LAYOUT_GENERAL };
                     VkDescriptorBufferInfo pool = DummyStorage(s_scaled.pool);
@@ -6383,19 +11247,50 @@ void main()
                     w[5] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 5, 0, 1,
                         VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &hi, nullptr, nullptr };
                     s_stateEpoch++;
-                    bool coalesced = scaledWrite && s_scaled.coalesce && CoalescedFits(source->scale);  // 32x2 pixels a group
-                    vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, ResolvePipeline(coalesced, source->scale));
-                    s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_resolveLayout, 0, AddSharedParts(w, 6), w);
-                    vkCmdPushConstants(s_cmd, s_resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                    bool coalesced = scaledWrite && source->scale == s_scaled.scale && s_scaled.coalesce &&
+                        CoalescedFits(source->scale);  // 32x2 pixels a group
+                    if (!(defer && !s_shadowVerify))
+                        StepBegin(gpu::markers::Kind::Resolve, "%s target base %u format %u pitch %u -> %08X, %ux%u at %d,%d%s%s%s",
+                            depthSource ? "depth" : "color", source->base, source->format, source->pitch, rc.destBase, rc.width, rc.height,
+                            r.x0, r.y0, fused ? " (into its cached texture too)" : "", scaledWrite ? " (scaled)" : "", defer ? " (deferred, verified)" : "");
+                    const bool oneRead = ScaledWordFor(source->scale) == ScaledWord::kOneRead;
+                    const VkPipelineLayout resolveLayout = oneRead ? s_resolveOneReadLayout : s_resolveLayout;
+                    if (oneRead)
+                    {
+                        const bool filtered = !depthSource && LinearlyFiltered(source->vkFormat);
+                        ii.sampler = s_resolveSamplers[filtered];
+                        w[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                        if (!filtered)
+                            rc.flags |= 8u;
+                    }
+                    const ResolveForm form = defer && !s_shadowVerify ? ResolveForm{ ResolvePipeline(coalesced, source->scale), coalesced }
+                        : ResolveFormFor(coalesced, source->scale, rc);
+                    vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, form.pipeline);
+                    s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, resolveLayout, 0, AddSharedParts(w, 6), w);
+                    vkCmdPushConstants(s_cmd, resolveLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
                         source->scale.IsOne() ? s_resolvePush : uint32_t(sizeof(ResolveConstants)), &rc);
                     uint32_t perWord = bl >= 2 ? 1 : (4 >> bl);
-                    if (!(s_exp & 2))
-                        vkCmdDispatch(s_cmd, coalesced ? (rc.width + 31) / 32 : (rc.width / perWord + 7) / 8,
-                            coalesced ? (rc.height + 1) / 2 : (rc.height + 7) / 8, 1);
-                    if (scaledWrite)
-                        FullBarrier();  // (above 1x: as before)
+                    if (defer && !s_shadowVerify)
+                    {
+                        // (Nothing recorded.)
+                    }
                     else
-                        ResolveBarrier(rangeBase, rangeBytes, fused ? fused->guestStart : 0);
+                    {
+                        if (!(s_exp & 2) && !(shadowExpMap && ShadowExpOn(2)))
+                            vkCmdDispatch(s_cmd, form.wide ? (rc.width + 31) / 32 : (rc.width / perWord + 7) / 8,
+                                form.wide ? (rc.height + 1) / 2 : (rc.height + 7) / 8, 1);
+                        if (scaledWrite && !ScaledBarrierNarrow(source->scale))
+                            FullBarrier();  // (above 1x: as before)
+                        else
+                            ResolveBarrier(rangeBase, rangeBytes, fused ? fused->guestStart : 0, hosted ? hosted->guestStart : 0);
+                        if (defer)
+                        {
+                            // NFSMW_SHADOW_VERIFY: the resolve ran (guest memory and
+                            // the texture's own image); compare.
+                            s_lends.back().guestOwed = false;
+                            ShadowVerify(*source->shared, *fused);
+                        }
+                    }
                     if (s_logShadowMap && depthSource && pitch == 1600 && bl == 2)
                         ShadowMapProbeRecord(rangeBase, rangeBytes, rc, r, source->base);
                     SubmitIfStarving();
@@ -6411,7 +11306,28 @@ void main()
                                 if ((q < firstPage || q > lastPage) && (ScaledPageValid(q) || ScaledPageHeld(q)))
                                     siblings.push_back(q);
                     }
-                    uint64_t written = writewatch::MarkWritten(rangeBase, rangeBytes, writewatch::Writer::kResolve, rc.destBase);
+                    uint64_t written = (defer && !s_shadowVerify ? writewatch::MarkPutOff : writewatch::MarkWritten)(rangeBase, rangeBytes,
+                        writewatch::Writer::kResolve, rc.destBase);
+                    if (defer)
+                        s_lends.back().written = written;
+                    if (directShadowResolve && !(s_exp & 2))
+                    {
+                        uint64_t writeSequence = writewatch::WriteSequence(rangeBase, rangeBytes);
+                        if (writeSequence)
+                        {
+                            if (!source->shared)
+                            {
+                                auto* d = new PooledDepth;
+                                d->image = source->image;
+                                d->sampleView = source->sampleView;
+                                d->format = source->vkFormat;
+                                d->width = source->width;
+                                d->height = source->height;
+                                source->shared = ShareDepth(d);
+                            }
+                            s_shadowTargetsByResolve[rc.destBase] = { source, source->shared, source->scale, writeSequence };
+                        }
+                    }
                     // The fused texture holds this write: its pages' sequence
                     // now, and any write after it is newer (0: per-page
                     // sequences, NFSMW_WATCH_RANGES=0, so it is loaded again).
@@ -6460,8 +11376,9 @@ void main()
                         }
                     }
                     // CPU writes must fault to move the sequence on (and so
-                    // retire the scaled copy), whatever else protects the pages.
-                    if (scaledWrite)
+                    // retire the scaled copy, or a put-off map with what it
+                    // still owes: RunLend), whatever else protects the pages.
+                    if (scaledWrite || deferScaled)
                         writewatch::Watch(rangeBase, rangeBytes);
                     if (s_scaled.enabled)
                     {
@@ -6477,11 +11394,26 @@ void main()
                         for (uint32_t q : siblings)
                             s_scaled.pageSeq[q] = writewatch::WriteSequence(q << 12, 4096);
                     }
-                    GuardGpu(rangeBase, rangeBytes, true, "resolve");
-                    writewatch::MarkGpuOwned(rangeBase, rangeBytes);
+                    // (Deferred: when its guest part runs, see RunLend.)
+                    if (!defer || s_shadowVerify)
+                    {
+                        GuardGpu(rangeBase, rangeBytes, true, "resolve");
+                        writewatch::MarkGpuOwned(rangeBase, rangeBytes);
+                        if (s_shadowMode)
+                            CopyBack(rangeBase, rangeBytes);
+                    }
                 }
             }
 
+            // (Which tiles, before the shift: each of a frame's tiles clears
+            // the same ones.)
+            if (copyControl.depth_clear_enable)
+            {
+                auto di = Reg<reg::RB_DEPTH_INFO>();
+                const VkClearDepthStencilValue v = DepthClearValue(uint32_t(di.depth_format));
+                s_depthClears.Record(gpu::edram::DepthTiles(di.depth_base, pitch, uint32_t(surfaceInfo.msaa_samples), r.y0, r.y1), v.depth,
+                    v.stencil);
+            }
             // Clears (in host target coordinates, see TileShift).
             {
                 auto [shiftX, shiftY] = TileShift();
@@ -6513,7 +11445,7 @@ void main()
                 abort();
             }
             VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-            dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            dslci.flags = gpu::pushsets::LayoutFlags();
             dslci.bindingCount = bindingCount;
             dslci.pBindings = bindings;
             Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &setLayout), "compute set layout");
@@ -6523,7 +11455,7 @@ void main()
             plci.pSetLayouts = &setLayout;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
-            Check(vkCreatePipelineLayout(s_dev, &plci, nullptr, &layout), "compute pipeline layout");
+            Check(gpu::pushsets::CreatePipelineLayout(s_dev, &plci, nullptr, &layout), "compute pipeline layout");
             VkShaderModule module = CreateModule(spirv);
             VkComputePipelineCreateInfo cpci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
             cpci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
@@ -6580,7 +11512,7 @@ layout(set = 0, binding = 2, r32ui) writeonly uniform uimage2D o_image;
 #endif
 // width, height: the texture's host size (whole blocks); scale / den: host
 // pixels per guest pixel (a den above 2: a texel axis).
-layout(push_constant) uniform P { uint base, pitch, width, height, endian, slotWords; uvec2 scale, den; } p;
+layout(push_constant) uniform P { uint base, pitch, width, height, endian, slotWords; uvec2 scale, den; uint convert; } p;
 )" GLSL_SCALE_CODE R"(
 uint tiled2D(uint x, uint y, uint pitch, uint bppLog2)
 {
@@ -6610,10 +11542,13 @@ void main()
     if (slot != 0u)
         v = s_pool[(slot - 1u) * p.slotWords + sbSampleWord((a & 4095u) >> 2, sbBlockSample(h.x, p.scale.x, p.den.x),
             sbBlockSample(h.y, p.scale.y, p.den.y), p.scale.x, p.scale.y, p.den.x, p.den.y)];
+    v = swapWord(v, p.endian);
+    if (p.convert == 4u)
+        v = floatBitsToUint(float(v >> 8) / 16777215.0);
 #ifdef TO_BUFFER
-    o_mem[h.y * w + h.x] = swapWord(v, p.endian);
+    o_mem[h.y * w + h.x] = v;
 #else
-    imageStore(o_image, ivec2(h), uvec4(swapWord(v, p.endian)));
+    imageStore(o_image, ivec2(h), uvec4(v));
 #endif
 }
 )";
@@ -6750,15 +11685,18 @@ void main()
             if (const char* v = std::getenv("NFSMW_SCALED_RESOLVE"); v && v[0] == '0')
                 return false;
             auto start = std::chrono::steady_clock::now();
-            s_scaled.scale = s_renderScale;
+            s_scaled.scale = s_renderScale.IsOne() ? s_shadowScale : s_renderScale;
             if (s_scaled.scale.IsOne())
                 return false;
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(s_vk->physical, &props);
-            // gpu::ScaledPoolMegabytes: 512 MB on a discrete GPU, 128 MB at a
-            // Steam Deck's native rows (1x10/9: 512 MB took ~510 MB more VRAM
-            // than 1x, and 128 MB the same GPU time, 450 MB less).
+            // gpu::ScaledPoolMegabytes sizes the scene pool. When this pool
+            // also stores shadows at their own scale, ShadowPoolMegabytes
+            // supplies the 256 MB (1.5x), 288 MB (9/4 x 1) or 384 MB (2x)
+            // minimum.
             uint64_t megabytes = gpu::ScaledPoolMegabytes(s_scaled.scale, props.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+            if (s_scaled.scale == s_shadowScale)
+                megabytes = std::max(megabytes, gpu::ShadowPoolMegabytes(s_shadowScale));
             if (const char* v = std::getenv("NFSMW_SCALED_MB"))
                 megabytes = std::clamp<uint64_t>(std::strtoull(v, nullptr, 10), 16, 4096);
             // Kept across live changes of the internal resolution
@@ -6779,13 +11717,14 @@ void main()
             }
             s_scaled.slotWords = s_scaled.scale.SlotWords();
             s_scaled.slots = uint32_t(std::min<uint64_t>(poolSize / (4ull * s_scaled.slotWords), kGuestPages));
-            // Scaled textures up to 1280x1024 (at scale). The untile stores
+            // Scaled textures up to 1600x1600 (at scale), including shadow
+            // maps. The untile stores
             // into them through an R32_UINT view when the device can for every
             // scaled format (a mutable-format image with extended usage: the
             // format itself needn't be storable); otherwise they load through
             // a scratch buffer that size (the ring's slots are too small) and a
             // copy, one more full write and read of the texture.
-            s_scaled.scratchSize = VkDeviceSize(s_scaled.scale.HostPixels(1280, 1024)) * 4;
+            s_scaled.scratchSize = VkDeviceSize(s_scaled.scale.HostPixels(1600, 1600)) * 4;
             {
                 // (The image's format list is Vulkan 1.2.)
                 const char* v = std::getenv("NFSMW_SCALED_DIRECT");
@@ -6797,13 +11736,13 @@ void main()
                 {
                     TextureFormatInfo fi;
                     VkImageFormatProperties ifp;
-                    if (GetTextureFormat(f, fi) && ScaledFormat(fi))
+                    if (GetTextureFormat(f, fi) && ScaledFormat(fi, fi.convert == 4))
                         s_scaled.direct = vkGetPhysicalDeviceImageFormatProperties(s_vk->physical, fi.vk, VK_IMAGE_TYPE_2D,
                             VK_IMAGE_TILING_OPTIMAL, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
                             VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, &ifp) == VK_SUCCESS;
                 }
             }
-            s_scaled.coalesce = ScaledCoalesce(props);
+            s_scaled.coalesce = ScaledCoalesce(props, s_scaled.scale);
             // A scratch buffer kept from a smaller scale is too small.
             if (s_scaled.scratch && s_scaled.scratchBytes < s_scaled.scratchSize)
             {
@@ -6848,14 +11787,15 @@ void main()
             {
                 b[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
                 if (!s_scaledStorePipeline)
-                    CreateComputePipeline(kScaledUntileGlsl, b, 3, 10 * sizeof(uint32_t), s_scaledStoreSetLayout, s_scaledStoreLayout,
+                    CreateComputePipeline(kScaledUntileGlsl, b, 3, 11 * sizeof(uint32_t), s_scaledStoreSetLayout, s_scaledStoreLayout,
                         s_scaledStorePipeline);
             }
             else if (!s_scaledUntilePipeline)
-                CreateComputePipeline(kScaledUntileGlsl, b, 3, 10 * sizeof(uint32_t), s_scaledUntileSetLayout, s_scaledUntileLayout,
+                CreateComputePipeline(kScaledUntileGlsl, b, 3, 11 * sizeof(uint32_t), s_scaledUntileSetLayout, s_scaledUntileLayout,
                     s_scaledUntilePipeline, "#define TO_BUFFER\n");
             EndPass();
             Begin();
+            StepBegin(gpu::markers::Kind::Clear, "scaled resolve memory: its page table cleared");
             vkCmdFillBuffer(s_cmd, s_scaled.table, 0, VK_WHOLE_SIZE, 0);
             FullBarrier();
             s_scaled.enabled = true;
@@ -6904,8 +11844,8 @@ void main()
                 w[k] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, k, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                     nullptr, &bi[k], nullptr };
             const gpu::RenderScale& sc = s_scaled.scale;
-            struct { uint32_t base, pitch, width, height, endian, slotWords, scaleX, scaleY, denX, denY; } pc = { base, pitchBlocks,
-                t.width, t.height, endian, s_scaled.slotWords, sc.x.num, sc.y.num, sc.x.den, sc.y.den };
+            struct { uint32_t base, pitch, width, height, endian, slotWords, scaleX, scaleY, denX, denY, convert; } pc = { base, pitchBlocks,
+                t.width, t.height, endian, s_scaled.slotWords, sc.x.num, sc.y.num, sc.x.den, sc.y.den, t.convert };
             s_stateEpoch++;
             if (t.storeView)
             {
@@ -6920,6 +11860,7 @@ void main()
                 VkDescriptorImageInfo ii{ VK_NULL_HANDLE, t.storeView, VK_IMAGE_LAYOUT_GENERAL };
                 w[2] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                     &ii, nullptr, nullptr };
+                StepBegin(gpu::markers::Kind::Upload, "scaled texture %08X %ux%u: untiled into its image", base, t.width, t.height);
                 vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledStorePipeline);
                 s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledStoreLayout, 0, 3, w);
                 vkCmdPushConstants(s_cmd, s_scaledStoreLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -6927,6 +11868,7 @@ void main()
                 ComputeBarrier();
                 return;
             }
+            StepBegin(gpu::markers::Kind::Upload, "scaled texture %08X %ux%u: untiled to scratch", base, t.width, t.height);
             vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledUntilePipeline);
             s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledUntileLayout, 0, 3, w);
             vkCmdPushConstants(s_cmd, s_scaledUntileLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
@@ -6938,12 +11880,15 @@ void main()
             region.bufferRowLength = t.width;
             region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
             region.imageExtent = { t.width, t.height, 1 };
+            StepBegin(gpu::markers::Kind::Copy, "scaled texture %08X: scratch copied into its image", base);
             vkCmdCopyBufferToImage(s_cmd, s_scaled.scratch, t.image.image, VK_IMAGE_LAYOUT_GENERAL, 1, &region);
             FullBarrier();
         }
 
         void FillFreshSlots(const std::vector<std::pair<uint32_t, uint32_t>>& fresh)
         {
+            for (const auto& ps : fresh)  // (before the ring allocation: this may record and submit)
+                LendGuestRead(ps.first << 12, 4096);
             for (size_t first = 0; first < fresh.size(); first += 4096)
             {
                 uint32_t count = uint32_t(std::min<size_t>(4096, fresh.size() - first));
@@ -6959,14 +11904,15 @@ void main()
                 }
                 EndPass();
                 Begin();
-                VkDescriptorBufferInfo bi[3] = { s_sharedInfo[0], { s_scaled.pool, 0, VK_WHOLE_SIZE }, { s_ring, 0, kRingSize } };
+                VkDescriptorBufferInfo bi[3] = { s_sharedInfo[0], { s_scaled.pool, 0, VK_WHOLE_SIZE }, RingInfo(list) };
                 VkWriteDescriptorSet w[6];
                 for (uint32_t k = 0; k < 3; k++)
                     w[k] = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, k, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                         nullptr, &bi[k], nullptr };
                 const gpu::RenderScale& sc = s_scaled.scale;
                 struct { uint32_t count, slotWords, listWord, pad, scaleX, scaleY, denX, denY; } pc = { count, s_scaled.slotWords,
-                    uint32_t(list / 4), 0, sc.x.num, sc.y.num, sc.x.den, sc.y.den };
+                    RingForShader(list) / 4, 0, sc.x.num, sc.y.num, sc.x.den, sc.y.den };
+                StepBegin(gpu::markers::Kind::Compute, "scaled resolve memory: %u fresh pages filled from guest memory", count);
                 s_stateEpoch++;
                 vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledFillPipeline);
                 s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_scaledFillLayout, 0, AddSharedParts(w, 3), w);
@@ -7047,6 +11993,112 @@ void main()
         VkPipeline s_frontPipeline = VK_NULL_HANDLE;
         VkPipelineLayout s_frontLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout s_frontSetLayout = VK_NULL_HANDLE;
+
+        // UI-C (gpu/sharp_ui.h kUiMaskStoreGlsl, video/presenter.cpp's UI
+        // pass): front-end variants record their coverage into `accum`
+        // (R32UI, the scaled frame's host pixels; imageAtomicMax), and with
+        // each scaled front image a compute pass turns it into an R8 weight
+        // image (each pixel the most of its 3x3: a glyph's soft edge weighs
+        // as its middle does), handed to the presenter, then clears it.
+        // NFSMW_UI_MASK=0 turns it off (on with Sharper UI otherwise).
+        // NFSMW_UI_MASK_LAZY=1 (the default; 0: as before, video/ui_mask_use.h):
+        // built only for front images the presenter's UI pass uses. Once
+        // `armed` (the first scaled front image, where the images are made,
+        // as before), front-end draws take the mask-writing variant as
+        // before (the same pipelines); while not `live` they write a 1x1
+        // image instead (`dummy`: the store's bounds check keeps all but
+        // pixel 0,0 out) and the resolve and clear are skipped. `live` starts
+        // on: until the presenter has drawn a picture of this size, the mask
+        // is built.
+        struct UiMaskState
+        {
+            bool checked = false, supported = false;
+            bool armed = false;  // the draws take the mask-writing variant
+            bool live = true;    // this frame's draws write `accum` (else `dummy`)
+            Image dummy;
+            Image accum;
+            uint32_t accumW = 0, accumH = 0;
+            Image out[2];
+            uint32_t outW = 0, outH = 0, next = 0;
+            bool written = false;  // a draw wrote into accum since the last front image
+            VkPipeline pipeline = VK_NULL_HANDLE;
+            VkPipelineLayout layout = VK_NULL_HANDLE;
+            VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+        } s_uiMask;
+
+        const char* kUiMaskGlsl = R"(#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0, r32ui) uniform readonly uimage2D accum;
+layout(set = 0, binding = 1, r8) uniform writeonly image2D weights;
+layout(push_constant) uniform P { ivec2 size; } p;
+void main()
+{
+    ivec2 g = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(g, p.size)))
+        return;
+    ivec2 lim = imageSize(accum) - 1;
+    uint m = 0u;
+    for (int y = -1; y <= 1; y++)
+        for (int x = -1; x <= 1; x++)
+            m = max(m, imageLoad(accum, clamp(g + ivec2(x, y), ivec2(0), lim)).r);
+    imageStore(weights, g, vec4(float(m) / 255.0));
+}
+)";
+
+        bool UiMaskLazy()
+        {
+            static const bool on = [] { const char* v = std::getenv("NFSMW_UI_MASK_LAZY"); return !(v && v[0] == '0'); }();
+            return on;
+        }
+
+        bool UiMaskWanted()
+        {
+            static const bool env = [] { const char* v = std::getenv("NFSMW_UI_MASK"); return !(v && v[0] == '0'); }();
+            if (!env)
+                return false;
+            if (!s_uiMask.checked)
+            {
+                s_uiMask.checked = true;
+                VkPhysicalDeviceFeatures features;
+                vkGetPhysicalDeviceFeatures(s_vk->physical, &features);
+                VkFormatProperties r8, r32;
+                vkGetPhysicalDeviceFormatProperties(s_vk->physical, VK_FORMAT_R8_UNORM, &r8);
+                vkGetPhysicalDeviceFormatProperties(s_vk->physical, VK_FORMAT_R32_UINT, &r32);
+                s_uiMask.supported = features.fragmentStoresAndAtomics &&
+                    (r8.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) &&
+                    (r32.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT);
+                fprintf(stderr, "[renderer] UI mask (Sharper UI's presenter pass): %s\n",
+                    s_uiMask.supported ? "available" : "unavailable (fragment atomics or R8 storage missing)");
+            }
+            return s_uiMask.supported;
+        }
+
+        // The accumulator and the two weight images, the scaled front
+        // image's size, made at a front image (passes ended); draws use them
+        // once they exist.
+        void EnsureUiMaskImages(uint32_t w, uint32_t h)
+        {
+            if (w == s_uiMask.accumW && h == s_uiMask.accumH && s_uiMask.accum.view)
+                return;
+            // (A new size: the old ones may be in flight; kept, not destroyed. Rare: a resolution change.)
+            s_uiMask.accumW = s_uiMask.outW = w;
+            s_uiMask.accumH = s_uiMask.outH = h;
+            s_uiMask.accum = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { w, h, 1 }, 1,
+                VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+            for (Image& o : s_uiMask.out)
+                o = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R8_UNORM, { w, h, 1 }, 1, VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                    VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+            StepBegin(gpu::markers::Kind::Clear, "Sharper UI's mask images made (%ux%u)", w, h);
+            ToGeneral(s_uiMask.accum.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+            for (Image& o : s_uiMask.out)
+                ToGeneral(o.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+            VkClearColorValue zero{};
+            VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(s_cmd, s_uiMask.accum.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+            FullBarrier();
+            s_uiMask.written = false;
+            fprintf(stderr, "[renderer] UI mask images %ux%u\n", w, h);
+        }
         // The same for a texel axis's scale, made for that exact scale
         // (SB_FIXED_*) at its first scaled present (Steam Deck 1x10/9: the
         // divisions by the push constants were most of the front's cost).
@@ -7076,7 +12128,6 @@ void main()
             width = height = 0;
         }
 
-#ifdef _WIN32
         // (See BlackCheck.) Per 8x8 group, then one atomic add per group that
         // saw any light.
         const char* kBlackProbeGlsl = R"(#version 460
@@ -7124,7 +12175,7 @@ void main()
             CreateComputePipeline(kBlackProbeGlsl, b, 2, 3 * sizeof(uint32_t), s_black.setLayout, s_black.layout, s_black.pipeline);
             s_black.start = std::chrono::steady_clock::now();
             s_black.on = true;
-            fprintf(stderr, "[black] NFSMW_BLACK_CHECK: every present's front image is checked; an all-zero one is logged as [black]\n");
+            fprintf(stderr, "[black] NFSMW_BLACK_CHECK: every present's front image is checked; an all-zero or suddenly dark one is logged as [black]\n");
         }
 
         // After the front pass wrote `front` (and a full barrier), before the
@@ -7132,6 +12183,7 @@ void main()
         void RecordBlackProbe(const Image& front, uint32_t width, uint32_t height)
         {
             uint32_t entry = s_black.next++ % kBlackEntries;
+            StepBegin(gpu::markers::Kind::Compute, "NFSMW_BLACK_CHECK: the front image's lit texels counted (%ux%u)", width, height);
             vkCmdFillBuffer(s_cmd, s_black.buffer, VkDeviceSize(entry) * sizeof(uint32_t), sizeof(uint32_t), 0);
             VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_TRANSFER_WRITE_BIT,
                 VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
@@ -7154,6 +12206,7 @@ void main()
             Submission& sub = s_submissions[s_slot];
             sub.blackEntry = int32_t(entry);
             sub.blackFrame = s_frame;
+            sub.blackTexels = width * height;
             sub.blackSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - s_black.start).count();
             sub.blackDraws = uint32_t(s_stats.draws - s_black.drawsAt);
             sub.blackWaiting = s_pipelineSkips;  // (this frame's: OnSwap, which resets it, comes after the present)
@@ -7161,10 +12214,21 @@ void main()
             s_black.drawsAt = s_stats.draws;
             s_black.resolvesAt = s_stats.resolves;
         }
-#endif
 
         void CreateUntilePipeline()
         {
+#ifdef __ANDROID__
+            // The untile with the BC decode spliced in (gpu/bc_decode_glsl.h),
+            // for BC formats this GPU can't sample (BcDecode). It shadows the
+            // shared text for the two pipelines below.
+            const std::string untileBc = gpu::SpliceBcDecode(kUntileGlsl);
+            if (untileBc.empty())
+            {
+                s_bcSpliceMissing = true;
+                fprintf(stderr, "[renderer] the untile shader has no place for the BC decode: BC textures are copied as they are\n");
+            }
+            const char* kUntileGlsl = untileBc.empty() ? gpu::renderer::kUntileGlsl : untileBc.c_str();
+#endif
             VkDescriptorSetLayoutBinding b[2] = {
                 { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
                 { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
@@ -7181,15 +12245,20 @@ void main()
         // The resolve shader for sources whose scale has these denominators
         // (1 or 2 each; the shader's SB_DEN_X, SB_DEN_Y; 0 for a texel axis,
         // SB_TEXEL_X, SB_TEXEL_Y: any den above 2, from the constants), into
-        // `out`.
-        void MakeResolvePipeline(bool coalesced, uint32_t denX, uint32_t denY, VkPipeline* out, bool scaled = false,
-            const gpu::RenderScale* fixed = nullptr)
+        // `out`. `kind`: for this kind of resolve alone (`rows`: in rows), on a
+        // compile thread; false if that fails (the general one goes on doing
+        // it).
+        bool MakeResolvePipeline(bool coalesced, uint32_t denX, uint32_t denY, VkPipeline* out, bool scaled = false,
+            const gpu::RenderScale* fixed = nullptr, const gpu::resolve_case::Case* kind = nullptr, bool rows = false)
         {
             std::string log;
-            std::string preamble = coalesced ? "#define COALESCED\n" : "";
+            std::string preamble = coalesced ? "#define COALESCED\n" : rows ? "#define SB_ROWS\n" : "";
             if (fixed)
                 preamble += std::format("#define SB_FIXED_NUM_X {}u\n#define SB_FIXED_DEN_X {}u\n#define SB_FIXED_NUM_Y {}u\n#define SB_FIXED_DEN_Y {}u\n",
                     fixed->x.num, fixed->x.den, fixed->y.num, fixed->y.den);
+            const ScaledWord word = fixed ? ScaledWordFor(*fixed) : ScaledWord::kBox;
+            if (word != ScaledWord::kBox)
+                preamble += word == ScaledWord::kOwn ? "#define SB_OWN_WORD\n" : "#define SB_ONE_READ\n";
             if (s_resolvePush != offsetof(ResolveConstants, texX) || scaled)
                 preamble += "#define TEX_OFFSET\n";
             if (scaled)
@@ -7202,18 +12271,23 @@ void main()
                 preamble += "#define SB_TEXEL_Y 1\n";
             else if (denY != 1)
                 preamble += std::format("#define SB_DEN_Y {}u\n", denY);
-            auto spirv = CompileGlsl(kResolveGlsl, GLSLANG_STAGE_COMPUTE, log, preamble);
+            auto spirv = CompileGlsl(kind ? gpu::resolve_case::WithCase(kResolveGlsl, *kind, scaled) : kResolveGlsl, GLSLANG_STAGE_COMPUTE, log, preamble);
             if (spirv.empty())
             {
-                fprintf(stderr, "[renderer] resolve shader failed:\n%s\n", log.c_str());
+                fprintf(stderr, "[renderer] resolve shader failed%s:\n%s\n", kind ? " (a kind's own)" : "", log.c_str());
+                if (kind)
+                    return false;
                 abort();
             }
             VkShaderModule module = CreateModule(spirv);
             VkComputePipelineCreateInfo cpci{ VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
             cpci.stage = { VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0, VK_SHADER_STAGE_COMPUTE_BIT,
                 module, "main", nullptr };
-            cpci.layout = s_resolveLayout;
-            Check(vkCreateComputePipelines(s_dev, s_pipelineCache, 1, &cpci, nullptr, out), "resolve pipeline");
+            cpci.layout = word == ScaledWord::kOneRead ? s_resolveOneReadLayout : s_resolveLayout;
+            const VkResult made = vkCreateComputePipelines(s_dev, s_pipelineCache, 1, &cpci, nullptr, out);
+            if (!kind)
+                Check(made, "resolve pipeline");
+            return made == VK_SUCCESS;
         }
 
         // The resolve pipeline for a source at `scale` (see s_resolveDenPipelines).
@@ -7240,6 +12314,42 @@ void main()
             return slot;
         }
 
+        // This resolve's own pipeline once it's made, the general one until
+        // then (see s_resolveCases).
+        ResolveForm ResolveFormFor(bool coalesced, const gpu::RenderScale& scale, const ResolveConstants& rc)
+        {
+            const ResolveForm general{ ResolvePipeline(coalesced, scale), coalesced };
+            if (!s_resolveCases)
+                return general;
+            const gpu::resolve_case::Case kind = gpu::resolve_case::CaseOf(rc);
+            const bool rows = !coalesced && gpu::resolve_case::InRows(rc, ResolveBppLog2(rc.format), scale.IsOne(), IntelIntegratedGpu());
+            using Key = std::tuple<bool, bool, uint32_t, uint32_t, uint32_t, uint32_t, gpu::resolve_case::Case>;
+            static std::map<Key, std::atomic<VkPipeline>> s_made;  // (an entry stays where it is: its job stores into it)
+            auto [it, first] = s_made.try_emplace(Key{ coalesced, rows, scale.x.num, scale.x.den, scale.y.num, scale.y.den, kind }, VkPipeline(VK_NULL_HANDLE));
+            if (first)
+            {
+                auto make = [coalesced, rows, scale, kind, slot = &it->second, n = s_made.size()] {
+                    const auto start = std::chrono::steady_clock::now();
+                    const uint32_t dx = scale.x.Texel() ? 0 : std::clamp(scale.x.den, 1u, 2u), dy = scale.y.Texel() ? 0 : std::clamp(scale.y.den, 1u, 2u);
+                    VkPipeline pipeline = VK_NULL_HANDLE;
+                    const bool made = MakeResolvePipeline(coalesced, dx, dy, &pipeline, !scale.IsOne(), dx && dy ? nullptr : &scale, &kind, rows);
+                    fprintf(stderr, "[renderer] resolve pipeline %zu of its own: format %u endian %u flags %u, a %s source%s%s%s%s%s (%.1f ms)\n", n,
+                        kind.format, kind.endian, kind.flags, gpu::ScaleName(scale).c_str(), kind.scaledWrite ? ", scaled" : "",
+                        kind.texWrite ? ", its texture too" : "", kind.hostWrite == 2 ? ", held by its scaled texture" : kind.hostWrite ? ", its scaled texture too" : "",
+                        coalesced ? ", coalesced" : rows ? ", in rows" : "", made ? "" : ": FAILED, the general one stays",
+                        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+                    if (made)
+                        slot->store(pipeline, std::memory_order_release);
+                };
+                if (s_pipelineThreads == 0)
+                    make();
+                else
+                    CompileInBackground(std::move(make), true);
+            }
+            const VkPipeline own = it->second.load(std::memory_order_acquire);
+            return own ? ResolveForm{ own, coalesced || rows } : general;
+        }
+
         void CreateResolvePipeline()
         {
             VkDescriptorSetLayoutBinding b[6] = {
@@ -7252,7 +12362,7 @@ void main()
             };
             auto bindings = WithSharedParts(b, 6);
             VkDescriptorSetLayoutCreateInfo dslci{ VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-            dslci.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
+            dslci.flags = gpu::pushsets::LayoutFlags();
             dslci.bindingCount = uint32_t(bindings.size());
             dslci.pBindings = bindings.data();
             Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_resolveSetLayout), "resolve set layout");
@@ -7262,12 +12372,31 @@ void main()
             plci.pSetLayouts = &s_resolveSetLayout;
             plci.pushConstantRangeCount = 1;
             plci.pPushConstantRanges = &range;
-            Check(vkCreatePipelineLayout(s_dev, &plci, nullptr, &s_resolveLayout), "resolve pipeline layout");
+            Check(gpu::pushsets::CreatePipelineLayout(s_dev, &plci, nullptr, &s_resolveLayout), "resolve pipeline layout");
+            bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            Check(vkCreateDescriptorSetLayout(s_dev, &dslci, nullptr, &s_resolveOneReadSetLayout), "resolve set layout (one read)");
+            plci.pSetLayouts = &s_resolveOneReadSetLayout;
+            Check(gpu::pushsets::CreatePipelineLayout(s_dev, &plci, nullptr, &s_resolveOneReadLayout), "resolve pipeline layout (one read)");
+            VkSamplerCreateInfo sci{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+            sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            for (int linear = 0; linear < 2; linear++)
+            {
+                sci.magFilter = sci.minFilter = linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST;
+                Check(vkCreateSampler(s_dev, &sci, nullptr, &s_resolveSamplers[linear]), "vkCreateSampler(resolve)");
+            }
             for (bool coalesced : { false, true })
                 MakeResolvePipeline(coalesced, 1, 1, coalesced ? &s_resolveCoalescedPipeline : &s_resolvePipeline);
             s_resolveDenPipelines[0][0][0] = s_resolvePipeline;
             s_resolveDenPipelines[1][0][0] = s_resolveCoalescedPipeline;
             PrewarmResolvePipelines(s_renderScale);
+            if (s_cubeAA == gpu::cube_aa::Mode::Supersample || s_cubeAAAlt)
+            {
+                // (At Internal Resolution 1x no other source is scaled.)
+                gpu::RenderScale cube;
+                cube.x = cube.y = gpu::AxisScale{ gpu::cube_aa::kFactor, 1 };
+                PrewarmResolvePipelines(cube);
+            }
         }
 
         // ---------------------------------------------------------------
@@ -7408,7 +12537,16 @@ void main()
             bci.pNext = &embci;
             bci.size = kSharedSize;
             bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-            Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_shared), "vkCreateBuffer(shared)");
+            if (VkResult r = vkCreateBuffer(s_dev, &bci, nullptr, &s_shared); r != VK_SUCCESS)
+            {
+                // (MoltenVK 1.2 on a discrete GPU, an Intel Mac's AMD card,
+                // takes the host pointer above and then refuses a buffer for
+                // it: VK_ERROR_FEATURE_NOT_PRESENT; 1.4.2 imports. The copy
+                // comes next.)
+                fprintf(stderr, "[renderer] importing guest memory failed: the driver refuses a buffer of host memory (%d)\n", int(r));
+                s_shared = VK_NULL_HANDLE;
+                return false;
+            }
             VkMemoryRequirements req;
             vkGetBufferMemoryRequirements(s_dev, s_shared, &req);
 
@@ -7496,8 +12634,12 @@ void main()
                     static_cast<volatile uint8_t*>(p)[offset] = 0;
             double prefaultMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - prefaultStart).count();
             writewatch::EnableShadow(static_cast<uint8_t*>(p));
+#ifdef __ANDROID__
+            s_shadowCopyHost = static_cast<uint8_t*>(p);  // NFSMW_CP_STATIC_VERTICES_VERIFY
+#endif
             s_shadowMode = true;
             s_shadowInVram = (s_memProps.memoryTypes[c.type].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0;
+            s_shadowCached = (s_memProps.memoryTypes[c.type].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0;
             fprintf(stderr, "[renderer] guest memory: GPU copy in %s (memory type %u, flags %X), updated from the write watch%s\n",
                 s_shadowInVram ? "VRAM (CPU-mapped)" : "host memory", c.type, s_memProps.memoryTypes[c.type].propertyFlags,
                 prefault ? std::format(" (pages touched in {:.0f} ms)", prefaultMs).c_str() : "");
@@ -7580,6 +12722,15 @@ void main()
             }
             in.importable = s_vk->getMemoryHostPointerProperties != nullptr;
             in.importRefusal = memplan::ImportRefusal(DriverId(props));
+            // Issue #67: pixel shaders keep registers in separate variables on
+            // AMD's own driver (2 = bit 1 only; NFSMW_SCALAR_REGS=0..3 overrides;
+            // see ScalarRegisters()). Testers on RX 6750 XT: 3 and 2 fixed the
+            // far verge grass, 0 and 1 (vertex shaders only) left it black, so
+            // vertex shaders keep the array everywhere.
+            gpu::SetScalarRegistersDefault(DriverId(props) == VK_DRIVER_ID_AMD_PROPRIETARY ? 2u : 0u);
+            fprintf(stderr, "[renderer] shader registers: %s\n",
+                gpu::ScalarRegisters() == 3u ? "variables" : gpu::ScalarRegisters() == 0u ? "array"
+                : gpu::ScalarRegisters() == 1u ? "variables in vertex shaders" : "variables in pixel shaders");
             in.overrides = memplan::ParseOverrides(std::getenv("NFSMW_SHARED_MEMORY"), std::getenv("NFSMW_SHADOW_MEMORY"),
                 std::getenv("NFSMW_RING_MEMORY"));
             VkMemoryRequirements req;
@@ -7620,8 +12771,13 @@ void main()
 
         void CreateRing()
         {
+#ifdef __ANDROID__
+            if (s_ringSlot.level)
+                fprintf(stderr, "[tiler] NFSMW_RING_SLOT: the upload ring's %u slots %llu MB each (%llu MB)%s\n", kSlots,
+                    (unsigned long long)(kSlotSize >> 20), (unsigned long long)(kRingSize >> 20), s_ringSlot.alt ? ", filled to 16 MB in alt's off windows" : "");
+#endif
             VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-            bci.size = kRingSize;
+            bci.size = kRingSize + (s_stillIndices ? gpu::still::kBytes : 0);
             bci.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 #ifdef _WIN32
             // Texture uploads copy the untiled texels from the ring into
@@ -7647,7 +12803,8 @@ void main()
             // experiment: on the Steam Machine 2% less CPU, twice the GPU
             // time); =vram|system name the other places.
             memplan::Overrides o = memplan::ParseOverrides(nullptr, nullptr, std::getenv("NFSMW_RING_MEMORY"));
-            memplan::Plan plan = memplan::PlanRing(s_planMemory, req.memoryTypeBits, s_guestType, o.ring);
+            memplan::Plan plan = memplan::PlanRing(s_planMemory, req.memoryTypeBits, s_guestType, o.ring,
+                memplan::kRingBytes + (s_stillIndices ? gpu::still::kBytes : 0));
             std::string failed;
             const memplan::Candidate* placed = nullptr;
             for (const memplan::Candidate& c : plan.order)
@@ -7684,6 +12841,12 @@ void main()
                 fprintf(stderr, "[renderer] upload ring: no place could hold it (%s failed; %s)\n", failed.c_str(), plan.why.c_str());
                 EndWithoutMemory();
             }
+            if (s_stillIndices)
+            {
+                s_still = std::make_unique<StillStore>();
+                if (const char* v = std::getenv("NFSMW_STILL_VERIFY"); v && v[0] == '1')
+                    s_stillCheck.copies.resize(gpu::still::kBytes);
+            }
             // The choice and why, in one line.
             fprintf(stderr, "[renderer] memory: guest memory %s; upload ring in %s, memory type %u (%s)%s\n", s_guestChoice.c_str(),
                 placed->place == memplan::Place::kVram ? "CPU-mapped VRAM" : placed->place == memplan::Place::kCached ? "cached host memory"
@@ -7719,15 +12882,24 @@ void main()
             dsai.pSetLayouts = &s_set0Layout;
             Check(vkAllocateDescriptorSets(s_dev, &dsai, &s_set0), "set 0");
             VkDescriptorBufferInfo constants{ s_ring, 0, kConstantsSize };
-            VkDescriptorBufferInfo ring{ s_ring, 0, kRingSize };
+            VkDescriptorBufferInfo ring = RingInfo(0);
             VkWriteDescriptorSet w[6] = {
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &constants, nullptr },
                 { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_set0, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
             };
             vkUpdateDescriptorSets(s_dev, AddSharedParts(w, 3, s_set0), w, 0, nullptr);
+            // (See s_slotSet0.) The same bindings, the constants and, by the
+            // slot, the ring at each slot.
+            s_slotSets = s_ringBySlot;
 #ifdef _WIN32
-            // (See s_slotSet0.) The same bindings, the constants at each slot.
+            const char* slotSets = std::getenv("NFSMW_SLOT_SETS");
+            s_slotSets |= !slotSets || slotSets[0] != '0';
+            fprintf(stderr, "[renderer] set 0: %s\n", s_slotSets ? "one per ring slot (dynamic offsets under 16 MB)"
+                : "one for the whole ring (NFSMW_SLOT_SETS=0: dynamic offsets up to 192 MB)");
+#endif
+            if (!s_slotSets)
+                return;
             VkDescriptorPoolSize slotSizes[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (s_splitMemory ? 5u : 2u) * kSlots },
                 { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, kSlots } };
             dpci.maxSets = kSlots;
@@ -7738,18 +12910,14 @@ void main()
                 dsai.descriptorPool = s_slotDescriptorPool;
                 Check(vkAllocateDescriptorSets(s_dev, &dsai, &s_slotSet0[k]), "slot set 0");
                 VkDescriptorBufferInfo slotConstants{ s_ring, VkDeviceSize(k) * kSlotSize, kConstantsSize };
+                VkDescriptorBufferInfo slotRing = RingInfo(VkDeviceSize(k) * kSlotSize);
                 VkWriteDescriptorSet sw[6] = {
                     { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_slotSet0[k], 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &s_sharedInfo[0], nullptr },
                     { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_slotSet0[k], 1, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, nullptr, &slotConstants, nullptr },
-                    { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_slotSet0[k], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &ring, nullptr },
+                    { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, s_slotSet0[k], 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &slotRing, nullptr },
                 };
                 vkUpdateDescriptorSets(s_dev, AddSharedParts(sw, 3, s_slotSet0[k]), sw, 0, nullptr);
             }
-            const char* slotSets = std::getenv("NFSMW_SLOT_SETS");
-            s_slotSets = !slotSets || slotSets[0] != '0';
-            fprintf(stderr, "[renderer] set 0: %s\n", s_slotSets ? "one per ring slot (dynamic offsets under 16 MB)"
-                : "one for the whole ring (NFSMW_SLOT_SETS=0: dynamic offsets up to 192 MB)");
-#endif
         }
 
         void CreateSamplerAndDummies()
@@ -7771,7 +12939,10 @@ void main()
                 VK_IMAGE_VIEW_TYPE_CUBE, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT);
             s_dummyStorage = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { 1, 1, 1 }, 1, VK_IMAGE_USAGE_STORAGE_BIT,
                 VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+            s_dummyVelocity = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, { 1, 1, 1 }, 1, usage,
+                VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
             Begin();
+            StepBegin(gpu::markers::Kind::Clear, "the renderer's placeholder images cleared");
             ToGeneral(s_dummyStorage.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
             VkClearColorValue white{ { 1.0f, 1.0f, 1.0f, 1.0f } };
             for (int i = 0; i < 3; i++)
@@ -7781,6 +12952,11 @@ void main()
                 VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers };
                 vkCmdClearColorImage(s_cmd, s_dummy[i].image, VK_IMAGE_LAYOUT_GENERAL, &white, 1, &range);
             }
+            ToGeneral(s_dummyVelocity.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+            VkClearColorValue noObject{};
+            noObject.float32[0] = 1000.0f;
+            VkImageSubresourceRange velocityRange{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+            vkCmdClearColorImage(s_cmd, s_dummyVelocity.image, VK_IMAGE_LAYOUT_GENERAL, &noObject, 1, &velocityRange);
             FullBarrier();
         }
     }
@@ -7816,6 +12992,7 @@ void main()
 
         void DestroyTexture(Texture& t)
         {
+            LendTextureGone(t);
             if (auto it = s_directByBase.find(t.guestStart); it != s_directByBase.end() && it->second == &t)
                 s_directByBase.erase(it);
             if (auto it = s_directByStart.find(t.guestStart); it != s_directByStart.end() && it->second == &t)
@@ -7835,6 +13012,52 @@ void main()
                 vkDestroyImageView(s_dev, t.storeView, nullptr);
             t.storeView = VK_NULL_HANDLE;
             DestroyImage(t.image);
+        }
+
+        // Frees overrides whose texture pack got unloaded, or whose minimap
+        // file was replaced by another one, once the GPU is done with them.
+        void EvictOverrides()
+        {
+            const uint32_t current = texture_override::MinimapGeneration();
+            const auto freedIds = texture_override::TakeFreed();
+            if (current == s_minimapGeneration && freedIds.empty())
+                return;
+            const bool newMinimap = current != s_minimapGeneration;
+            s_minimapGeneration = current;
+            const std::unordered_set<uint64_t> freed(freedIds.begin(), freedIds.end());
+            std::unordered_set<const OverrideImage*> old;
+            for (const auto& [id, ovr] : s_overrides)
+                if (ovr
+                    && (freed.contains(id)
+                        || (ovr->generation && ovr->generation != current)))
+                    old.insert(ovr.get());
+            // Null slots (failed loads) dont have a GPU image; for a minimap one the
+            // generation is unknown, so a new minimap file drops all of them.
+            std::erase_if(s_overrides, [&](const auto& e) {
+                return !e.second && (newMinimap || freed.contains(e.first));
+            });
+            if (old.empty())
+                return;
+            Flush();
+            for (auto& [key, t] : s_textures)
+                if (t->overrideImage && old.contains(t->overrideImage))
+                {
+                    t->overrideImage = nullptr;
+                    t->uploaded = false;  // (looked up again)
+                }
+            s_textureCache->generation++;
+            for (auto it = s_overrides.begin(); it != s_overrides.end();)
+            {
+                if (!it->second || !old.contains(it->second.get()))
+                {
+                    ++it;
+                    continue;
+                }
+                for (auto& [swizzle, view] : it->second->views)
+                    vkDestroyImageView(s_dev, view, nullptr);
+                DestroyImage(it->second->image);
+                it = s_overrides.erase(it);
+            }
         }
 
         // Drops the cached textures `which` picks (the GPU idle); returns how many.
@@ -7857,18 +13080,43 @@ void main()
             return dropped;
         }
 
+        // The velocity target (per-object motion blur) is dropped when the render scale changes (it is made at the
+        // scale) and when the setting goes to another mode (the GPU idle: the caller flushed).
+        void ReleaseVelocityTarget()
+        {
+            if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+                ResetBlurPause();
+            for (std::unique_ptr<RenderTarget>* target : { &s_velocityTarget, &s_heldVelocityTarget })
+            {
+                if (!*target)
+                    continue;
+                std::erase_if(s_pendingClears, [&](const PendingClear& pc) { return pc.rt == target->get(); });
+                DestroyTarget(**target);
+                target->reset();
+            }
+            s_velocityClearedPicture = ~0ull;
+            s_heldVelocityClearedPicture = ~0ull;
+            s_dilation.picture = ~0ull;  // the next picture's combine recomputes the dilation
+        }
+
         void ApplyRenderScale(const gpu::RenderScale& scale, const std::string& how)
         {
             auto start = std::chrono::steady_clock::now();
             const gpu::RenderScale old = s_renderScale;
             Flush();
             s_renderScale = scale;
+            BloomAuto();
+            s_shadowTargetsByResolve.clear();
+            ReleaseVelocityTarget();
             PrewarmResolvePipelines(scale);
+            if (scale != s_shadowScale)
+                PrewarmResolvePipelines(s_shadowScale);
             size_t targets = 0;
             for (auto& [key, slot] : s_targets)
             {
                 RenderTarget& was = *slot;  // (keyed as before: the key has no scale)
-                if (!ScaledPitch(was.pitch) || was.scale == scale)
+                const gpu::RenderScale targetScale = was.depth && was.pitch == 1600 ? s_shadowScale : scale;
+                if (!ScaledTarget(was) || was.scale == targetScale)
                     continue;
                 // Clears still waiting for their target's next pass, in guest
                 // pixels (their host edges came from guest ones: GuestEdge
@@ -7890,7 +13138,7 @@ void main()
                 for (PendingClear& pc : moved)
                 {
                     pc.rt = slot.get();
-                    pc.rect = HostRect(scale, pc.rect.offset.x, pc.rect.offset.y, pc.rect.offset.x + int32_t(pc.rect.extent.width),
+                    pc.rect = HostRect(targetScale, pc.rect.offset.x, pc.rect.offset.y, pc.rect.offset.x + int32_t(pc.rect.extent.width),
                         pc.rect.offset.y + int32_t(pc.rect.extent.height));
                     s_pendingClears.push_back(pc);
                 }
@@ -7905,6 +13153,188 @@ void main()
                 std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         }
 
+        void ApplyShadowResolution(int32_t setting)
+        {
+            const auto start = std::chrono::steady_clock::now();
+            const gpu::RenderScale old = s_shadowScale;
+            s_shadowResolutionSetting = setting;
+            if (WantedShadowScale(setting) == old)
+            {
+                // Auto at the scale it had (1x <-> Auto at 1x): nothing to replace.
+                fprintf(stderr, "[renderer] shadow resolution %s\n", ShadowResolutionName().c_str());
+                return;
+            }
+            Flush();
+            s_shadowScale = WantedShadowScale(setting);
+            s_shadowTargetsByResolve.clear();
+            PrewarmResolvePipelines(s_shadowScale);
+            size_t targets = 0;
+            for (auto& [key, slot] : s_targets)
+            {
+                RenderTarget& was = *slot;
+                if (!was.depth || was.pitch != 1600 || was.scale == s_shadowScale)
+                    continue;
+
+                std::vector<PendingClear> moved;
+                std::erase_if(s_pendingClears, [&](const PendingClear& pc) {
+                    if (pc.rt != &was)
+                        return false;
+                    const uint32_t x0 = was.scale.x.GuestEdge(uint32_t(pc.rect.offset.x));
+                    const uint32_t y0 = was.scale.y.GuestEdge(uint32_t(pc.rect.offset.y));
+                    const uint32_t x1 = was.scale.x.GuestEdge(uint32_t(pc.rect.offset.x) + pc.rect.extent.width);
+                    const uint32_t y1 = was.scale.y.GuestEdge(uint32_t(pc.rect.offset.y) + pc.rect.extent.height);
+                    moved.push_back({ nullptr, { { int32_t(x0), int32_t(y0) }, { x1 - x0, y1 - y0 } }, pc.value });
+                    return true;
+                });
+                const uint32_t base = was.base, format = was.format, pitch = was.pitch;
+                const bool depth = was.depth, wide = was.wide;
+                DestroyTarget(was);
+                slot = CreateTarget(base, format, depth, pitch, wide);
+                for (PendingClear& pc : moved)
+                {
+                    pc.rt = slot.get();
+                    pc.rect = HostRect(s_shadowScale, pc.rect.offset.x, pc.rect.offset.y,
+                        pc.rect.offset.x + int32_t(pc.rect.extent.width), pc.rect.offset.y + int32_t(pc.rect.extent.height));
+                    s_pendingClears.push_back(pc);
+                }
+                targets++;
+            }
+            for (RecentTarget& recent : s_recentTargets)
+                recent = {};
+            const size_t textures = DropTextures([](const Texture& t) { return t.shadowMap; });
+            DrainDepthPool();
+            ResetScaledMemory(!s_renderScale.IsOne());
+            fprintf(stderr, "[renderer] shadow resolution %s: %zu targets and %zu shadow textures replaced in %.1f ms\n",
+                ShadowResolutionName().c_str(), targets, textures,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+
+        // NFSMW_CUBE_AA=alt: the cube's targets made again for the frames
+        // after `frame` (their clears still waiting moved over, cut at the
+        // new target's edge). The cached cube texture stays: its faces are
+        // 256x256 in every mode.
+        void CubeAAAlt(uint64_t frame)
+        {
+            using gpu::cube_aa::Mode;
+            static const Mode order[3] = { Mode::Off, Mode::Supersample, Mode::Msaa };
+            Mode mode = order[frame / 120 % 3];
+#ifdef __ANDROID__
+            if (s_cubePairs.now)
+                mode = s_cubePairs.mode;  // NFSMW_CUBE_PAIRS: this frame's
+#endif
+            if (mode == Mode::Msaa && !s_cubeAAMsaaOk)
+                mode = Mode::Off;
+            const auto start = std::chrono::steady_clock::now();
+            size_t targets = 0;
+            if (mode != s_cubeAA)
+            {
+                Flush();
+                s_cubeAA = mode;
+                for (auto& [key, slot] : s_targets)
+                {
+                    RenderTarget& was = *slot;
+                    if (!(was.wide && was.pitch == gpu::cube_aa::kPitch))
+                        continue;
+                    std::vector<PendingClear> moved;
+                    std::erase_if(s_pendingClears, [&](const PendingClear& pc) {
+                        if (pc.rt != &was)
+                            return false;
+                        const uint32_t x0 = was.scale.x.GuestEdge(uint32_t(pc.rect.offset.x));
+                        const uint32_t y0 = was.scale.y.GuestEdge(uint32_t(pc.rect.offset.y));
+                        const uint32_t x1 = was.scale.x.GuestEdge(uint32_t(pc.rect.offset.x) + pc.rect.extent.width);
+                        const uint32_t y1 = was.scale.y.GuestEdge(uint32_t(pc.rect.offset.y) + pc.rect.extent.height);
+                        moved.push_back({ nullptr, { { int32_t(x0), int32_t(y0) }, { x1 - x0, y1 - y0 } }, pc.value });
+                        return true;
+                    });
+                    const uint32_t base = was.base, format = was.format, pitch = was.pitch;
+                    const bool depth = was.depth, wide = was.wide;
+                    DestroyTarget(was);
+                    slot = CreateTarget(base, format, depth, pitch, wide);
+                    for (PendingClear& pc : moved)
+                    {
+                        const int32_t x1 = std::min(pc.rect.offset.x + int32_t(pc.rect.extent.width), int32_t(slot->guestWidth));
+                        const int32_t y1 = std::min(pc.rect.offset.y + int32_t(pc.rect.extent.height), int32_t(slot->guestHeight));
+                        if (x1 <= pc.rect.offset.x || y1 <= pc.rect.offset.y)
+                            continue;
+                        pc.rt = slot.get();
+                        pc.rect = HostRect(slot->scale, pc.rect.offset.x, pc.rect.offset.y, x1, y1);
+                        s_pendingClears.push_back(pc);
+                    }
+                    targets++;
+                }
+                for (RecentTarget& recent : s_recentTargets)
+                    recent = {};
+            }
+            fprintf(stderr, "[cube-aa] alt: frames %llu-%llu run with %s (%zu targets replaced in %.1f ms)\n", (unsigned long long)(frame + 1),
+                (unsigned long long)(frame + 120), gpu::cube_aa::ModeName(s_cubeAA), targets,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
+        }
+
+        // NFSMW_BLOOM=alt (gpu/bloom.h, a test aid): the mode for the frames
+        // after `frame`; when its scale changes, the chain's surfaces are made
+        // again at the new one (their clears still waiting moved over, cut at
+        // the new target's edge), as CubeAAAlt does for the cube. The filter
+        // and the scene's read need nothing made: each draw picks them.
+        void BloomAlt(uint64_t frame)
+        {
+            const uint32_t mode = gpu::bloom::AltMode(frame, s_bloomAltWindow);
+            const auto start = std::chrono::steady_clock::now();
+            size_t targets = 0;
+            if ((mode & gpu::bloom::kScale) != (s_bloom & gpu::bloom::kScale))
+            {
+                Flush();
+                s_bloom = mode;
+                const gpu::RenderScale want = (mode & gpu::bloom::kScale) ? s_renderScale : gpu::RenderScale{};
+                for (auto& [key, slot] : s_targets)
+                {
+                    RenderTarget& old = *slot;
+                    if (!gpu::bloom::ScaledPitch(gpu::bloom::kScale, old.pitch, old.depth) || old.cube || ScaledPitch(old.pitch) ||
+                        old.scale == want)
+                        continue;
+                    std::vector<PendingClear> moved;
+                    std::erase_if(s_pendingClears, [&](const PendingClear& pc) {
+                        if (pc.rt != &old)
+                            return false;
+                        const uint32_t x0 = old.scale.x.GuestEdge(uint32_t(pc.rect.offset.x));
+                        const uint32_t y0 = old.scale.y.GuestEdge(uint32_t(pc.rect.offset.y));
+                        const uint32_t x1 = old.scale.x.GuestEdge(uint32_t(pc.rect.offset.x) + pc.rect.extent.width);
+                        const uint32_t y1 = old.scale.y.GuestEdge(uint32_t(pc.rect.offset.y) + pc.rect.extent.height);
+                        moved.push_back({ nullptr, { { int32_t(x0), int32_t(y0) }, { x1 - x0, y1 - y0 } }, pc.value });
+                        return true;
+                    });
+                    const uint32_t base = old.base, format = old.format, pitch = old.pitch;
+                    const bool depth = old.depth, wide = old.wide;
+                    DestroyTarget(old);
+                    slot = CreateTarget(base, format, depth, pitch, wide);
+                    for (PendingClear& pc : moved)
+                    {
+                        const int32_t x1 = std::min(pc.rect.offset.x + int32_t(pc.rect.extent.width), int32_t(slot->guestWidth));
+                        const int32_t y1 = std::min(pc.rect.offset.y + int32_t(pc.rect.extent.height), int32_t(slot->guestHeight));
+                        if (x1 <= pc.rect.offset.x || y1 <= pc.rect.offset.y)
+                            continue;
+                        pc.rt = slot.get();
+                        pc.rect = HostRect(slot->scale, pc.rect.offset.x, pc.rect.offset.y, x1, y1);
+                        s_pendingClears.push_back(pc);
+                    }
+                    targets++;
+                }
+                for (RecentTarget& recent : s_recentTargets)
+                    recent = {};
+            }
+            s_bloom = mode;
+            fprintf(stderr, "[bloom] alt: frames %llu-%llu run with %s (%zu targets replaced in %.1f ms; scene %s)\n",
+                (unsigned long long)(frame + 1), (unsigned long long)(frame + s_bloomAltWindow), gpu::bloom::ModeName(s_bloom), targets,
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), gpu::ScaleName(s_renderScale).c_str());
+        }
+
+        // The setting changed, or Auto's scale did with the scene's.
+        void UpdateShadowResolution()
+        {
+            const int32_t setting = settings::GetInt(settings::Id::ShadowResolution);
+            if (setting != s_shadowResolutionSetting || !(WantedShadowScale(setting) == s_shadowScale))
+                ApplyShadowResolution(setting);
+        }
+
         void ApplyMipmaps(bool mips)
         {
             auto start = std::chrono::steady_clock::now();
@@ -7915,37 +13345,73 @@ void main()
                 mips ? "on" : "off", textures, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
         }
 
-        void ApplyShadowFiltering(int32_t setting)
-        {
-            s_shadowFilteringSetting = setting;
-            const char* mode = setting == int32_t(settings::ShadowFilteringMode::PcssExperimental) ? "PCSS (experimental)" : "Original";
-            fprintf(stderr, "[renderer] shadow filtering %s: shader pipelines selected per draw\n", mode);
-        }
+        // Split screen (video::SplitScreenScale): at most Auto's scale while
+        // the game is in it. The Steam Machine at 3440x1440 and 3x (4.031x3)
+        // drew a split race's heavier scenes in 16.5-18 ms of GPU a frame and
+        // fell below 60 fps in 1-8 windows a run, v0.1.9 as v0.2.0 (the
+        // v0.2.0 fixes' A/B: which scenes a split race draws varies from run
+        // to run); single player unchanged. NFSMW_SPLIT_SCALE=0: the
+        // setting's scale in split screen too.
+        const bool s_splitScale = [] { const char* v = std::getenv("NFSMW_SPLIT_SCALE"); return !(v && v[0] == '0'); }();
+
         void ApplyLiveSettings()
         {
             uint64_t generation = settings::Generation();
             if (generation != s_liveGeneration)
             {
                 s_liveGeneration = generation;
+                s_longMotionBlurShutter = settings::GetInt(settings::Id::MotionBlurShutter) == settings::kMotionBlurShutterLong;
                 bool mips = settings::GetBool(settings::Id::Mipmaps);
                 if (mips != s_loadMips)
                     ApplyMipmaps(mips);
-                int32_t shadowFiltering = settings::GetInt(settings::Id::ShadowFiltering);
-                if (shadowFiltering != s_shadowFilteringSetting)
-                    ApplyShadowFiltering(shadowFiltering);
             }
+            const int32_t blurSetting = settings::GetInt(settings::Id::MotionBlur);
+            if (blurSetting != s_motionBlurSetting)
+            {
+                s_motionBlurSetting = blurSetting;
+                // Another mode draws with other pipelines (its shader variants), all new until drawn:
+                // wait for them in full for a moment, as a loading screen does, instead of skipping
+                // the draws that need them (most of the world gone after Per-object -> Off until the
+                // plain scene shaders compiled).
+                s_waitPipelinesUntil = s_frame + 120;
+            }
+            UpdateMotionVectorDemand();
+            if (!VelocityWanted() && s_velocityTarget)
+            {
+                Flush();
+                ReleaseVelocityTarget();
+            }
+            UpdateShadowResolution();
+            UpdateShadowEdges();
             if (s_scaleFixed)
                 return;
             int32_t setting = settings::GetInt(settings::Id::InternalResolution);
             uint32_t regionW = 0, regionH = 0;
+            const bool split = s_splitScale && SplitFrame();
             // Auto, and a setting's native rows or columns, follow the picture.
-            if (setting <= 0 || s_nativeShape)
+            if (setting <= 0 || s_nativeShape || split)
             {
                 video::FrameRegion(regionW, regionH);
                 if (regionW == 0 || regionH == 0)
                     return;  // no picture to size it for: keep the scale
             }
-            const gpu::RenderScale want = WantedRenderScale(setting, regionW, regionH);
+            gpu::RenderScale want = WantedRenderScale(setting, regionW, regionH);
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+            // Split screen's cap is Auto's scale for the picture: the 1x
+            // entry's rows where Auto is that (s_autoOneX), else the
+            // budget's, as on the other systems (the #else).
+            gpu::RenderScale splitCap = want;
+            if (split)
+                splitCap = s_autoOneX ? video::AtMostScale(want, OneXAuto(regionW, regionH))
+                                      : video::SplitScreenScale(want, regionW, regionH, s_scaleBudget);
+            const bool splitCapped = !(splitCap == want);
+            if (splitCapped)
+                want = splitCap;
+#else
+            const bool splitCapped = split && !(video::SplitScreenScale(want, regionW, regionH, s_scaleBudget) == want);
+            if (splitCapped)
+                want = video::SplitScreenScale(want, regionW, regionH, s_scaleBudget);
+#endif
             if (want == s_renderScale)
             {
                 s_resolutionSetting = setting;
@@ -7966,7 +13432,8 @@ void main()
             }
             s_resolutionSetting = setting;
             s_autoSeen = 0;
-            ApplyRenderScale(want, ScaleReason(setting, regionW, regionH));
+            ApplyRenderScale(want, ScaleReason(setting, regionW, regionH) + (splitCapped ? ", split screen: at most Auto's" : ""));
+            UpdateShadowResolution();  // Auto follows the new scale
         }
 
         // ---------------------------------------------------------------
@@ -8037,11 +13504,13 @@ void main()
             lastStores = stores;
         }
 
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
         // Fewer and lighter passes on an Intel integrated GPU (see
-        // kFewerPasses): the values the initializers above give with both on,
-        // for each variable not set, and what is derived from them; but the
-        // pass barrier stays at level 0 there (see s_passBarrierLevel).
+        // kFewerPasses), on Windows and desktop Linux: the values the
+        // initializers above give with both on, for each variable not set,
+        // and what is derived from them; but the pass barrier stays at level
+        // 0 there (see s_passBarrierLevel). And the deferred shadow map's copy
+        // (see s_shadowCopy).
         void PassDefaultsForDevice()
         {
             if (!s_vk->integratedGpuDefaults)
@@ -8062,32 +13531,141 @@ void main()
                 "untiled area %s, barrier level %u (an Intel integrated GPU; NFSMW_* variables override)\n",
                 s_passMerge, s_clearFlushRect ? "on" : "off", s_directCube ? "on" : "off", s_fusePartial ? "on" : "off",
                 s_untiledArea ? "on" : "off", s_passBarrierLevel);
+            s_shadowCopy = gpu::ShadowCopyOn(std::getenv("NFSMW_SHADOW_COPY"), true);
+            fprintf(stderr, "[renderer] shadow copy %s (an Intel integrated GPU: a deferred shadow map drawn into again goes on in a copy; "
+                "NFSMW_SHADOW_COPY overrides)\n", s_shadowCopy ? "on" : "off");
         }
 #endif
     }
 
+    void SetMotionVectorsRequired(bool required)
+    {
+        if (s_motionVectorsRequired == required)
+            return;
+        const bool wasGenerating = VelocityWanted();
+        s_motionVectorsRequired = required;
+        if (s_motionBlurSetting == settings::kMotionBlurPerObject)
+            ResetBlurPause();
+        UpdateMotionVectorDemand();
+        s_motionVectorRequestPicture = required && !wasGenerating ? gpu::FrameCount() : ~0ull;
+    }
+
+    bool GetMotionVectorFrame(MotionVectorFrame& out)
+    {
+        out = {};
+        const uint64_t picture = gpu::FrameCount();
+        if (!s_motionVectorAccess || !VelocityWanted() || !s_velocityTarget || s_velocityClearedPicture != picture ||
+            s_motionVectorRequestPicture == picture)
+            return false;
+        motionvectors::CameraMotion camera;
+        if (!motionvectors::LookupCameraMotion(picture, camera))
+            return false;
+        const bool split = SplitFrame();
+        motionvectors::CameraMotion secondCamera;
+        if (split && !motionvectors::LookupCameraMotion(picture, secondCamera, 1))
+            return false;
+        const RenderTarget& target = *s_velocityTarget;
+        out.picture = picture;
+        out.cameraSerial = camera.serial;
+        out.cameraCut = camera.cut;
+        out.cameraReprojection = camera.reprojection;
+        out.viewCount = split ? 2 : 1;
+        if (split)
+        {
+            out.secondCameraSerial = secondCamera.serial;
+            out.secondCameraCut = secondCamera.cut;
+            out.secondCameraReprojection = secondCamera.reprojection;
+        }
+        out.objectImage = target.image.image;
+        out.objectView = target.image.view;
+        out.format = target.vkFormat;
+        out.layout = RestLayout(false);
+        out.textureExtent = { target.width, target.height };
+        out.viewportExtent = { target.scale.x.Size(1280), target.scale.y.Size(720) };
+        return true;
+    }
+
     bool Initialize(const uint32_t* regs)
     {
+        s_motionVectorAccess = false;
         s_vk = video::GetVulkan();
         if (!s_vk)
             return false;
         s_dev = s_vk->device;
         s_regs = regs;
-#ifdef _WIN32
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
         PassDefaultsForDevice();  // before anything reads them
 #endif
+#if defined(__linux__) && !defined(__ANDROID__)
+        {
+            VkPhysicalDeviceProperties props;
+            vkGetPhysicalDeviceProperties(s_vk->physical, &props);
+            ShadowDeferForDevice(DriverId(props), s_vk->integratedGpuDefaults);  // before the first frame
+        }
+#endif
+        {
+#ifdef _WIN32
+            const bool intelWindows = IntelIntegratedGpu();
+#else
+            const bool intelWindows = false;
+#endif
+            s_passCut = gpu::pass_cut::ModeFor(std::getenv("NFSMW_PASS_CUT"), intelWindows);
+            if (s_passCut != gpu::pass_cut::Mode::Cut)
+                fprintf(stderr, "[renderer] passes stay whole%s: a submit waits for the pass's resolve where it can (%s)\n",
+                    s_passCut == gpu::pass_cut::Mode::Alt ? " in every other 120 frames" : "",
+                    std::getenv("NFSMW_PASS_CUT") ? "NFSMW_PASS_CUT" : "an Intel integrated GPU under Windows; NFSMW_PASS_CUT=1 cuts them as before");
+        }
         {
             VkPhysicalDeviceProperties props;
             vkGetPhysicalDeviceProperties(s_vk->physical, &props);
             ReadRenderScale(props);
+#ifdef __ANDROID__
+            constexpr bool android = true;
+#else
+            constexpr bool android = false;
+#endif
+            s_resolveCases = gpu::resolve_case::OwnPipelines(std::getenv("NFSMW_RESOLVE_CASES"), android, props.vendorID);
+#ifdef __ANDROID__
+            // PowerVR's compiler crashes, or builds wrong shaders, when two
+            // threads use it at once (measured by PPSSPP on a BXM-8-256):
+            // every pipeline on the command processor there.
+            if (props.vendorID == 0x1010 && !std::getenv("NFSMW_PIPELINE_THREADS"))
+            {
+                s_pipelineThreads = 0;
+                fprintf(stderr, "[renderer] pipelines are built one at a time (a PowerVR GPU; NFSMW_PIPELINE_THREADS overrides)\n");
+            }
+#endif
+#ifndef __ANDROID__
+            s_targetLayouts = gpu::target_layouts::Which(std::getenv("NFSMW_TARGET_LAYOUTS"), IntelIntegratedGpu(),
+                s_cubeAA == gpu::cube_aa::Mode::Msaa || s_cubeAAAlt || s_uaVerify || s_shadowVerify);
+            if (s_targetLayouts)
+                fprintf(stderr, "[renderer] render targets in the layouts for their use: %s (NFSMW_TARGET_LAYOUTS=0: GENERAL throughout)\n",
+                    s_targetLayouts == 3 ? "colour and depth" : s_targetLayouts == 1 ? "colour" : "depth");
+#endif
             const char* split = std::getenv("NFSMW_SPLIT_MEMORY");
             s_splitMemory = split ? split[0] == '1' : props.limits.maxStorageBufferRange < kSharedSize;
+            s_ringBySlot = gpu::ring::BySlot(std::getenv("NFSMW_RING_BY_SLOT"), props.limits.maxStorageBufferRange, kRingSize);
+            if (s_ringBySlot)
+                fprintf(stderr, "[renderer] upload ring bound by the slot, %llu MB of %llu (storage buffers bind up to %u MB here)\n",
+                    (unsigned long long)(kSlotSize >> 20), (unsigned long long)(kRingSize >> 20), props.limits.maxStorageBufferRange >> 20);
+            if (gpu::still::On(std::getenv("NFSMW_STILL")))
+            {
+                s_stillIndices = true;
+                s_stillVertices = !s_ringBySlot && props.limits.maxStorageBufferRange >= kRingSize + gpu::still::kBytes;
+                if (s_stillVertices)
+                    s_ringBound = kRingSize + gpu::still::kBytes;
+                fprintf(stderr, "[renderer] unchanged %s kept on the GPU, up to %llu MB (NFSMW_STILL=0: copied for every draw)\n",
+                    s_stillVertices ? "vertices and index lists" : "index lists", (unsigned long long)(gpu::still::kBytes >> 20));
+            }
+            const char* xmulBits = std::getenv("NFSMW_XMUL_BITS");
+            s_xmulBits = xmulBits ? xmulBits[0] == '1' : DriverId(props) == uint32_t(VK_DRIVER_ID_MESA_TURNIP);
+            fprintf(stderr, "[renderer] SM3 multiply: zero test on the %s (%s)\n", s_xmulBits ? "exponent bits" : "float value",
+                xmulBits ? "NFSMW_XMUL_BITS" : "the default for this driver");
             if (s_splitMemory)
                 fprintf(stderr, "[renderer] guest memory bound as 4 parts of %llu MB (storage buffers bind up to %u MB here)\n",
                     (unsigned long long)(kSharedPart >> 20), props.limits.maxStorageBufferRange >> 20);
             s_resolutionSetting = settings::GetInt(settings::Id::InternalResolution);
             s_loadMips = settings::GetBool(settings::Id::Mipmaps);
-            s_shadowFilteringSetting = settings::GetInt(settings::Id::ShadowFiltering);
             s_liveGeneration = settings::Generation();
             uint32_t count = 0;
             vkEnumerateDeviceExtensionProperties(s_vk->physical, nullptr, &count, nullptr);
@@ -8097,8 +13675,7 @@ void main()
                 s_memoryBudget |= strcmp(e.extensionName, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME) == 0;
         }
         vkGetPhysicalDeviceMemoryProperties(s_vk->physical, &s_memProps);
-        s_pushDescriptorSet = reinterpret_cast<PFN_vkCmdPushDescriptorSetKHR>(
-            vkGetDeviceProcAddr(s_dev, "vkCmdPushDescriptorSetKHR"));
+        s_pushDescriptorSet = gpu::pushsets::Function();
         if (!s_pushDescriptorSet)
         {
             fprintf(stderr, "[renderer] VK_KHR_push_descriptor is missing; rendering disabled\n");
@@ -8182,6 +13759,13 @@ void main()
         if (s_untiledArea)
             fprintf(stderr, "[renderer] NFSMW_UNTILED_AREA%s: untiled passes load and store their draws' guest viewport, not the whole target\n",
                 s_untiledArea == 2 ? "=alt (every other [perf] window)" : "");
+        if (s_uaVerify)
+            fprintf(stderr, "[renderer] NFSMW_UNTILED_AREA_VERIFY%s (a test): every pass drawn again into twin targets %s, each resolve's "
+                "rectangle compared between them%s\n", s_uaVerify == 2 ? "=same" : s_uaVerify == 3 ? "=exact" : s_uaVerify == 4 ? "=clears" : "",
+                s_uaVerify == 1 ? "as NFSMW_UNTILED_AREA=0 draws it" : s_uaVerify == 2 ? "with the targets' scissors, over the whole target, every clear inside"
+                    : s_uaVerify == 4 ? "with the targets' scissors and area, every clear inside" : "as the targets are drawn (the control)",
+                s_untiledArea == 1 ? "" : " (NFSMW_UNTILED_AREA isn't on: nothing to compare against)");
+        CreateGpuMarkers();
         std::thread(CompletionThread).detach();
         if (s_imagePool)
             std::thread(MemoryThread).detach();
@@ -8204,13 +13788,12 @@ void main()
             CreateComputePipeline(kFrontGlsl, bindings.data(), uint32_t(bindings.size()), 14 * sizeof(uint32_t), s_frontSetLayout,
                 s_frontLayout, s_frontPipeline);
         }
-#ifdef _WIN32
         CreateBlackCheck();
-#endif
         Flush();
         fprintf(stderr, "[renderer] ready: guest physical memory %s (%llu MB)\n",
             !s_shadowMode ? "imported" : s_shadowInVram ? "copied for the GPU, in VRAM" : "copied for the GPU, in host memory",
             (unsigned long long)(kSharedSize >> 20));
+        s_motionVectorAccess = true;
         return true;
     }
 
@@ -8280,9 +13863,15 @@ void main()
             for (uint32_t i = 0; i < dwords; i++)
                 ucode[i] = __builtin_bswap32(words[i]);
             slot->info = TranslateShader(slot->stage, ucode.data(), dwords);
+            if (slot->stage == ShaderStage::Vertex ? gpu::shadow_ab::EnvPlan().period > 0.0 : slot->info.ok && slot->info.texture2DMask)
+                slot->ucode = std::move(ucode);  // (Sharper UI's variant: gpu/sharp_ui.h; a vertex shader's: words=)
             if (!slot->info.ok)
                 fprintf(stderr, "[renderer] %s_%016llx: translation failed: %s\n", type == 0 ? "vs" : "ps",
                     (unsigned long long)h, slot->info.error.c_str());
+            // Sun shadow PCF (GitHub #90, gpu/shader_translator.h): which receivers got it.
+            if (slot->info.shadowPcfGroups)
+                fprintf(stderr, "[shadowpcf] ps_%016llx: %u tap group(s), %u taps, %u compares\n", (unsigned long long)h,
+                    slot->info.shadowPcfGroups, slot->info.shadowPcfTaps, slot->info.shadowPcfCompares);
             // Compiled to SPIR-V with its first pipeline, on a pipeline worker.
         }
         if (e)
@@ -8321,6 +13910,89 @@ void main()
                 }
             }
         } s_hfrDm;  // command processor thread only
+
+        // NFSMW_LOG_DRAWS_DETAIL (GitHub #106): what one logged draw reads and
+        // where it draws (see s_logDrawDetail). Float constants print in the
+        // game's numbering (c0-c255 of the stage); a texture's "bound" size
+        // is the host image the draw got ("scaled": a scaled resolve's copy).
+        void LogDrawDetail(RenderTarget* const* attached, const VkDescriptorImageInfo* textureInfos)
+        {
+            std::string t;
+            for (int i = 0; i < 5; i++)
+                if (const RenderTarget* rt = attached[i])
+                    t += std::format(" {}:b{} p{} f{} {}x{} host {}x{}", i == 4 ? std::string("D") : "C" + std::to_string(i), rt->base, rt->pitch,
+                        rt->format, rt->guestWidth, rt->guestHeight, rt->width, rt->height);
+            fprintf(stderr, "[draws]   targets%s | drawScaled %d chain %d bloom %s\n", t.c_str(), int(s_drawScaled), int(s_drawIntoBloomChain),
+                gpu::bloom::ModeName(s_bloom));
+            for (uint32_t n = 0; n < 32; n++)
+            {
+                if (!((s_ps->info.texture2DMask >> n) & 1))
+                    continue;
+                xenos::xe_gpu_texture_fetch_t f;
+                memcpy(&f, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6], sizeof(f));
+                // (The host image whose view the draw got: a scaled resolve's
+                // copy is never a cache entry, so every texture of this
+                // address is asked.)
+                std::string bound = "bound ?";
+                const uint32_t address = (f.base_address << 12) & 0x1FFFFFFF;
+                for (const auto& [key, texture] : s_textures)
+                    if (texture && texture->guestStart == address)
+                        for (const auto& [swizzle, view] : texture->views)
+                            if (view == textureInfos[n].imageView)
+                                bound = std::format("bound {}x{}{}", texture->width, texture->height, texture->scaled ? " scaled" : "");
+                fprintf(stderr, "[draws]   tex %u: %08X %ux%u fmt %u tiled %u pitch %u mag %u min %u mip %u aniso %u clamp %u,%u swz %03X exp %d | %s\n", n,
+                    (f.base_address << 12) & 0x1FFFFFFF, f.size_2d.width + 1, f.size_2d.height + 1, uint32_t(f.format), uint32_t(f.tiled),
+                    uint32_t(f.pitch) << 5, uint32_t(f.mag_filter), uint32_t(f.min_filter), uint32_t(f.mip_filter), uint32_t(f.aniso_filter),
+                    uint32_t(f.clamp_x), uint32_t(f.clamp_y), uint32_t(f.swizzle), int(f.exp_adjust), bound.c_str());
+            }
+            auto constants = [](const Shader* sh, uint32_t reg0, const char* name) {
+                if (sh->info.constRelative)
+                {
+                    fprintf(stderr, "[draws]   %s constants: relative reads\n", name);
+                    return;
+                }
+                std::string out;
+                int k = 0;
+                for (uint32_t i = 0; i < 256; i++)
+                    if ((sh->info.constUsed[i >> 6] >> (i & 63)) & 1)
+                    {
+                        float v[4];
+                        memcpy(v, &s_regs[reg0 + i * 4], sizeof(v));
+                        out += std::format(" c{}=({:.6g},{:.6g},{:.6g},{:.6g})", i, v[0], v[1], v[2], v[3]);
+                        if (++k % 4 == 0)
+                        {
+                            fprintf(stderr, "[draws]   %s%s\n", name, out.c_str());
+                            out.clear();
+                        }
+                    }
+                if (!out.empty())
+                    fprintf(stderr, "[draws]   %s%s\n", name, out.c_str());
+            };
+            constants(s_ps, 0x4400, "ps");
+            constants(s_vs, 0x4000, "vs");
+            // The first four vertices of each vertex fetch constant the VS reads.
+            for (uint32_t word = 0; word < 3; word++)
+                for (uint32_t bits = s_vs->info.vertexFetchConstants[word]; bits; bits &= bits - 1)
+                {
+                    const uint32_t fc = word * 32 + uint32_t(__builtin_ctz(bits));
+                    const uint32_t d0 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + fc * 2];
+                    const uint32_t d1 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + fc * 2 + 1];
+                    const uint32_t stride = std::min<uint32_t>(s_vs->info.vertexStride[fc], 32);
+                    const uint32_t first = s_regs[XE_GPU_REG_VGT_INDX_OFFSET];
+                    for (uint32_t v = 0; v < 4 && stride; v++)
+                    {
+                        std::string out;
+                        for (uint32_t k = 0; k < stride; k++)
+                        {
+                            const uint32_t bits32 = GpuSwap(LoadPhysical((d0 & 0x1FFFFFFC) + ((first + v) * stride + k) * 4), d1 & 3);
+                            float x;
+                            memcpy(&x, &bits32, 4);
+                            out += std::format(" {:.6g}", x);
+                        }
+                        fprintf(stderr, "[draws]   vertex fc%u %08X stride %u v%u:%s\n", fc, d0 & 0x1FFFFFFC, stride, v, out.c_str());
+                    }
+                }
+        }
 
         bool HfrDrawMatchActive()
         {
@@ -8498,15 +14170,802 @@ void main()
         }
     }
 
+#ifdef __ANDROID__
+    namespace
+    {
+        // NFSMW_BLOOM_HALF (gpu/tiler_passes.h; Android, on by default; =0 off):
+        // NFSMW_BLOOM=fill's first pass reads each tap's 4x4 scene texels as
+        // one bilinear read of H, a half-size image of the scene's 2x2 means
+        // with a texel more on each side, made from the bound scene view by
+        // one compute pass just before the draw (why that is the same 16
+        // texels with the same weights: gpu::tiler::HalfApplies). H holds
+        // 32-bit floats, so the means aren't rounded: the result differs from
+        // the four reads' only in the order of the sums. 16 reads a chain
+        // pixel instead of 64.
+        // =2 (a measurement): H in 16-bit floats (gpu::tiler::HalfFloat16).
+        const gpu::tiler::Switch s_bloomHalf = gpu::tiler::SwitchFromEnv("NFSMW_BLOOM_HALF", gpu::tiler::kBloomHalfDefault);
+        struct BloomHalfState
+        {
+            struct Kind
+            {
+                Image image;
+                uint32_t width = 0, height = 0;  // H's
+                VkPipeline pipeline = VK_NULL_HANDLE;
+                VkPipelineLayout layout = VK_NULL_HANDLE;
+                VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
+            } kinds[2];                          // 32-bit, 16-bit floats
+            VkSampler sampler = VK_NULL_HANDLE;  // linear, clamp to edge, the base level: H's reads, and the build's
+            uint64_t builds = 0, refused = 0;    // the [tiler] line's
+            // NFSMW_BLOOM_HALF_VERIFY=1 (gpu::tiler::HalfVerifyGlsl): each build's taps compared on the GPU.
+            const bool verify = [] { const char* v = std::getenv("NFSMW_BLOOM_HALF_VERIFY"); return v && v[0] == '1'; }();
+            VkPipeline verifyPipeline = VK_NULL_HANDLE;
+            VkPipelineLayout verifyLayout = VK_NULL_HANDLE;
+            VkDescriptorSetLayout verifySetLayout = VK_NULL_HANDLE;
+            VkBuffer verifyBuffer = VK_NULL_HANDLE;
+            VkDeviceMemory verifyMemory = VK_NULL_HANDLE;
+            volatile uint32_t* verifyCounts = nullptr;  // (GPU) taps, differ, round differ, max |difference| bits
+            uint64_t verifyRuns = 0;
+        } s_half;
+
+        void BloomHalfVerify(const VkDescriptorImageInfo& scene, VkImageView half, uint32_t w, uint32_t h)
+        {
+            if (!s_half.verifyPipeline)
+            {
+                VkDescriptorSetLayoutBinding b[3] = {
+                    { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                CreateComputePipeline(gpu::tiler::HalfVerifyGlsl(), b, 3, 8, s_half.verifySetLayout, s_half.verifyLayout, s_half.verifyPipeline);
+                VkBufferCreateInfo bci{ VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+                bci.size = 256;
+                bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+                Check(vkCreateBuffer(s_dev, &bci, nullptr, &s_half.verifyBuffer), "vkCreateBuffer(bloom half verify)");
+                VkMemoryRequirements req;
+                vkGetBufferMemoryRequirements(s_dev, s_half.verifyBuffer, &req);
+                VkMemoryAllocateInfo mai{ VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+                mai.allocationSize = req.size;
+                mai.memoryTypeIndex = FindMemoryType(req.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+                Check(vkAllocateMemory(s_dev, &mai, nullptr, &s_half.verifyMemory), "vkAllocateMemory(bloom half verify)");
+                vkBindBufferMemory(s_dev, s_half.verifyBuffer, s_half.verifyMemory, 0);
+                void* map = nullptr;
+                Check(vkMapMemory(s_dev, s_half.verifyMemory, 0, VK_WHOLE_SIZE, 0, &map), "vkMapMemory(bloom half verify)");
+                memset(map, 0, 256);
+                s_half.verifyCounts = static_cast<volatile uint32_t*>(map);
+                fprintf(stderr, "[tiler] NFSMW_BLOOM_HALF_VERIFY: each half-size image's taps compared with fill's reads on the GPU\n");
+            }
+            VkDescriptorImageInfo hi{ s_half.sampler, half, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorBufferInfo bi{ s_half.verifyBuffer, 0, 16 };
+            VkWriteDescriptorSet wv[3] = {
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &scene, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &hi, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &bi, nullptr },
+            };
+            const uint32_t size[2] = { std::max(w / 4, 1u), std::max(h / 4, 1u) };  // the first pass's (320x180 at 1x)
+            StepBegin(gpu::markers::Kind::Compute, "NFSMW_BLOOM_HALF_VERIFY: %ux%u pixels' taps read both ways", size[0], size[1]);
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_half.verifyPipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_half.verifyLayout, 0, 3, wv);
+            vkCmdPushConstants(s_cmd, s_half.verifyLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+            vkCmdDispatch(s_cmd, (size[0] + 7) / 8, (size[1] + 7) / 8, 1);
+            s_half.verifyRuns++;
+        }
+
+        // Whether slot `n`'s fetch constant reads the scene as HalfApplies
+        // needs: the address modes GetSampler makes clamp to edge, linear
+        // filters, no mips loaded or none used, an even size.
+        bool BloomHalfSlot(uint32_t n)
+        {
+            xenos::xe_gpu_texture_fetch_t f;
+            memcpy(&f, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6], sizeof(f));
+            auto toEdge = [](xenos::ClampMode m) {
+                return m != xenos::ClampMode::kRepeat && m != xenos::ClampMode::kMirroredRepeat && m != xenos::ClampMode::kClampToBorder &&
+                       m != xenos::ClampMode::kMirrorClampToBorder;
+            };
+            const bool baseOnly = f.mip_address == 0 || f.mip_max_level == 0 || f.mip_filter == xenos::TextureFilter::kBaseMap;
+            return f.dimension == xenos::DataDimension::k2DOrStacked && !f.stacked &&
+                   gpu::tiler::HalfApplies(toEdge(f.clamp_x), toEdge(f.clamp_y), f.mag_filter != xenos::TextureFilter::kPoint,
+                       f.min_filter != xenos::TextureFilter::kPoint, baseOnly, f.size_2d.width + 1, f.size_2d.height + 1);
+        }
+
+        // NFSMW_BLOOM_HALF on for this frame, and every slot of `mask` fit.
+        bool BloomHalfFor(uint32_t mask)
+        {
+            const uint32_t level = gpu::tiler::LevelAt(s_bloomHalf, s_tilerFrame);
+            if (!level || s_uaVerify || s_textureVerify || !s_textureCache->on)
+                return false;
+            // H is read with linear filtering, which not every chip has for
+            // 32-bit floats (PowerVR has none: GitHub #154). Without it fill's
+            // four reads stay, as on every other platform.
+            if (!LinearlyFiltered(gpu::tiler::HalfFloat16(level) ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT))
+            {
+                static bool logged = false;
+                if (!logged)
+                    fprintf(stderr, "[tiler] NFSMW_BLOOM_HALF: off, this GPU doesn't filter 32-bit floats linearly\n");
+                logged = true;
+                return false;
+            }
+            for (uint32_t n = 0; n < gpu::bloom::kSlotBits; n++)
+                if (((mask >> n) & 1) && !BloomHalfSlot(n))
+                {
+                    s_half.refused++;
+                    return false;
+                }
+            return true;
+        }
+
+        // H made from `ii`'s view (the scene, as the draw would read it) and
+        // bound in its place. Between passes: no pass of this draw is open
+        // yet, and nothing of it is in the ring.
+        void BloomHalfBind(VkDescriptorImageInfo& ii, uint32_t slot)
+        {
+            // The scene's size: its cached texture's image, else the fetch
+            // constant's (the same at 1x).
+            const TextureCacheEntry& e = s_textureCache->slots[uint32_t(TexDim::k2D)][slot & 31];
+            uint32_t w, h;
+            if (e.texture && e.view == ii.imageView)
+            {
+                w = e.texture->width;
+                h = e.texture->height;
+            }
+            else
+            {
+                const uint32_t d2 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6 + 2];
+                w = (d2 & 0x1FFF) + 1;
+                h = ((d2 >> 13) & 0x1FFF) + 1;
+            }
+            const uint32_t hw = gpu::tiler::HalfSize(w), hh = gpu::tiler::HalfSize(h);
+            const bool float16 = gpu::tiler::HalfFloat16(gpu::tiler::LevelAt(s_bloomHalf, s_tilerFrame));
+            BloomHalfState::Kind& k = s_half.kinds[float16 ? 1 : 0];
+            if (!s_half.sampler)
+            {
+                VkSamplerCreateInfo sci{ VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO };
+                sci.magFilter = sci.minFilter = VK_FILTER_LINEAR;
+                sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                sci.minLod = sci.maxLod = 0.0f;
+                Check(vkCreateSampler(s_dev, &sci, nullptr, &s_half.sampler), "vkCreateSampler(bloom half)");
+            }
+            if (!k.pipeline)
+            {
+                VkDescriptorSetLayoutBinding b[2] = {
+                    { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                };
+                const std::string glsl = gpu::tiler::HalfBuildGlsl(float16);
+                CreateComputePipeline(glsl.c_str(), b, 2, 2 * sizeof(int32_t), k.setLayout, k.layout, k.pipeline);
+                fprintf(stderr, "[tiler] NFSMW_BLOOM_HALF: the bloom's first pass reads the scene's 2x2 means (a %ux%u %s image)%s\n", hw, hh,
+                    float16 ? "RGBA16F" : "RGBA32F", s_bloomHalf.alt ? " in odd 120-frame windows (alt)" : "");
+            }
+            if (k.width != hw || k.height != hh)
+            {
+                // (Kept, never freed while the game runs: one image, ~3.7 MB at 1x, 1.9 in 16-bit floats.)
+                EndPass();
+                Begin();
+                k.image = CreateImage(VK_IMAGE_TYPE_2D, float16 ? VK_FORMAT_R16G16B16A16_SFLOAT : VK_FORMAT_R32G32B32A32_SFLOAT, { hw, hh, 1 }, 1,
+                    VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+                ToGeneral(k.image.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                k.width = hw;
+                k.height = hh;
+            }
+            EndPass();
+            Begin();
+            StepBegin(gpu::markers::Kind::Compute, "NFSMW_BLOOM_HALF: the scene's 2x2 means (%ux%u from %ux%u)", hw, hh, w, h);
+            // After what wrote the scene (a resolve, an upload) and the last
+            // reads of H (the previous draw's).
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+            VkDescriptorImageInfo in{ s_half.sampler, ii.imageView, VK_IMAGE_LAYOUT_GENERAL };
+            VkDescriptorImageInfo out{ VK_NULL_HANDLE, k.image.view, VK_IMAGE_LAYOUT_GENERAL };
+            VkWriteDescriptorSet w2[2] = {
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &in, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &out, nullptr, nullptr },
+            };
+            const int32_t size[2] = { int32_t(hw), int32_t(hh) };
+            s_stateEpoch++;  // (compute shares the push constants)
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k.pipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k.layout, 0, 2, w2);
+            vkCmdPushConstants(s_cmd, k.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+            vkCmdDispatch(s_cmd, (hw + 7) / 8, (hh + 7) / 8, 1);
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                0, 1, &mb, 0, nullptr, 0, nullptr);
+            if (s_half.verify)
+                BloomHalfVerify(ii, k.image.view, w, h);
+            StepDone();
+            ii.imageView = k.image.view;
+            ii.sampler = s_half.sampler;
+            s_half.builds++;
+        }
+    }
+#endif
+
+#ifdef __ANDROID__
+    namespace
+    {
+        // NFSMW_CP_CONST_REUSE (gpu/cp_tune.h): the bytes a constants upload
+        // writes, built in cached memory the way Draw's upload writes them
+        // into the ring (each stage's slots, packed by its shader's layout or
+        // the whole file; the fetch, bool and loop constants; four zero
+        // vec4s), and the image of the last upload, to compare with.
+        struct ConstImage
+        {
+            alignas(64) uint8_t bytes[kConstantsSize];
+            uint32_t vsBytes = 0, psBytes = 0;  // each stage's written length
+        };
+        ConstImage s_constImage[2];
+        uint32_t s_constCur = 0;         // the image of the upload at s_lastConstantsOffset
+        bool s_constImageValid = false;  // ...while true (an upload the other way clears it)
+
+        void BuildConstImage(ConstImage& im, const Shader* packedVs, const Shader* packedPs)
+        {
+            auto stage = [&](const Shader* packed, uint32_t base) -> uint32_t {
+                const uint32_t* src = &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + base * 4];
+                if (!packed)
+                {
+                    memcpy(im.bytes + base * 16, src, 256 * 16);
+                    return 256 * 16;
+                }
+                uint32_t slot = 0;
+                for (uint32_t q = 0; q < 4; q++)
+                    for (uint64_t bits = packed->info.constUsed[q]; bits; bits &= bits - 1, slot++)
+                        memcpy(im.bytes + (base + slot) * 16, src + (q * 64 + uint32_t(__builtin_ctzll(bits))) * 4, 16);
+                return slot * 16;
+            };
+            im.vsBytes = stage(packedVs, 0);
+            im.psBytes = stage(packedPs, 256);
+            memcpy(im.bytes + 512 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], 48 * 16);
+            memcpy(im.bytes + 560 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], 2 * 16);
+            memcpy(im.bytes + 562 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00], 8 * 16);
+            memset(im.bytes + 570 * 16, 0, 4 * 16);
+        }
+
+        bool SameConstImage(const ConstImage& a, const ConstImage& b)
+        {
+            return a.vsBytes == b.vsBytes && a.psBytes == b.psBytes && memcmp(a.bytes, b.bytes, a.vsBytes) == 0 &&
+                memcmp(a.bytes + 256 * 16, b.bytes + 256 * 16, a.psBytes) == 0 && memcmp(a.bytes + 512 * 16, b.bytes + 512 * 16, 62 * 16) == 0;
+        }
+
+        void CopyConstImage(uint8_t* c, const ConstImage& im)
+        {
+            memcpy(c, im.bytes, im.vsBytes);
+            memcpy(c + 256 * 16, im.bytes + 256 * 16, im.psBytes);
+            memcpy(c + 512 * 16, im.bytes + 512 * 16, 62 * 16);
+        }
+    }
+#endif
+    // ------------------------------------------------------------------
+    // NFSMW_MV_JFA: JFA velocity dilation of the picture's object velocities, for the per-object
+    // blur (kPipelineVariantJfaBlur; NFSMW_MV_JFA=0 disables all of it). A pixel p is covered by a
+    // seed s (an object target texel with a velocity of at least half a pixel) whose velocity V
+    // (the picture's uv delta, previous - current) when p = s + t * V for t in [0, reach] (the
+    // trail the object left behind it: reach picture intervals, capped at maxTrail picture pixels)
+    // and p is no further than perp * reach * |V| from that trail line. One jump-flood pass per
+    // power-of-two step (8-neighbour kernel) propagates the best covering seed; the finalize pass
+    // writes the dilated map the blur reads (binding 30). Grid: 1280x720 / kJfaGridDiv.
+    namespace
+    {
+        constexpr uint32_t kJfaGridDiv = 2;    // the dilation grid: 640x360
+        constexpr float kJfaReach = 1.0f;      // trail length in picture intervals (x |V|)
+        constexpr float kJfaPerp = 0.3f;       // sideways cone half-width (x reach x |V|)
+        constexpr float kJfaMaxTrail = 40.0f;  // the blur's pre-shutter cap (picture pixels); caps the trail length
+        struct VelocityDilationPush
+        {
+            int32_t mode;  // 0: init (each texel's own seed), 1: flood pass, 2: finalize
+            int32_t step;  // flood pass jump in grid texels
+            int32_t gridW, gridH;
+            float reach;     // the trail length in picture intervals (t in [0, reach])
+            float perp;      // perpendicular tolerance from the trail line: reach * |V| * perp picture pixels
+            float maxTrail;  // the blur's pre-shutter cap (picture pixels); caps the trail length
+            float pad;
+        };
+        static_assert(sizeof(VelocityDilationPush) == 32);
+
+        // Flood passes for a grid of width w: the smallest N with 2^N - 1 jump texels covering
+        // maxTrail at this grid's density (5 on the 640x360 grid).
+        uint32_t DilationPassCount(uint32_t w)
+        {
+            const uint32_t trailTexels = uint32_t(std::ceil(kJfaMaxTrail * float(w) / 1280.0f));
+            uint32_t passes = 0;
+            do
+                ++passes;
+            while (passes < 12 && ((1u << passes) - 1u) < trailTexels);
+            return passes;
+        }
+    }
+
+    // The compute shader: mode 0 (init), 1 (flood pass), 2 (finalize). Grid texel t is the guest
+    // picture position (t + 0.5) * 1280x720 / grid; velocities are the target's uv deltas, taken
+    // in picture pixels. The ping-pong RGBA16F buffers hold each texel's chosen seed: (seed texel
+    // x, seed texel y, velocity x, velocity y).
+    const char* kVelocityDilationGlsl = R"(#version 460
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(set = 0, binding = 0) uniform sampler2D sbVelocityTex;
+layout(set = 0, binding = 1) uniform sampler2D sbDepthTex;
+layout(set = 0, binding = 2) uniform sampler2D sbPrevTex;
+layout(rgba16f, set = 0, binding = 3) writeonly uniform image2D sbNextTex;
+layout(rg16f, set = 0, binding = 4) writeonly uniform image2D sbOutTex;
+layout(push_constant) uniform P
+{
+    int mode;
+    int step;
+    int gridW;
+    int gridH;
+    float reach;
+    float perp;
+    float maxTrail;
+    float pad;
+} p;
+
+const vec2 kPictureSize = vec2(1280.0, 720.0);
+
+vec2 sbGuestPos(ivec2 t)
+{
+    return (vec2(t) + 0.5) * kPictureSize / vec2(p.gridW, p.gridH);
+}
+
+vec2 sbOwnVelocity(ivec2 t)
+{
+    ivec2 size = textureSize(sbVelocityTex, 0);
+    ivec2 tt = clamp(ivec2(sbGuestPos(t) / kPictureSize * vec2(size)), ivec2(0), size - 1);
+    return texelFetch(sbVelocityTex, tt, 0).xy;
+}
+
+vec4 sbOwnSeed(ivec2 t)
+{
+    vec2 v = sbOwnVelocity(t);
+    if (!(v.x < 100.0)) return vec4(-1.0, -1.0, 0.0, 0.0);
+    vec2 vp = v * kPictureSize;
+    if (!(length(vp) >= 0.5)) return vec4(-1.0, -1.0, 0.0, 0.0);
+    return vec4(vec2(t), vp);
+}
+
+float sbSeedScore(vec4 seed, vec2 pGuest)
+{
+    if (seed.x < 0.0) return 1e9;
+    vec2 v = seed.zw;
+    float v2 = dot(v, v);
+    if (!(v2 > 0.0)) return 1e9;
+    // Trail length capped at maxTrail picture pixels; squared tests throughout (no sqrt per candidate).
+    float maxTrail2 = p.maxTrail * p.maxTrail;
+    if (v2 > maxTrail2)
+    {
+        v *= p.maxTrail * inversesqrt(v2);
+        v2 = maxTrail2;
+    }
+    vec2 d = (vec2(seed.xy) + 0.5) * kPictureSize / vec2(p.gridW, p.gridH) - pGuest;
+    float t = -dot(v, d) / v2;
+    if (t < 0.0 || t > p.reach) return 1e9;
+    float cr = d.x * v.y - d.y * v.x;
+    float pt = p.perp * p.reach;
+    if (cr * cr > pt * pt * v2 * v2) return 1e9;
+    return abs(t - 0.5 * p.reach);
+}
+
+void main()
+{
+    ivec2 t = ivec2(gl_GlobalInvocationID.xy);
+    if (t.x >= p.gridW || t.y >= p.gridH) return;
+    if (p.mode == 0)
+    {
+        imageStore(sbNextTex, t, sbOwnSeed(t));
+        return;
+    }
+    vec2 pGuest = sbGuestPos(t);
+    vec4 best = texelFetch(sbPrevTex, t, 0);
+    float bestScore = sbSeedScore(best, pGuest);
+    if (p.mode == 1)
+    {
+        const ivec2 offsets[8] = ivec2[8](ivec2(1, 0), ivec2(-1, 0), ivec2(0, 1), ivec2(0, -1), ivec2(1, 1), ivec2(1, -1), ivec2(-1, 1), ivec2(-1, -1));
+        for (int i = 0; i < 8; i++)
+        {
+            ivec2 q = t + offsets[i] * p.step;
+            if (q.x < 0 || q.y < 0 || q.x >= p.gridW || q.y >= p.gridH) continue;
+            vec4 c = texelFetch(sbPrevTex, q, 0);
+            if (c.x < 0.0) continue;
+            float score = sbSeedScore(c, pGuest);
+            if (score < bestScore)
+            {
+                bestScore = score;
+                best = c;
+            }
+        }
+        imageStore(sbNextTex, t, best);
+        return;
+    }
+    vec2 outV = sbOwnVelocity(t);
+    if (!(outV.x < 100.0))
+    {
+        outV = vec2(1000.0, 0.0);
+        if (best.x >= 0.0)
+        {
+            vec2 depthSize = vec2(textureSize(sbDepthTex, 0));
+            vec2 uv = (vec2(t) + 0.5) / vec2(p.gridW, p.gridH);
+            vec2 suv = (vec2(best.xy) + 0.5) / vec2(p.gridW, p.gridH);
+            float dp = texelFetch(sbDepthTex, clamp(ivec2(uv * depthSize), ivec2(0), ivec2(depthSize) - 1), 0).x;
+            float ds = texelFetch(sbDepthTex, clamp(ivec2(suv * depthSize), ivec2(0), ivec2(depthSize) - 1), 0).x;
+            dp = dp > 0.0 ? dp : 0.995;
+            ds = ds > 0.0 ? ds : 0.995;
+            if (ds <= dp + 0.001) outV = best.zw / kPictureSize;
+        }
+    }
+    imageStore(sbOutTex, t, vec4(outV, 0.0, 0.0));
+}
+)";
+
+
+    // The dilation's images and compute pipeline, made at its first combine draw (the caller has
+    // ended the pass and called Begin: ToGeneral records a barrier).
+    void EnsureVelocityDilation()
+    {
+        if (s_dilation.output.view)
+            return;
+        const uint32_t w = 1280u / kJfaGridDiv, h = 720u / kJfaGridDiv;
+        s_dilation.width = w;
+        s_dilation.height = h;
+        const VkImageUsageFlags usage = VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        for (Image& img : s_dilation.buffer)
+            img = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16B16A16_SFLOAT, { w, h, 1 }, 1, usage, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+        s_dilation.output = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R16G16_SFLOAT, { w, h, 1 }, 1, usage, VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+        const VkDescriptorSetLayoutBinding b[5] = {
+            { 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 3, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+            { 4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+        };
+        CreateComputePipeline(kVelocityDilationGlsl, b, 5, sizeof(VelocityDilationPush), s_dilation.setLayout, s_dilation.layout, s_dilation.pipeline);
+        StepBegin(gpu::markers::Kind::Clear, "velocity dilation images made (%ux%u)", w, h);
+        ToGeneral(s_dilation.buffer[0].image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+        ToGeneral(s_dilation.buffer[1].image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+        ToGeneral(s_dilation.output.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+        FullBarrier();
+    }
+
+    // The JFA passes for the picture whose combine draw is about to be recorded: init writes each
+    // texel's own seed to buffer A, one flood pass per power-of-two step propagates the best
+    // covering seed, the finalize pass resolves the seeds (depth-tested) into `s_dilation.output`.
+    // Runs once per velocity picture (s_velocityClearedPicture: the paused snapshot while a pause
+    // holds, so a held picture is dilated once).
+    void RecordVelocityDilation(const VkDescriptorImageInfo& depth)  // the blur's own depth texture, its layout with it
+    {
+        if (!s_velocityTarget || !depth.imageView)
+            return;
+        const uint64_t picture = s_velocityClearedPicture;
+        if (s_dilation.picture == picture)
+            return;
+        if (!s_blurPause[0].CanSampleImage(gpu::FrameCount(), picture))
+            return;
+        EndPass();
+        Begin();
+        EnsureVelocityDilation();
+        if (!s_dilation.pipeline || !s_dilation.output.view)
+            return;
+        FullBarrier();
+        const uint32_t w = s_dilation.width, h = s_dilation.height;
+        s_dilation.picture = picture;
+        s_dilation.passes = DilationPassCount(w);
+        VkDescriptorImageInfo velInfo{ s_sampler, s_velocityTarget->image.view, RestLayout(false) };
+        VkDescriptorImageInfo depthInfo{ s_sampler, depth.imageView, depth.imageLayout };
+        auto sampled = [&](const Image& img) { return VkDescriptorImageInfo{ s_sampler, img.view, VK_IMAGE_LAYOUT_GENERAL }; };
+        auto storage = [&](const Image& img) { return VkDescriptorImageInfo{ VK_NULL_HANDLE, img.view, VK_IMAGE_LAYOUT_GENERAL }; };
+        auto dispatch = [&](const VelocityDilationPush& push, const Image& prev, const Image& next, const Image& out) {
+            VkDescriptorImageInfo prevInfo = sampled(prev), nextInfo = storage(next), outInfo = storage(out);
+            VkWriteDescriptorSet writes[5] = {
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &velInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &depthInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 2, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &prevInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 3, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &nextInfo, nullptr, nullptr },
+                { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 4, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &outInfo, nullptr, nullptr },
+            };
+            vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_dilation.pipeline);
+            s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_dilation.layout, 0, 5, writes);
+            vkCmdPushConstants(s_cmd, s_dilation.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
+            vkCmdDispatch(s_cmd, (w + 7) / 8, (h + 7) / 8, 1);
+        };
+        auto barrier = [] {
+            VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, VK_ACCESS_SHADER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+            vkCmdPipelineBarrier(s_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        };
+        VelocityDilationPush push{};
+        push.gridW = int32_t(w);
+        push.gridH = int32_t(h);
+        push.reach = kJfaReach;
+        push.perp = kJfaPerp;
+        push.maxTrail = kJfaMaxTrail;
+        StepBegin(gpu::markers::Kind::Compute, "JFA velocity dilation: picture %llu (%ux%u, %u passes)", (unsigned long long)picture, w, h,
+            s_dilation.passes);
+        push.mode = 0;
+        push.step = 0;
+        dispatch(push, s_dilation.buffer[1], s_dilation.buffer[0], s_dilation.output);
+        barrier();
+        uint32_t src = 0, dst = 1;
+        for (uint32_t i = 0; i < s_dilation.passes; i++)
+        {
+            push.mode = 1;
+            push.step = int32_t(1u << (s_dilation.passes - 1 - i));
+            dispatch(push, s_dilation.buffer[src], s_dilation.buffer[dst], s_dilation.output);
+            barrier();
+            const uint32_t t = src;
+            src = dst;
+            dst = t;
+        }
+        push.mode = 2;
+        push.step = 0;
+        dispatch(push, s_dilation.buffer[src], s_dilation.buffer[dst], s_dilation.output);
+        FullBarrier();
+    }
+
+        // The velocity target attach and a draw's vehicle/skeletal classification: the cold block of
+        // Draw when motion vectors are generated (per-object blur). Out of line (noinline) so the
+        // common non-velocity Draw path stays small in the instruction cache.
+        struct VelocityDrawResult
+        {
+            bool sceneSurfaces;
+            int vehicleIndex;
+            bool velocityMarker;
+            bool skeletalDraw;
+            bool haveVehicleReprojection;
+            motionvectors::Matrix vehicleReprojection;        // valid only when haveVehicleReprojection
+            skeletal_vectors::Constants skeletalPrevious;     // valid only when skeletalDraw
+        };
+        __attribute__((noinline)) void AttachSceneVelocity(VelocityDrawResult& out, RenderTarget* color[4], RenderTarget* depth,
+            const reg::RB_DEPTHCONTROL& depthControl, const reg::VGT_DRAW_INITIATOR& initiator, uint32_t dmaBase, uint32_t count,
+            uint32_t adoptedColor, uint32_t& writeMask, bool motionBlurPerObject)
+        {
+            int vehicleIndex = -1;
+            bool velocityMarker = false;  // a draw that is not a vehicle's covers its pixels with "not written"
+            bool skeletalDraw = false;
+            bool haveVehicleReprojection = false;
+            motionvectors::Matrix vehicleReprojection;
+            skeletal_vectors::Constants skeletalPrevious;
+            // The scene's depth surface is at EDRAM tile 1024 in most pictures; at 30 fps the game also draws it at 1312 and 1328
+            // (the same 1280-wide colour surface at tile 0), and, with 2x multisampling (low speeds at 30 fps), in two 640-wide tiles
+            // from tile 1312, which the renderer draws side by side.
+            const bool sceneSurface = depth &&
+                (((depth->base == 1024 || depth->base == 1312 || depth->base == 1328) && depth->pitch == 1280) ||
+                    (depth->base == 1312 && depth->pitch == 640 && Reg<reg::RB_SURFACE_INFO>().msaa_samples != xenos::MsaaSamples::k1X)) &&
+                (!color[0] || (!color[0]->depth && color[0]->base == 0 && color[0]->pitch == depth->pitch));
+            const bool sceneSurfaces = VelocityWanted() && sceneSurface;
+            const bool velocityFrozen = motionBlurPerObject && sceneSurfaces && HoldSceneVelocity();
+            if (VelocityWanted() && sceneSurfaces && (writeMask >> 12) == 0 &&
+                (!color[3] || color[3] == s_velocityTarget.get() || color[3] == s_heldVelocityTarget.get()))
+            {
+                // A held (paused) picture's writes go to another image so the held one stays as the blur reads it,
+                // while the draws keep the velocity variant and pipelines of the running game.
+                color[3] = velocityFrozen ? HeldSceneVelocityTarget(depth->wide) : SceneVelocityTarget(depth->wide);
+                const bool opaqueDraw = depthControl.z_write_enable && (s_regs[XE_GPU_REG_RB_BLENDCONTROL0] & 0x1FFF1FFF) == 0x00010001;
+                // A smackable draw (a barrel, fence section, lightpost) is the one inside the ownership
+                // scope game/hfr.cpp's sorted-playback hook brackets around its draw packets.
+                const bool smackable = initiator.source_select == xenos::SourceSelect::kDMA &&
+                    initiator.index_size == xenos::IndexFormat::kInt16 &&
+                    motionvectors::SmackableScopeMatches(gpu::FrameCount(), dmaBase & 0x1FFFFFFF, count);
+                if ((writeMask & 0xF) && color[0] && !(adoptedColor & 1) && (s_vs->info.constUsed[0] & 0xF) == 0xF)
+                {
+                    motionvectors::g_drawBufferCount = 0;
+                    motionvectors::g_drawBuffers[motionvectors::g_drawBufferCount++] = uint32_t(dmaBase & 0x1FFFFFFC);
+                    for (uint32_t word = 0; word < 3; word++)
+                        for (uint32_t bits = s_vs->info.vertexFetchConstants[word]; bits; bits &= bits - 1)
+                        {
+                            const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + (word * 32 + uint32_t(__builtin_ctz(bits))) * 2];
+                            if (motionvectors::g_drawBufferCount < 10)
+                                motionvectors::g_drawBuffers[motionvectors::g_drawBufferCount++] = vf[0] & 0x1FFFFFFC;
+                        }
+                    motionvectors::Matrix reprojection;
+                    const uint64_t frame = gpu::FrameCount();
+                    // The vertex shaders of a car's parts (the first 8 digits of their hash), and of what is drawn with
+                    // them: the wheel shaders (580d1cb7, 4ad5b44a, abfb2daf) also draw smackables, trees and props, so
+                    // their draws are a car's only when the car's part-table buffers own them (g_strictOwnership: no
+                    // box or origin fallback), and a smackable's own scope is matched before the vehicle test anyway.
+                    // A draw whose buffers are in a listed car's part models is a car's whatever its shader; any other
+                    // draw of another shader is not followed.
+                    constexpr uint32_t kVehicleShaders[] = { 0xf3cb08fa, 0x31a7fc62, 0x50eb5376, 0x580d1cb7, 0x4ad5b44a, 0xabfb2daf, 0x9fd9f10d,
+                        // The police helicopter's own parts (HeliRenderConn, drawn from per-picture vertex data so
+                        // no car's model block holds them): seen only at its origin, which the ownership accepts.
+                        0x42832b91, 0xb32bfe28 };
+                    const uint32_t vertexShaderId = uint32_t(s_vs->hash >> 32);
+                    const bool listedShader = std::find(std::begin(kVehicleShaders), std::end(kVehicleShaders), vertexShaderId) != std::end(kVehicleShaders);
+                    const size_t viewIndex = SplitFrame() && RegF(XE_GPU_REG_PA_CL_VPORT_YOFFSET) > 360.0f ? 1 : 0;
+                    const auto& pictures = motionvectors::LookupPictures(frame, viewIndex);
+                    if (skeletal_motion::Enabled() && !SplitFrame() && opaqueDraw &&
+                        (initiator.prim_type == xenos::PrimitiveType::kTriangleList ||
+                            initiator.prim_type == xenos::PrimitiveType::kTriangleStrip) &&
+                        s_vs->hash == skeletal_shader::kCharacterShader)
+                    {
+                        const uint32_t* fetch = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 95 * 2];
+                        motionvectors::BlurMotion camera;
+                        const bool cut = !motionvectors::LookupBlurMotion(frame, camera) || camera.cut;
+                        const skeletal_vectors::ViewState view{
+                            s_regs[XE_GPU_REG_PA_CL_VTE_CNTL], s_regs[XE_GPU_REG_PA_CL_VPORT_XSCALE],
+                            s_regs[XE_GPU_REG_PA_CL_VPORT_XOFFSET], s_regs[XE_GPU_REG_PA_CL_VPORT_YSCALE],
+                            s_regs[XE_GPU_REG_PA_CL_VPORT_YOFFSET], s_regs[XE_GPU_REG_PA_SC_WINDOW_OFFSET],
+                            s_regs[XE_GPU_REG_PA_SU_SC_MODE_CNTL], s_regs[XE_GPU_REG_PA_SU_VTX_CNTL],
+                            s_regs[XE_GPU_REG_RB_SURFACE_INFO] };
+                        const auto result = skeletal_vectors::g_history.DrawPrevious(gpu::FrameCount(),
+                            fetch[0] & 0x1ffffffcu, ((fetch[1] >> 2) & 0xffffffu) * 4,
+                            &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X], view, cut, skeletalPrevious);
+                        skeletalDraw = result == skeletal_vectors::MatchResult::Matched;
+                    }
+                    const bool strictShader = vertexShaderId == 0x580d1cb7 || vertexShaderId == 0x4ad5b44a || vertexShaderId == 0xabfb2daf;
+                    // A draw of a listed vertex shader is a vehicle part whatever its buffers; only a draw of
+                    // another shader is asked of the cars' part tables.
+                    const bool ownsCar = !listedShader && motionvectors::AnyCarOwnsDraw(frame, pictures);
+                    // A strict (wheel/prop) shader draw is a car's part only through a car's part-table buffers: the
+                    // origin and wheel-hub fallbacks are off for these (g_strictOwnership), so when no car
+                    // of the picture or its neighbours owns one of the draw's buffers NoteDraw can only decline
+                    // it. Skip that call.
+                    const bool vehiclePart = listedShader
+                        ? (!strictShader || motionvectors::AnyCarOwnsDrawNear(frame, pictures))
+                        : ownsCar;
+                    motionvectors::g_strictOwnership = strictShader;
+                    const uint64_t meshKey = (s_vs->hash * 0x9E3779B97F4A7C15ull) ^ (s_ps->hash << 1) ^ (uint64_t(count) << 32);
+                    motionvectors::DrawMotion motion = motionvectors::DrawMotion::Static;
+                    // The draw's clip matrix (its constants c0-c3), gathered only when a test below needs it:
+                    // most draws are neither the arrow, nor a smackable, nor a vehicle part.
+                    motionvectors::Matrix drawClip;
+                    bool haveClip = false;
+                    auto clip = [&]() -> const motionvectors::Matrix& {
+                        if (!haveClip)
+                        {
+                            for (uint32_t r = 0; r < 4; r++)
+                                for (uint32_t k = 0; k < 4; k++)
+                                    memcpy(&drawClip[k * 4 + r], &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X + r * 4 + k], 4);
+                            haveClip = true;
+                        }
+                        return drawClip;
+                    };
+                    // The GPS direction arrow (Gps::Render's own model, hooked in game/hfr.cpp) is drawn with one
+                    // of the car wheel/prop shaders (580d1cb7), so it is recognised by its clip matrix (the arrow
+                    // matrix the hooks recorded for this picture times the view-projection) before the vehicle
+                    // test: its own turn and pulse, not the camera's. Its record exists only for pictures the
+                    // game drew it in: only then is the clip matrix gathered for the test.
+                    const motionvectors::ArrowPictureInfo* arrow = motionvectors::ArrowRecord(frame, pictures);
+                    if (arrow && motionvectors::ArrowMotion(*arrow, clip(), reprojection))
+                        motion = motionvectors::DrawMotion::Moving;
+                    else if (smackable)
+                        motion = motionvectors::NoteSmackableDraw(frame, s_vs->hash, dmaBase & 0x1FFFFFFF, count, clip(), reprojection, pictures);
+                    else if (vehiclePart && !skeletalDraw)
+                        motion = motionvectors::NoteDraw(frame, meshKey, clip(), reprojection, pictures);
+                    if (skeletalDraw)
+                    {
+                        vehicleIndex = 0;
+                        writeMask |= 0xFu << 12;
+                    }
+                    // Glass still blends its colour, but must keep the opaque surface's velocity behind it.
+                    else if (opaqueDraw && motion == motionvectors::DrawMotion::Moving)
+                    {
+                        vehicleReprojection = reprojection;
+                        haveVehicleReprojection = true;
+                        vehicleIndex = 0;
+                        writeMask |= 0xFu << 12;
+                    }
+                    else if (opaqueDraw)
+                    {
+                        // A static draw (or one with no earlier draw) in front of a vehicle's pixels: it writes the
+                        // "not written" value, as the target is cleared to, instead of leaving the vehicle's vector
+                        // showing through it. (A blended draw, including a car's decals or glass, writes nothing.)
+                        vehicleIndex = 0;
+                        velocityMarker = true;
+                        writeMask |= 0xFu << 12;
+                    }
+                }
+            }
+            out.sceneSurfaces = sceneSurfaces;
+            out.vehicleIndex = vehicleIndex;
+            out.velocityMarker = velocityMarker;
+            out.skeletalDraw = skeletalDraw;
+            out.haveVehicleReprojection = haveVehicleReprojection;
+            if (haveVehicleReprojection)
+                out.vehicleReprojection = vehicleReprojection;
+            if (skeletalDraw)
+                out.skeletalPrevious = skeletalPrevious;
+        }
+
+        // Per-draw velocity data appended to the uploaded constants: the blur constants, the
+        // vehicle's info block and skeletalPrevious's constants. Out of line (noinline) as the
+        // cold part of the constant upload (only velocity/vehicle/character draws).
+        __attribute__((noinline)) void WriteVelocityDrawData(uint8_t* c, bool velocityDraw, bool constLayoutPs, bool vehicleInfo,
+            bool velocityMarker, bool skeletalDraw, bool haveVehicleReprojection, const motionvectors::Matrix& vehicleReprojection,
+            const skeletal_vectors::Constants& skeletalPrevious)
+        {
+            if (velocityDraw && constLayoutPs)
+            {
+                // The per-object blur's constants: slots the shader's packed constants leave free.
+                float velocity[motionvectors::kSlots * 4 * motionvectors::kViewCount]{};
+                const bool split = SplitFrame();
+                for (size_t i = 0; i < (split ? 2u : 1u); ++i)
+                {
+                    motionvectors::BlurMotion motion;
+                    if (s_blurPause[i].Holding())
+                        motion = s_blurPause[i].Snapshot();
+                    else
+                    {
+                        motionvectors::LookupBlurMotion(gpu::FrameCount(), motion, i);
+                        if (!s_motionVectorsRequired)
+                            s_blurPause[i].Capture(motion, s_velocityClearedPicture);
+                    }
+                    motionvectors::VelocityConstants(motion, velocity + i * motionvectors::kSlots * 4);
+                }
+                velocity[17] = split ? 1.0f : 0.0f;
+                memcpy(c + (256 + kVelocityConstants) * 16, velocity, sizeof(velocity));
+            }
+            if (vehicleInfo)
+            {
+                // The velocity variant's block (see kVehicleInfoOffset): the reprojection matrix,
+                // the clip position map (written below, when the viewport is known), the marker
+                // and the y scale. The matrix is only set for a moving vehicle draw; the marker
+                // draw exits on the marker bit and the skeletal shader never reads it.
+                uint8_t* info = c + kVehicleInfoOffset;
+                memset(info, 0, kVehicleInfoBytes);
+                if (haveVehicleReprojection)
+                    memcpy(info, vehicleReprojection.data(), sizeof(motionvectors::Matrix));
+                if (velocityMarker)
+                {
+                    const uint32_t one = 1;
+                    memcpy(info + 5 * 16, &one, sizeof(one));
+                }
+                const float yScale = SplitFrame() ? -0.25f : -0.5f;
+                memcpy(info + 5 * 16 + sizeof(uint32_t), &yScale, sizeof(yScale));
+            }
+            if (skeletalDraw)
+                memcpy(c + kSkeletalOffset, skeletalPrevious.data(), sizeof(skeletalPrevious));
+        }
+
     void Draw(uint32_t initiatorValue, uint32_t dmaBase, uint32_t dmaSizeValue)
     {
+#if defined(__x86_64__) || defined(_M_X64)
+        // The compiler lays the frame out on page borders for this, so nothing
+        // in it lies across one, nor in the frames of the driver's functions
+        // right below it: see DrawScratch.
+        alignas(4096) char page[16];
+        __asm__ volatile("" : : "r"(page) : "memory");
+#endif
         if (!s_vk)
             return;
+        // One read of the Motion Blur setting for all per-draw blur flags and variant bits below.
+        const int32_t motionBlurSetting = s_motionBlurSetting;
+        const bool motionBlurOff = motionBlurSetting == settings::kMotionBlurOff;
+        const bool motionBlurPerObject = motionBlurSetting == settings::kMotionBlurPerObject;
+        const bool motionBlurOriginal = motionBlurSetting == settings::kMotionBlurOriginal;
         reg::VGT_DRAW_INITIATOR initiator;
         initiator.value = initiatorValue;
         auto edramMode = Reg<reg::RB_MODECONTROL>().edram_mode;
         if (edramMode == xenos::EdramMode::kCopy)
         {
+#ifdef __ANDROID__
+            // NFSMW_PASS_PROFILE on Android: a resolve is timed as a "pass"
+            // of its own (what ends the pass before it is then the
+            // profile's, not the resolve's).
+            if (s_profiling && s_passQueryNext + 2 <= 512)
+            {
+                EndPass();
+                Begin();
+                const uint32_t q = s_passQueryNext;
+                auto cc = Reg<reg::RB_COPY_CONTROL>();
+                auto si = Reg<reg::RB_SURFACE_INFO>();
+                char desc[160];
+                snprintf(desc, sizeof(desc), "RESOLVE %s pitch %u msaa %u -> %08X (dest pitch %u, info %08X)",
+                    cc.copy_src_select >= 4 ? "depth" : "color", uint32_t(si.surface_pitch), uint32_t(si.msaa_samples),
+                    s_regs[XE_GPU_REG_RB_COPY_DEST_BASE], s_regs[XE_GPU_REG_RB_COPY_DEST_PITCH] & 0x3FFF,
+                    s_regs[XE_GPU_REG_RB_COPY_DEST_INFO]);
+                vkCmdResetQueryPool(s_cmd, s_passQueries, q, 2);
+                vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, s_passQueries, q);
+                GapCounters now{ s_stats.resolves, s_stats.uploads, s_stats.submits, writewatch::GetGuardStats().uploadBytes };
+                s_passInfos.push_back({ desc + ProfileSubmitWhy(), 0, s_slot, q, uint32_t(now.resolves - s_gapLast.resolves),
+                    uint32_t(now.uploads - s_gapLast.uploads), uint32_t(now.submits - s_gapLast.submits), (now.shadowBytes - s_gapLast.shadowBytes) / 1024 });
+                s_gapLast = now;
+                s_passQueryNext += 2;
+                Resolve();
+                EndPass();
+                Begin();
+                vkCmdWriteTimestamp(s_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, s_passQueries, q + 1);
+                return;
+            }
+#endif
             Resolve();
             return;
         }
@@ -8576,6 +15035,16 @@ void main()
         {
             auto di = Reg<reg::RB_DEPTH_INFO>();
             depth = GetTarget(di.depth_base, uint32_t(di.depth_format), true, pitch);
+            if (s_shadowVerify && depth && depth->pitch == 1600)
+            {
+                s_shadowTargetDraws++;
+                if (depthControl.stencil_enable)
+                {
+                    s_shadowTargetStencilDraws++;
+                    LogOnce((0x5Cull << 56) | 0x1600, "NFSMW_SHADOW_VERIFY: a draw into the 1600-pitch depth target (b%u) stencil-tests (depth control %08X)",
+                        depth->base, depthControl.value);
+                }
+            }
         }
         if (!depth && writeMask == 0)
             return;  // nothing visible (memexport-only draws are not supported yet)
@@ -8670,12 +15139,29 @@ void main()
                     adoptedDepth ? (adoptedColor ? "colour and depth" : "depth") : "colour");
             }
         }
+        // The vehicles' velocity: every draw into the scene's targets also attaches the velocity target as
+        // colour 3 (a pass restarts when its attachments change), writing it only for a car's or a prop's own
+        // draws, and "not written" for any other opaque draw, which covers the vectors behind it. The attach
+        // and the draw's motion classification are out of line (AttachSceneVelocity) so the common Draw path
+        // stays small.
+        VelocityDrawResult velocityDrawResult;
+        AttachSceneVelocity(velocityDrawResult, color, depth, depthControl, initiator, dmaBase, count, adoptedColor, writeMask,
+            motionBlurPerObject);
+        const bool sceneSurfaces = velocityDrawResult.sceneSurfaces;
+        int vehicleIndex = velocityDrawResult.vehicleIndex;
+        bool velocityMarker = velocityDrawResult.velocityMarker;
+        bool skeletalDraw = velocityDrawResult.skeletalDraw;
+        const bool haveVehicleReprojection = velocityDrawResult.haveVehicleReprojection;
         // Before the textures are looked up: a draw into scaled targets
         // samples scaled textures (every attachment shares the pitch, so the scale).
+        // (Not the cube's own factor, NFSMW_CUBE_AA=ss: its draws take the
+        // textures, and the pipelines, they took at one sample a pixel.)
         s_drawScaled = false;
         for (RenderTarget* rt : { color[0], color[1], color[2], color[3], depth })
-            if (rt && !rt->scale.IsOne())
+            if (rt && !rt->cube && !rt->scale.IsOne())
                 s_drawScaled = true;
+        // NFSMW_BLOOM=scale (gpu/bloom.h): a draw into the chain's scaled surfaces.
+        s_drawIntoBloomChain = s_drawScaled && color[0] && gpu::bloom::ScaledPitch(s_bloom, color[0]->pitch, false);
 
         // NFSMW_LOG_TILES=1: register state of the first draws under MSAA (predicated tiling).
         static const bool logTiles = std::getenv("NFSMW_LOG_TILES") != nullptr;
@@ -8833,33 +15319,54 @@ void main()
         // 16-bit indices when 0xFFFF means what the pipeline says: restart
         // with the guest's reset index 0xFFFF, or no restart and no 0xFFFF
         // index (Metal can't turn primitive restart off).
+        // An index list that doesn't change is drawn from the copy kept of it
+        // (gpu/still_store.h): the search and the conversion are done then.
         bool indices16 = false;
-        if (directIndices && !src.is32)
+        VkDeviceSize stillIndices = kNotStill;
+        if (directIndices && s_stillIndices && count <= gpu::still::kMaxIndices && (!restart || (!src.is32 && resetIndex == 0xFFFF)))
+            stillIndices = StillIndexList(src, count, restart, indices16);
+        if (directIndices && !src.is32 && stillIndices == kNotStill)
         {
             if (restart)
                 indices16 = resetIndex == 0xFFFF;
             else
             {
                 const uint16_t* p = reinterpret_cast<const uint16_t*>(s_sharedHost + (src.base & 0x1FFFFFFE));
-                indices16 = std::find(p, p + count, uint16_t(0xFFFF)) == p + count;  // byte order doesn't matter
+                indices16 = !gpu::indexscan::HasU16(p, count, 0xFFFF);  // byte order doesn't matter
+#ifdef __ANDROID__
+                if (gpu::cptune::Verify())  // NFSMW_CP_VERIFY: the search one at a time
+                {
+                    gpu::cptune::g_verify.choices++;
+                    if (indices16 == gpu::indexscan::HasU16Ref(p, count, 0xFFFF))
+                        gpu::cptune::g_verify.choicesDiffer++;
+                }
+#endif
             }
         }
         const VkDeviceSize indexBytes = directIndices ? VkDeviceSize(count) * (indices16 ? 2 : 4) : indices.size() * 4;
+        const bool ringIndices = useIndices && stillIndices == kNotStill;  // converted into the ring for this draw
         if (vertexCount == 0)
             return;
 
         // Pipeline state.
-        const TextureLayout& layout = GetTextureLayout(*s_vs, *s_ps);
+        // (The per-object blur pass also samples the vehicles' velocity: binding 31.)
+        const bool combinePs = s_ps->hash == gpu::bloom::kCombinePs;
+        const bool shotBlurDraw = motionBlurPerObject &&
+            s_ps->hash == gpu::bloom::kShotCombinePs && s_ps->info.constPacked;
+        if (motionBlurPerObject &&
+            s_ps->hash == gpu::bloom::kShotCombinePs && !s_ps->info.constPacked)
+            LogOnce(0x74c891970bd63fcaull, "cutscene blur requires packed shader constants");
+        const bool velocityViewDraw = motionBlurPerObject && (combinePs || shotBlurDraw);
+        // NFSMW_MV_JFA: the per-object blur's combine (not the cutscene shot's) also reads the
+        // JFA-dilated object velocities (binding 30). With the JFA blur off nothing changes here:
+        // the same extra binding (31 only), shader variant and pipeline as before the JFA work.
+        const bool jfaBlurDraw = velocityViewDraw && !shotBlurDraw && JfaBlurEnabled();
+        const uint32_t extraPs2D = jfaBlurDraw ? (1u << kVelocityTextureBinding) | (1u << kVelocityDilationBinding)
+            : velocityViewDraw ? 1u << kVelocityTextureBinding : 0u;
+        const TextureLayout* layoutChoice = &GetTextureLayout(*s_vs, *s_ps, extraPs2D);
         PipelineKey key{};
         key.vs = s_vs->hash;
         key.ps = s_ps->hash;
-        const int shadowFiltering = settings::GetInt(settings::Id::ShadowFiltering);
-        if (shadowFiltering == int(settings::ShadowFilteringMode::PcssExperimental))
-        {
-            uint32_t shadowSlot = ShadowTextureSlot(*s_ps);
-            if (shadowSlot < 32 && (s_ps->info.pcssSlotMask & (1u << shadowSlot)))
-                key.pad = (uint32_t(shadowFiltering) << 5) | shadowSlot;
-        }
         key.topology = topology;
         key.restart = restart;
         static const uint32_t blendRegs[4] = { XE_GPU_REG_RB_BLENDCONTROL0, XE_GPU_REG_RB_BLENDCONTROL1,
@@ -8875,6 +15382,8 @@ void main()
             if (bc != 0x00010001 && color[i]->blendable && !(adoptedColor & (1u << i)))
                 key.blend[i] = bc;
         }
+        if (color[3] && (color[3] == s_velocityTarget.get() || color[3] == s_heldVelocityTarget.get()))
+            key.blend[3] = ~0u;  // (no blending into the host-only target)
         key.colorMask = writeMask;  // (none for adopted targets)
         if (depth)
         {
@@ -8892,13 +15401,229 @@ void main()
             gpu::RunsGuestPixelShader(edramMode, s_depthOnlyGuestPs);
         key.raster = cull | (modeCntl.face ? 4u : 0u) | (clipCntl.clip_disable ? 8u : 0u) | (depthBias ? 16u : 0u) |
             (alphaTest ? 32u : 0u);
+        // Settings > Graphics > Sharper UI (gpu/sharp_ui.h): a front-end
+        // draw into a scaled target, with 2D textures and a blend whose
+        // colour premultiplied (or straight) filtering keeps, takes its
+        // pixel shader's sharpTex2D variant. Off, at 1x and below (nothing
+        // is enlarged into the target there), and every other draw: key.pad
+        // 0, the plain pipeline as before.
+        const bool sharpCandidate = s_drawScaled && color[0] && s_ps->info.texture2DMask &&
+            !color[0]->scale.BelowOne() && gpu::RunsGuestPixelShader(edramMode, s_depthOnlyGuestPs);
+        const bool frontEnd = sharpCandidate && IsFrontEndDraw();
+        const gpu::sharp_ui::Mode sharpMode = frontEnd ? gpu::sharp_ui::ModeForBlend(key.blend[0]) : gpu::sharp_ui::Mode::Off;
+        if (sharpMode != gpu::sharp_ui::Mode::Off && SharpUiOn())
+        {
+            key.pad = uint32_t(sharpMode);
+            // UI-C: the draw's coverage into the UI mask (not over only small
+            // textures: the dims' and fades' white fill).
+            if (UiMaskWanted() && s_uiMask.armed)
+            {
+                bool small = true;
+                for (uint32_t n = 0; n < 32; n++)
+                    if ((s_ps->info.texture2DMask >> n) & 1)
+                    {
+                        const uint32_t d2 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 2];
+                        if (((d2 & 0x1FFF) + 1) * (((d2 >> 13) & 0x1FFF) + 1) > 32 * 32)
+                            small = false;
+                    }
+                key.pad |= gpu::sharp_ui::UiMaskKind(key.blend[0], small) << 2;
+            }
+        }
+        // The movie's quad, likewise (Movie Upscaling).
+        // (Straight whatever its blend: its planes are Y, U and V, whose alpha
+        // weights no colour; and the Y plane only, fetch slot 0, 1280x720:
+        // the 640x360 chroma planes carry little of what looks sharp, and
+        // all three cost ~4 ms at 4K on an M1 Pro.)
+        const gpu::sharp_ui::Mode movieMode = sharpCandidate && !frontEnd && IsMovieDraw()
+            ? gpu::sharp_ui::Mode::Luma : gpu::sharp_ui::Mode::Off;
+        if (movieMode != gpu::sharp_ui::Mode::Off && SharpMovieOn())
+            key.pad = uint32_t(movieMode);
+        static const bool logMovieDraws = std::getenv("NFSMW_SHARP_UI_RECTS") != nullptr;
+        if (movieMode != gpu::sharp_ui::Mode::Off && logMovieDraws)
+        {
+            static uint32_t movieLines = 0;
+            static std::unordered_set<uint64_t> seen;
+            if (movieLines < 64 && seen.insert(s_vs->hash ^ (s_ps->hash << 1) ^ key.blend[0]).second)
+            {
+                movieLines++;
+                std::string tex;
+                for (uint32_t n = 0; n < 32; n++)
+                    if ((s_ps->info.texture2DMask >> n) & 1)
+                    {
+                        const uint32_t d2 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 2];
+                        tex += std::format(" t{} {}x{}", n, (d2 & 0x1FFF) + 1, ((d2 >> 13) & 0x1FFF) + 1);
+                    }
+                fprintf(stderr, "[sharp-movie] vs_%016llx ps_%016llx VTE %03X blend %08X target %ux%u:%s\n", (unsigned long long)s_vs->hash,
+                    (unsigned long long)s_ps->hash, Reg<reg::PA_CL_VTE_CNTL>().value & 0xFFF, key.blend[0], color[0]->guestWidth,
+                    color[0]->guestHeight, tex.c_str());
+            }
+        }
 
+        // Settings > Graphics > Shadow Edges: Classic (gpu/shadow_auto.h): a
+        // sun shadow receiver takes its translation without PCF; Smooth, and
+        // every other shader, as before. (Sharper UI's front-end and movie
+        // draws never sample the sun's map.)
+        if (!s_shadowEdgesSmooth && s_ps->info.shadowPcfGroups && !(key.pad & 3))
+            key.pad |= 1u << 4;
+
+        // NFSMW_BLOOM=filter (gpu/bloom.h, GitHub #106; auto's from 2x): the
+        // combine reads the bloom chain's small textures (linear, 320 or 160
+        // texels wide) through a cubic B-spline: its variant with those
+        // slots' reads rewritten (key.pad bits 8-12).
+        if ((s_bloom & gpu::bloom::kFilter) && !(key.pad & 0x1F) && color[0] &&
+            std::find(s_bloomPs, s_bloomPs + s_bloomPsCount, s_ps->hash) != s_bloomPs + s_bloomPsCount)
+        {
+            uint32_t bloomMask = 0;
+            for (uint32_t n = 0; n < gpu::bloom::kSlotBits; n++)
+                if ((s_ps->info.texture2DMask >> n) & 1)
+                {
+                    xenos::xe_gpu_texture_fetch_t tf;
+                    memcpy(&tf, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6], sizeof(tf));
+                    const uint32_t d2 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 2];
+                    if (gpu::bloom::FilterSlot(n, (d2 & 0x1FFF) + 1, tf.mag_filter == xenos::TextureFilter::kLinear, color[0]->guestWidth))
+                        bloomMask |= 1u << n;
+                }
+            key.pad |= bloomMask << 8;
+        }
+        // NFSMW_BLOOM=fill: the chain's first pass reads the scene through
+        // the 4x4 box (the same bits: a shader is a combine or the first pass).
+#ifdef __ANDROID__
+        uint32_t bloomHalfSlots = 0;  // NFSMW_BLOOM_HALF: the slots read through H (BloomHalfBind)
+#endif
+        if ((s_bloom & gpu::bloom::kFill) && !(key.pad & 0x1F) && color[0] && s_ps->hash == gpu::bloom::kDownsamplePs)
+        {
+            uint32_t fillMask = 0;
+            for (uint32_t n = 0; n < gpu::bloom::kSlotBits; n++)
+                if ((s_ps->info.texture2DMask >> n) & 1)
+                {
+                    xenos::xe_gpu_texture_fetch_t tf;
+                    memcpy(&tf, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6], sizeof(tf));
+                    const uint32_t d2 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 2];
+                    if (gpu::bloom::FillSlot(n, (d2 & 0x1FFF) + 1, tf.mag_filter == xenos::TextureFilter::kLinear, color[0]->pitch))
+                        fillMask |= 1u << n;
+                }
+            key.pad |= fillMask << 8;
+#ifdef __ANDROID__
+            // NFSMW_BLOOM_HALF: the same slots through H, a variant of its own
+            // (pipeline key bit 13), where every one of them may.
+            if (fillMask && BloomHalfFor(fillMask))
+            {
+                bloomHalfSlots = fillMask;
+                key.pad |= 1u << 13;
+            }
+#endif
+        }
+        if (s_bloomLog && color[0])
+            for (uint32_t n = 0; n < 16; n++)
+                if ((s_ps->info.texture2DMask >> n) & 1)
+                {
+                    xenos::xe_gpu_texture_fetch_t tf;
+                    memcpy(&tf, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6], sizeof(tf));
+                    const uint32_t d2 = s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 2];
+                    const uint32_t address = (tf.base_address << 12) & 0x1FFFFFFF;
+                    if (s_bloomLogDests.contains(address) &&
+                        s_bloomLogSeen.insert(s_ps->hash * 31 + (uint64_t(n) << 56) + (uint64_t(color[0]->pitch) << 40) + address).second)
+                        fprintf(stderr, "[bloom] log: ps_%016llx slot %u reads %08X (%ux%u, mag %u) into a target of pitch %u (%ux%u), frame %llu\n",
+                            (unsigned long long)s_ps->hash, n, address, (d2 & 0x1FFF) + 1, ((d2 >> 13) & 0x1FFF) + 1, uint32_t(tf.mag_filter),
+                            color[0]->pitch, color[0]->guestWidth, color[0]->guestHeight, (unsigned long long)s_frame);
+                }
+
+        // NFSMW_CUBE_AA=msaa (gpu/cube_aa.h): a draw into the cube's
+        // 4-sample images takes a 4-sample pipeline (BeginPass attaches
+        // them by the same rule).
+        const uint32_t hostSamples = PassSamples(color, depth);
+        const uint32_t samplesBit = hostSamples > 1 ? 1u << 5 : 0u;
+        key.pad |= samplesBit;
+
+        if ((key.pad >> 2) & 3)
+            layoutChoice = &GetUiMaskTextureLayout(*s_vs, *s_ps, extraPs2D);
+
+        uint32_t motionVariant = 0;
+        if (combinePs && !motionBlurOriginal)
+        {
+            if (motionBlurOff)
+                motionVariant = kPipelineVariantMotionBlurOff;
+            else if (motionBlurPerObject)
+                motionVariant = kPipelineVariantPerObjectBlur | (s_longMotionBlurShutter ? kPipelineVariantLongShutter : 0u);
+        }
+        if (shotBlurDraw)
+            motionVariant |= kPipelineVariantPerObjectBlur | (s_longMotionBlurShutter ? kPipelineVariantLongShutter : 0u);
+        if (jfaBlurDraw)
+            motionVariant |= kPipelineVariantJfaBlur;
+        if (skeletalDraw)
+            motionVariant |= kPipelineVariantSkeletalVelocity;
+        else if (velocityMarker && vehicleIndex >= 0 && !haveVehicleReprojection)
+            motionVariant |= kPipelineVariantVelocityMarker;
+        else if (vehicleIndex >= 0)
+            motionVariant |= kPipelineVariantVehicleVelocity;
+        key.pad |= motionVariant << kPipelineMotionShift;
+        const bool velocityDraw = (motionVariant & kPipelineVariantPerObjectBlur) != 0;
+        if (velocityDraw && motionBlurPerObject)
+            HoldSceneVelocity();
+        const gpu::shadow_ab::Variant* abVariant = ShadowAbVariant();
+        const bool plainVertices = abVariant && abVariant->plainVertices >= 0 ? abVariant->plainVertices != 0 : s_plainVertices;
+        const bool otherWords = abVariant && abVariant->vertexWords >= 0 && (abVariant->vertexWords != 0) != gpu::VertexWordsAhead();
+        const uint32_t drawBits = samplesBit | (initiator.prim_type == xenos::PrimitiveType::kRectangleList || !plainVertices ? kPipelineRectangles : 0u) |
+            (otherWords ? kPipelineOtherWords : 0u);
+        key.pad |= drawBits;
         bool pipelinePending;
-        VkPipeline pipeline = GetPipeline(key, layout.pipeline, pipelinePending);
+        // Motion-vector draws wait for their pipeline rather than being skipped while it compiles
+        // (a vehicle or character must not vanish while its new variant is built). Per-object
+        // scene draws whose shader has no velocity variant (glass, particles, other blended draws)
+        // also wait: the attached velocity target still makes their pipeline new. The combine and
+        // the cutscene-shot composite instead draw their original pipeline while the blur variant
+        // compiles, and fall back to it if the variant fails: the frame is never skipped or black,
+        // and a failed variant leaves the original blur/composite up. Plain passes rely on
+        // v0.2.9's pipeline wait rule (boot/loading frames wait in full). Right after the Motion
+        // Blur setting changes, GetPipeline waits in full for everything (see ApplyLiveSettings).
+        const bool combineMotion = (combinePs || shotBlurDraw) && (key.pad & kPipelineMotionMask) != 0;
+        const bool waitPipeline = ((key.pad & kPipelineMotionMask) != 0 && !combineMotion) ||
+            (sceneSurfaces && motionBlurPerObject);
+        VkPipeline pipeline = GetPipeline(key, layoutChoice->pipeline, pipelinePending, waitPipeline);
+        if (combineMotion && (pipelinePending || pipeline == VK_NULL_HANDLE))
+        {
+            if (!pipelinePending)
+                LogOnce(s_ps->hash ^ 0x53484f54, shotBlurDraw ? "cutscene blur pipeline failed; using the original composite"
+                                                                : "motion blur combine pipeline failed; using the original composite");
+            key.pad &= ~kPipelineMotionMask;
+            pipeline = GetPipeline(key, layoutChoice->pipeline, pipelinePending, waitPipeline);
+        }
+        const uint32_t fallbackVariants = drawBits | (key.pad & kPipelineMotionMask);
+        if (pipelinePending && (key.pad & ~fallbackVariants))
+        {
+            // The variant still compiling (just turned on): the plain one meanwhile
+            // (keeping the pass's samples, draw kind, motion variant and velocity texture).
+            key.pad = fallbackVariants;
+            layoutChoice = &GetTextureLayout(*s_vs, *s_ps, extraPs2D);
+            pipeline = GetPipeline(key, layoutChoice->pipeline, pipelinePending, waitPipeline);
+        }
+        if (skeletalDraw && (pipelinePending || pipeline == VK_NULL_HANDLE))
+        {
+            if (!pipelinePending)
+                LogOnce(s_vs->hash ^ s_ps->hash ^ 0x534b494e, "[skinmv] skeletal pipeline failed; using camera-only vectors");
+            skeletalDraw = false;
+            velocityMarker = true;
+            key.pad &= ~(kPipelineVariantSkeletalVelocity << kPipelineMotionShift);
+            key.pad |= kPipelineVariantVehicleVelocity << kPipelineMotionShift;
+            pipeline = GetPipeline(key, layoutChoice->pipeline, pipelinePending, waitPipeline);
+        }
         if (pipelinePending)
             return;  // still compiling (counted in OnSwap's log)
         if (pipeline == VK_NULL_HANDLE)
             return skip(5, "pipeline creation failed");
+        const TextureLayout& layout = *layoutChoice;
+        // UI-C: the accumulator this draw's variant writes (binding 127).
+        VkDescriptorImageInfo uiMaskInfo{ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL };
+        if ((key.pad >> 2) & 3)
+        {
+            if ((s_uiMask.live || !s_uiMask.dummy.view) && s_uiMask.accum.view)
+            {
+                uiMaskInfo.imageView = s_uiMask.accum.view;
+                s_uiMask.written = true;
+            }
+            else
+                uiMaskInfo.imageView = s_uiMask.dummy.view;  // NFSMW_UI_MASK_LAZY: a front image no UI pass reads
+        }
 
         // Textures (may upload through the ring and so flush: before the
         // constants are allocated).
@@ -8907,17 +15632,84 @@ void main()
             s_textureCache->settingsGeneration = settings::Generation();  // the anisotropy setting, in the samplers
             s_textureCache->generation++;
         }
-        VkDescriptorImageInfo textureInfos[96];
-        for (uint32_t d = 0; d < 3; d++)
-            for (uint32_t n = 0; n < 32; n++)
+        // What every draw writes in blocks of 16 and 32 bytes after its
+        // constants has a fixed place, not the stack's (Draw runs on the
+        // command thread only). As with BoundState below: a store that
+        // straddles a page border waits until every older store has gone out,
+        // the slow ones into the ring too, and on the stack it was the size
+        // of our own and the callers' frames that decided whether one of
+        // these did. One and the same program took 1.29 or up to 1.86 us a
+        // draw on the Steam Machine by where the thread's stack lay: 23 of
+        // 256 places were slow, 7 with these three in here, none with the
+        // frame on page borders too (Draw's first lines). So a new local that
+        // every draw fills belongs in here (tests/draw_scratch_test.cpp).
+        struct alignas(4096) DrawScratch
+        {
+            uint8_t before[0x200];
+            VkDescriptorImageInfo textures[96];
+            gpu::bars::Plan barPlan;
+            float matrix[16];
+            VkWriteDescriptorSet writes[97];  // each in a cache line of its own
+        };
+        static_assert(offsetof(DrawScratch, matrix) + sizeof(DrawScratch::matrix) <= 4096, "one page up to here");
+        static_assert(offsetof(DrawScratch, writes) % 64 == 0 && sizeof(VkWriteDescriptorSet) == 64);
+        static constinit DrawScratch scratch{};
+        VkDescriptorImageInfo(&textureInfos)[96] = scratch.textures;
+        auto bind = [](VkDescriptorImageInfo& ii, const BoundView& bound) {
+            ii.imageView = bound.view;
+            if (bound.depth)
+                ii.imageLayout = RestLayout(true);
+        };
+        // The draw's slots by their masks' set bits, lowest first
+        // (gpu/slot_bits.h); NFSMW_CP_TEXTURE_BITS=0: all 96 numbers with a
+        // test each, as before (an A/B switch, the same descriptors).
+#ifdef __ANDROID__
+        const bool textureBits = gpu::cptune::g_on.textureBits;
+#else
+        const bool textureBits = s_textureBits;
+#endif
+        const uint32_t slotMasks[3] = { layout.vsMasks[0] | layout.psMasks[0], layout.vsMasks[1] | layout.psMasks[1],
+            layout.vsMasks[2] | layout.psMasks[2] };
+        auto lookUp = [&](uint32_t d, uint32_t n) {
+            VkDescriptorImageInfo& ii = textureInfos[d * 32 + n];
+            ii = { s_sampler, s_dummy[d].view, VK_IMAGE_LAYOUT_GENERAL };
+            if (d == 0 && n == kVelocityTextureBinding)
             {
-                if (!(((layout.vsMasks[d] | layout.psMasks[d]) >> n) & 1))
-                    continue;
-                VkDescriptorImageInfo& ii = textureInfos[d * 32 + n];
-                ii = { s_sampler, s_dummy[d].view, VK_IMAGE_LAYOUT_GENERAL };
-                if (!(s_exp & 8))  // NFSMW_GPU_EXP bit 8: placeholders only (texture cost experiment)
-                    ii.imageView = GetTexture(n, d == 0 ? TexDim::k2D : d == 1 ? TexDim::k3D : TexDim::kCube, ii.sampler);
+                if (s_velocityTarget && s_blurPause[0].CanSampleImage(gpu::FrameCount(), s_velocityClearedPicture))
+                {
+                    ii.imageView = s_velocityTarget->image.view;
+                    ii.imageLayout = RestLayout(false);
+                }
+                else
+                    ii.imageView = s_dummyVelocity.view;
+                return;
             }
+            if (d == 0 && n == kVelocityDilationBinding)
+            {
+                // NFSMW_MV_JFA: the dilation map, under the same per-picture rule as the
+                // velocity target (a held pause's snapshot keeps its map); the 1x1 placeholder
+                // reads as "no object" (x = 1000), and the blur falls back to its own spread.
+                ii.imageView = s_dilation.output.view && s_velocityTarget &&
+                    s_blurPause[0].CanSampleImage(gpu::FrameCount(), s_velocityClearedPicture)
+                    ? s_dilation.output.view : s_dummyVelocity.view;
+                return;
+            }
+            if (!(s_exp & 8))  // NFSMW_GPU_EXP bit 8: placeholders only (texture cost experiment)
+                bind(ii, GetTexture(n, d == 0 ? TexDim::k2D : d == 1 ? TexDim::k3D : TexDim::kCube, ii.sampler));
+        };
+        if (textureBits)
+            gpu::slots::ForEachSlot(slotMasks, lookUp);
+        else
+            gpu::slots::ForEachNumber(slotMasks, lookUp);
+#ifdef __ANDROID__
+        // NFSMW_BLOOM_HALF: H made from each such slot's scene view, bound in
+        // its place (the variant reads it; the plain pipeline taken while the
+        // variant compiles reads the scene as before).
+        if (bloomHalfSlots && ((key.pad >> 13) & 1))
+            for (uint32_t n = 0; n < gpu::bloom::kSlotBits; n++)
+                if (((bloomHalfSlots >> n) & 1) && (((layout.vsMasks[0] | layout.psMasks[0]) >> n) & 1))
+                    BloomHalfBind(textureInfos[n], n);
+#endif
 
         // Vertex data the guest may reuse before the GPU runs this draw (its
         // fences are published early, see g_eagerWrites): small ranges are
@@ -8929,9 +15721,22 @@ void main()
         // constants and indices (one allocation: a submit between two would
         // leave the snapshot in the previous submission's slot).
         struct SnapshotRange { uint32_t base, size; };
+        // Those that don't change are read from the copies kept of them
+        // (gpu/still_store.h): pc.vfRedirect holds these from its end, the
+        // snapshots from its start.
         SnapshotRange copies[4];
-        uint32_t copyCount = 0;
+        uint32_t copyCount = 0, stillCount = 0;
         VkDeviceSize copyBytes = 0;
+#ifdef __ANDROID__
+        // NFSMW_CP_COPY_REUSE (gpu/cp_tune.h): each copy's ring offset when
+        // this submission holds the same range's copy with no release since
+        // (~0: copied now); copyBytes then counts only the new ones.
+        uint64_t reuseAt[4] = { ~uint64_t(0), ~uint64_t(0), ~uint64_t(0), ~uint64_t(0) };
+        uint32_t reusedCount = 0;
+        uint64_t reuseSubmission = 0;  // the submission the reused copies are in
+        const bool copyReuse = gpu::cptune::g_on.copyReuse;
+        const bool staticVertices = s_shadowMode && gpu::cptune::g_on.staticVertices;
+#endif
         if (g_eagerWrites || s_shadowMode)
         {
             constexpr uint32_t kSnapshotMax = 64 * 1024;
@@ -8997,6 +15802,63 @@ void main()
                     r = { newBase, newEnd - newBase };
                 }
             };
+#ifdef __ANDROID__
+            // NFSMW_CP_NARROW_COPIES (gpu/cp_tune.h): a small range the vertex
+            // shader fetches by vertex index copied as this draw's vertices
+            // only (narrow's rule, without its keeping static buffers whole: a
+            // copy is made either way). 16-bit indices found with NEON.
+            const bool narrowCopies = gpu::cptune::g_on.narrowCopies;
+            int64_t copyMin = -1, copyMax = -1;  // -2: unknown
+            auto narrowCopy = [&](Range& r, uint32_t constant) {
+                const auto& info = s_vs->info;
+                const uint32_t stride = info.vertexStride[constant] * 4u, extent = info.vertexExtent[constant] * 4u;
+                if (((info.vertexIndexOther[constant / 32] >> (constant % 32)) & 1) || stride == 0 || extent == 0)
+                    return;
+                if (copyMin == -1)
+                {
+                    copyMin = copyMax = -2;
+                    const uint32_t first = s_regs[XE_GPU_REG_VGT_INDX_OFFSET];
+                    if (src.indexed && !src.is32 && !restartEnabled && count && uint64_t(src.base) + uint64_t(count) * 2 <= kSharedSize)
+                    {
+                        uint32_t lo, hi;
+                        gpu::cptune::MinMaxU16(reinterpret_cast<const uint16_t*>(s_sharedHost + (src.base & 0x1FFFFFFE)), count,
+                            src.endian == 1 || src.endian == 2, lo, hi);
+                        copyMin = int64_t(lo) + first;
+                        copyMax = int64_t(hi) + first;
+                        if (gpu::cptune::Verify())  // NFSMW_CP_VERIFY: the lowest and highest index as Get() reads them
+                        {
+                            uint32_t wl = ~0u, wh = 0;
+                            for (uint32_t i = 0; i < count; i++)
+                            {
+                                const uint32_t v = src.Get(i);
+                                wl = std::min(wl, v);
+                                wh = std::max(wh, v);
+                            }
+                            gpu::cptune::g_verify.ranges++;
+                            if (wl != lo || wh != hi)
+                                gpu::cptune::g_verify.rangesDiffer++;
+                        }
+                    }
+                    else if (drawVertices())
+                    {
+                        copyMin = vertexMin;
+                        copyMax = vertexMax;
+                    }
+                }
+                if (copyMin < 0)
+                    return;
+                const uint64_t lo = uint64_t(copyMin) * stride, hi = uint64_t(copyMax) * stride + std::max(stride, extent);
+                if (lo >= r.size)
+                    return;
+                const uint32_t newBase = r.base + uint32_t(lo), newEnd = r.base + uint32_t(std::min<uint64_t>(hi, r.size));
+                if (newEnd > newBase && newEnd - newBase < r.size)
+                {
+                    gpu::cptune::g_narrowedCopies++;
+                    gpu::cptune::g_narrowedBytes += r.size - (newEnd - newBase);
+                    r = { newBase, newEnd - newBase };
+                }
+            };
+#endif
             for (const Shader* shader : { s_vs, s_ps })
                 for (uint32_t word = 0; word < 3; word++)
                     for (uint32_t bits = shader->info.vertexFetchConstants[word]; bits; bits &= bits - 1)
@@ -9007,11 +15869,74 @@ void main()
                         r.size = std::min<uint32_t>(r.size, uint32_t(kSharedSize) - r.base);
                         if (r.size > kSnapshotMax && shader == s_vs && NarrowVerticesOn())
                             narrow(r, constant);
-                        if (r.size == 0 || std::any_of(copies, copies + copyCount, [&](const Range& c) { return c.base == r.base && c.size == r.size; }))
+#ifdef __ANDROID__
+                        if (narrowCopies && r.size <= kSnapshotMax && r.size >= gpu::cptune::kNarrowCopyMin && shader == s_vs && g_eagerWrites)
+                            narrowCopy(r, constant);
+#endif
+                        if (r.size == 0 || std::any_of(copies, copies + copyCount, [&](const Range& c) { return c.base == r.base && c.size == r.size; }) ||
+                            std::any_of(pc.vfRedirect + 4 - stillCount, pc.vfRedirect + 4, [&](const uint32_t* c) { return c[0] == r.base && c[1] == r.size; }))
                             continue;
-                        if (g_eagerWrites && r.size <= kSnapshotMax && copyCount < 4 &&
+                        if (s_stillVertices && g_eagerWrites && r.size <= gpu::still::kMaxVertexBytes && copyCount + stillCount < 4)
+                            if (const VkDeviceSize still = StillVertices(r.base, r.size); still != kNotStill)
+                            {
+                                uint32_t* const to = pc.vfRedirect[3 - stillCount++];
+                                to[0] = r.base;
+                                to[1] = r.size;
+                                to[2] = uint32_t(still);
+                                continue;
+                            }
+                        if (g_eagerWrites && r.size <= kSnapshotMax && copyCount + stillCount < 4 &&
                             !writewatch::GpuWritePending(r.base, r.size) && !writewatch::AnyGpuOwned(r.base, r.size))
                         {
+#ifdef __ANDROID__
+                            // NFSMW_CP_STATIC_VERTICES (gpu/cp_tune.h): a range the
+                            // CPU hasn't written since its pages were first synced is
+                            // read from the GPU's copy, guarded, as a large one.
+                            if (staticVertices)
+                            {
+                                namespace ct = gpu::cptune;
+                                ct::StaticEntry& se = ct::g_static.At(r.base, r.size);
+                                if (se.base != r.base || se.size != r.size)
+                                {
+                                    se = { r.base, r.size, writewatch::Current(), ct::kWatching };
+                                    EnsureShadow(r.base, r.size);  // its pages synced and their writes tracked from now
+                                    ct::g_static.learnt++;
+                                }
+                                else if (se.state != ct::kDynamic)
+                                {
+                                    if (writewatch::WrittenSince(r.base, r.size, se.since))
+                                    {
+                                        se.state = ct::kDynamic;  // copied from now on, as before
+                                        ct::g_static.turnedDynamic++;
+                                    }
+                                    else
+                                    {
+                                        se.state = ct::kStatic;
+                                        EnsureShadow(r.base, r.size);
+                                        GuardGpu(r.base, r.size, false, "vertices");
+                                        ct::g_static.guarded++;
+                                        ct::g_static.guardedBytes += (r.size + 255) & ~255u;
+                                        if (ct::StaticVerticesVerify() && s_shadowCopyHost)
+                                        {
+                                            ct::g_static.verified++;
+                                            if (memcmp(s_shadowCopyHost + r.base, s_sharedHost + r.base, r.size) != 0 && ct::g_static.differed++ < 10)
+                                                fprintf(stderr, "[cptune] NFSMW_CP_STATIC_VERTICES_VERIFY: frame %llu: the GPU's copy of %08X+%u differs from guest memory\n",
+                                                    (unsigned long long)s_frame, r.base, r.size);
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                            if (copyReuse && s_recording)
+                                if (const uint64_t at = gpu::cptune::g_copies.Find(r.base, r.size, s_submissionCounter); at != ~uint64_t(0))
+                                {
+                                    reuseAt[copyCount] = at;
+                                    reusedCount++;
+                                    reuseSubmission = s_submissionCounter;
+                                    copies[copyCount++] = r;
+                                    continue;
+                                }
+#endif
                             copies[copyCount++] = r;
                             copyBytes += (r.size + 255) & ~255u;
                         }
@@ -9062,34 +15987,148 @@ void main()
             }
         }
 
+        // An opaque draw that only writes the "not written" velocity marker has a fixed per-draw
+        // vehicle block (zero matrix, marker bit, y scale by SplitFrame()); unlike a moving vehicle's
+        // reprojection or a character's skeletalPrevious it does not change from draw to draw, and
+        // its shader never reads the clip position map. Consecutive marker draws (the bulk of the
+        // scene's opaque draws) can therefore share the cached constants upload.
+        const bool markerOnly = vehicleIndex >= 0 && !haveVehicleReprojection && !skeletalDraw && velocityMarker && !velocityDraw;
+        // The static marker variant writes only the 1000 marker in its shader: unlike the vehicle
+        // velocity variant (including the skeletal fallback), it needs no per-draw vehicle block
+        // and does not force a constants upload.
+        const bool staticMarker = (motionVariant & kPipelineVariantVelocityMarker) != 0 && !haveVehicleReprojection &&
+            !skeletalDraw && velocityMarker && !velocityDraw;
         // Per-draw data in the ring (may submit when full, so before
         // recording). Constants are uploaded only when the game wrote any
         // constant register since the last upload (g_constantsDirty) or the
         // last copy is in an older submission's slot; one allocation holds
         // both, since a submit between two would recycle the first.
         VkDeviceSize constantsOffset = s_lastConstantsOffset;
-        VkDeviceSize indexOffset = 0;
+        VkDeviceSize indexOffset = useIndices && !ringIndices ? stillIndices : 0;
         // A shader with packed constants reads its used ones from slots
         // 0..N-1 of its stage's range, so the upload's layout is the shader's
         // (null: the full file). ~20 vec4s instead of 256 per stage: constants
         // were 9 KB an upload, ~2,500 uploads a frame into the BAR ring.
         const Shader* constLayoutVs = s_vs->info.constPacked ? s_vs : nullptr;
         const Shader* constLayoutPs = s_ps->info.constPacked ? s_ps : nullptr;
+        const VkDeviceSize constantBytes = kConstantsSize + (vehicleIndex >= 0 && !staticMarker ? kVehicleInfoBytes : 0) +
+            (skeletalDraw ? sizeof(velocityDrawResult.skeletalPrevious) : 0);
+#ifdef __ANDROID__
+        // NFSMW_CP_CONST_REUSE: constants written again with the values the
+        // last upload holds (this submission, the same layouts) aren't dirty.
+        // Only for draws without the per-draw motion vector block, which the
+        // constant image does not hold.
+        const bool perDrawVelocityData = velocityDraw || (vehicleIndex >= 0 && !staticMarker) || skeletalDraw;
+        const bool constReuse = gpu::cptune::g_on.constReuse && !perDrawVelocityData;
+        bool constImageBuilt = false;
+        if (constReuse && g_constantsDirty.load(std::memory_order_relaxed))
+        {
+            ConstImage& next = s_constImage[s_constCur ^ 1];
+            BuildConstImage(next, constLayoutVs, constLayoutPs);
+            constImageBuilt = true;
+            if (s_constImageValid && s_recording && s_lastConstantsSubmission == s_submissionCounter && constLayoutVs == s_lastConstLayoutVs &&
+                constLayoutPs == s_lastConstLayoutPs)
+            {
+                gpu::cptune::g_constCompared++;
+                if (SameConstImage(next, s_constImage[s_constCur]))
+                {
+                    g_constantsDirty.store(false, std::memory_order_relaxed);
+                    gpu::cptune::g_constReused++;
+                }
+            }
+        }
+#endif
         while (true)
         {
+            const bool splitNow = SplitFrame();
+            const bool markerCached = markerOnly && s_lastConstMarkerOnly && s_lastConstMarkerSplit == splitNow;
             bool uploadConstants = g_constantsDirty.load(std::memory_order_relaxed) ||
                 s_lastConstantsSubmission != s_submissionCounter || !s_recording ||
-                constLayoutVs != s_lastConstLayoutVs || constLayoutPs != s_lastConstLayoutPs;
-            VkDeviceSize need = (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) +
+                constLayoutVs != s_lastConstLayoutVs || constLayoutPs != s_lastConstLayoutPs ||
+                ((velocityDraw || (vehicleIndex >= 0 && !staticMarker)) && !markerCached);
+#ifdef __ANDROID__
+            // (NFSMW_CP_COPY_REUSE: room for the new copies only.)
+            VkDeviceSize need = (uploadConstants ? constantBytes : 0) + (ringIndices ? 256 + indexBytes : 0) +
+                (copyCount > reusedCount ? 256 + copyBytes : 0);
+#else
+            VkDeviceSize need = (uploadConstants ? constantBytes : 0) + (ringIndices ? 256 + indexBytes : 0) +
                 (copyCount ? 256 + copyBytes : 0);
+#endif
+#ifdef __ANDROID__
+            // NFSMW_CP_COPY_REUSE: a draw whose every copy is reused (and that
+            // uploads nothing) reads them where they are.
+            auto redirectReused = [&] {
+                for (uint32_t i = 0; i < copyCount; i++)
+                    if (reuseAt[i] != ~uint64_t(0))
+                    {
+                        pc.vfRedirect[i][0] = copies[i].base;
+                        pc.vfRedirect[i][1] = copies[i].size;
+                        pc.vfRedirect[i][2] = RingForShader(reuseAt[i]);
+                        gpu::cptune::g_copies.reused++;
+                        gpu::cptune::g_copies.reusedBytes += (copies[i].size + 255) & ~255u;
+                        if (gpu::cptune::CopyReuseVerify())
+                        {
+                            gpu::cptune::g_copies.verified++;
+                            if (memcmp(s_ringHost + reuseAt[i], s_sharedHost + copies[i].base, copies[i].size) != 0 &&
+                                gpu::cptune::g_copies.differed++ < 10)
+                                fprintf(stderr, "[cptune] NFSMW_CP_COPY_REUSE_VERIFY: frame %llu: a reused copy of %08X+%u differs from guest memory\n",
+                                    (unsigned long long)s_frame, copies[i].base, copies[i].size);
+                        }
+                    }
+            };
+            if (need == 0 && reusedCount)
+            {
+                redirectReused();
+                break;
+            }
+#endif
             if (need == 0)
                 break;
             uint64_t before = s_submissionCounter;
             VkDeviceSize at = RingAllocate(need);
+#ifdef __ANDROID__
+            // NFSMW_CP_COPY_REUSE: submitted since the copies were found (their
+            // slot is another submission's now): copy them all again.
+            if (reusedCount && s_submissionCounter != reuseSubmission)
+            {
+                for (uint32_t i = 0; i < copyCount; i++)
+                    if (reuseAt[i] != ~uint64_t(0))
+                    {
+                        reuseAt[i] = ~uint64_t(0);
+                        copyBytes += (copies[i].size + 255) & ~255u;
+                    }
+                reusedCount = 0;
+                gpu::cptune::g_copies.retried++;
+                continue;
+            }
+#endif
             if (!uploadConstants && s_submissionCounter != before)
                 continue;  // submitted meanwhile: the cached constants are gone
+#ifdef __ANDROID__
+            if (uploadConstants && constReuse)
+            {
+                // NFSMW_CP_CONST_REUSE: the upload from its image (kept to compare).
+                g_constantsDirty.store(false, std::memory_order_relaxed);
+                constantsOffset = at;
+                if (!constImageBuilt)
+                    BuildConstImage(s_constImage[s_constCur ^ 1], constLayoutVs, constLayoutPs);
+                constImageBuilt = false;
+                s_constCur ^= 1;
+                CopyConstImage(s_ringHost + at, s_constImage[s_constCur]);
+                s_constImageValid = true;
+                s_lastConstLayoutVs = constLayoutVs;
+                s_lastConstLayoutPs = constLayoutPs;
+                s_lastConstantsOffset = at;
+                s_lastConstantsSubmission = s_submissionCounter;
+                s_stats.constantUploads++;
+            }
+            else
+#endif
             if (uploadConstants)
             {
+#ifdef __ANDROID__
+                s_constImageValid = false;  // NFSMW_CP_CONST_REUSE: this upload has no image
+#endif
                 g_constantsDirty.store(false, std::memory_order_relaxed);
                 constantsOffset = at;
                 uint8_t* c = s_ringHost + at;
@@ -9107,21 +16146,46 @@ void main()
                 };
                 copyStage(constLayoutVs, 0);    // pc.vsConstBase
                 copyStage(constLayoutPs, 256);  // pc.psConstBase
+                if (velocityDraw || (vehicleIndex >= 0 && !staticMarker) || skeletalDraw)
+                    WriteVelocityDrawData(c, velocityDraw, constLayoutPs != nullptr, vehicleIndex >= 0 && !staticMarker, velocityMarker, skeletalDraw,
+                        haveVehicleReprojection, velocityDrawResult.vehicleReprojection, velocityDrawResult.skeletalPrevious);
                 s_lastConstLayoutVs = constLayoutVs;
                 s_lastConstLayoutPs = constLayoutPs;
                 memcpy(c + 512 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], 48 * 16);
                 memcpy(c + 560 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031], 2 * 16);
                 memcpy(c + 562 * 16, &s_regs[XE_GPU_REG_SHADER_CONSTANT_LOOP_00], 8 * 16);
-                memset(c + 570 * 16, 0, 4 * 16);
                 s_lastConstantsOffset = at;
                 s_lastConstantsSubmission = s_submissionCounter;
+                s_lastConstMarkerOnly = markerOnly;
+                s_lastConstMarkerSplit = markerOnly && splitNow;
                 s_stats.constantUploads++;
             }
-            if (useIndices)
+            if (ringIndices)
             {
-                indexOffset = (at + (uploadConstants ? kConstantsSize : 0) + 255) & ~VkDeviceSize(255);
+                indexOffset = (at + (uploadConstants ? constantBytes : 0) + 255) & ~VkDeviceSize(255);
+#ifdef __ANDROID__
+                gpu::cpstats::g_counts.conversions++;
+                gpu::cpstats::g_counts.convertedIndices += directIndices ? count : indices.size();
+#endif
                 if (directIndices)
                 {
+#ifdef __ANDROID__
+                    if (gpu::cptune::g_on.neonIndices)  // NFSMW_CP_NEON_INDICES
+                    {
+                        gpu::cptune::ConvertIndicesNeon(s_ringHost + indexOffset, s_sharedHost + (src.base & (src.is32 ? 0x1FFFFFFCu : 0x1FFFFFFEu)),
+                            src.is32, src.endian, count, indices16, restart, resetIndex);
+                        if (gpu::cptune::Verify())  // NFSMW_CP_VERIFY: converted the way it was, into cached memory, compared
+                        {
+                            static std::vector<uint8_t> was;
+                            was.resize(size_t(count) * 4);
+                            ConvertIndices(was.data(), src, count, indices16, restart, resetIndex);
+                            gpu::cptune::g_verify.conversions++;
+                            if (memcmp(was.data(), s_ringHost + indexOffset, size_t(count) * (indices16 ? 2 : 4)) != 0)
+                                gpu::cptune::g_verify.conversionsDiffer++;
+                        }
+                    }
+                    else
+#endif
                     ConvertIndices(s_ringHost + indexOffset, src, count, indices16, restart, resetIndex);
                     // NFSMW_CP_OPT_VERIFY=1: compare with the plain conversion.
                     static const bool verify = std::getenv("NFSMW_CP_OPT_VERIFY") != nullptr;
@@ -9153,14 +16217,25 @@ void main()
             }
             if (copyCount)
             {
-                VkDeviceSize snapshot = (at + (uploadConstants ? kConstantsSize : 0) + (useIndices ? 256 + indexBytes : 0) + 255) & ~VkDeviceSize(255);
+                VkDeviceSize snapshot = (at + (uploadConstants ? constantBytes : 0) + (ringIndices ? 256 + indexBytes : 0) + 255) & ~VkDeviceSize(255);
                 s_stats.snapshotBytes += copyBytes;
+#ifdef __ANDROID__
+                gpu::cpstats::g_counts.copies += copyCount - reusedCount;
+                gpu::cpstats::g_counts.copyBytes += copyBytes;
+                redirectReused();
+#endif
                 for (uint32_t i = 0; i < copyCount; i++)
                 {
+#ifdef __ANDROID__
+                    if (reuseAt[i] != ~uint64_t(0))
+                        continue;  // NFSMW_CP_COPY_REUSE: redirected above
+                    if (copyReuse)
+                        gpu::cptune::g_copies.Note(copies[i].base, copies[i].size, s_submissionCounter, snapshot);
+#endif
                     memcpy(s_ringHost + snapshot, s_sharedHost + copies[i].base, copies[i].size);
                     pc.vfRedirect[i][0] = copies[i].base;
                     pc.vfRedirect[i][1] = copies[i].size;
-                    pc.vfRedirect[i][2] = uint32_t(snapshot);
+                    pc.vfRedirect[i][2] = RingForShader(snapshot);
                     snapshot += (copies[i].size + 255) & ~255u;
                 }
             }
@@ -9191,8 +16266,35 @@ void main()
         int untiledWhy = 4;
         if (untiledPass)
             sc = UntiledScissor(attached, int32_t(w), int32_t(h), &untiledWhy);
+        // NFSMW_CUBE_AA: the cube's target is its surface's size, not the
+        // 1280 columns untiled rendering gives an MSAA surface (tile 0 never
+        // draws past the surface on the console either). A viewport that
+        // reaches past it (none seen: each face's is 256x256 at 0,0) is cut
+        // at its edge as there, and said once.
+        if (untiledPass && std::any_of(attached, attached + 5, [](RenderTarget* rt) { return rt && rt->cube; }) &&
+            (Reg<reg::PA_CL_VTE_CNTL>().value & 0xF) == 0xF)
+        {
+            const float ax = std::fabs(RegF(XE_GPU_REG_PA_CL_VPORT_XSCALE)), ox = RegF(XE_GPU_REG_PA_CL_VPORT_XOFFSET);
+            const float ay = std::fabs(RegF(XE_GPU_REG_PA_CL_VPORT_YSCALE)), oy = RegF(XE_GPU_REG_PA_CL_VPORT_YOFFSET);
+            if (std::isfinite(ax + ox + ay + oy))
+            {
+                const gpu::split_views::GuestRect v = gpu::split_views::ViewportPixels(ax, ox, ay, oy, 0.0f, 0.0f,
+                    Reg<reg::PA_SU_VTX_CNTL>().pix_center == xenos::PixelCenter::kD3DZero, 8192, 8192);
+                if (v.x1 > int32_t(w) || v.y1 > int32_t(h))
+                    LogOnce((0x89ull << 56) | 1, "cube AA: frame %llu vs_%016llx ps_%016llx: viewport %dx%d@%d,%d reaches past the cube's %ux%u "
+                        "surface: cut at its edge", (unsigned long long)s_frame, (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash,
+                        v.x1 - v.x0, v.y1 - v.y0, v.x0, v.y0, targetW, targetH);
+            }
+        }
         int32_t x0 = std::clamp(sc.x0, 0, int32_t(w)), y0 = std::clamp(sc.y0, 0, int32_t(h));
         int32_t x1 = std::clamp(sc.x1, x0, int32_t(w)), y1 = std::clamp(sc.y1, y0, int32_t(h));
+        // Below 1x a guest rectangle a pixel wide or tall can fall between two
+        // of the target's pixels: an empty one from here on. It draws nothing,
+        // says nothing about its targets' area (wholeArea) and opens no pass
+        // (whose area mustn't be empty).
+        if (scale.BelowOne() && x1 > x0 && y1 > y0)
+            if (const VkRect2D host = HostRect(scale, x0, y0, x1, y1); !host.extent.width || !host.extent.height)
+                x1 = x0;
         // NFSMW_UNTILED_AREA: a draw whose area its targets' open pass doesn't
         // cover (a whole-target draw after cut ones, another viewport) would
         // restart that pass over the union, a pass more and the union
@@ -9372,12 +16474,66 @@ void main()
                     "(VTE %03X, clip control %08X): not clamped to its viewport", vte.value & 0xFFF, clipCntl.value);
             }
         }
+        // NFSMW_UNTILED_AREA_VERIFY: this draw's scissor in the twins, as
+        // NFSMW_UNTILED_AREA=0 sets it: an untiled draw cut to its viewport
+        // (outside split screen, where both cut) gets the whole target, a
+        // counted one the pixels of its viewport inside that (the rule
+        // above). =same: the target's own.
+        VkRect2D twinScissor = drawScissor;
+        const bool twinWhole = s_uaVerify == 1 && untiledPass && untiledWhy == 0 && !SplitFrame();
+        if (twinWhole)
+        {
+            twinScissor = HostRect(scale, 0, 0, int32_t(w), int32_t(h));
+            s_twinCounts.wholeScissors++;
+            if (zpdCount && (vte.value & 0xF) == 0xF && !clipCntl.clip_disable)
+            {
+                const float fx = float(scaleX), fy = float(scaleY), ax = std::fabs(sx), ay = std::fabs(sy);
+                const float vx0 = (ox - ax) * fx, vx1 = (ox + ax) * fx, vy0 = (oy - ay) * fy, vy1 = (oy + ay) * fy;
+                const float lx = float(twinScissor.offset.x), hx = lx + float(twinScissor.extent.width);
+                const float ly = float(twinScissor.offset.y), hy = ly + float(twinScissor.extent.height);
+                auto edge = [](float v, float lo, float hi) { return int32_t(std::fmax(lo, std::fmin(std::ceil(v - 0.5f), hi))); };
+                const int32_t cx0 = edge(vx0, lx, hx), cx1 = edge(vx1, lx, hx), cy0 = edge(vy0, ly, hy), cy1 = edge(vy1, ly, hy);
+                twinScissor = { { cx0, cy0 }, { uint32_t(std::max(cx1 - cx0, 0)), uint32_t(std::max(cy1 - cy0, 0)) } };
+                if (memcmp(&twinScissor, &drawScissor, sizeof(VkRect2D)) != 0)
+                {
+                    s_twinCounts.countedDiffer++;
+                    LogOnce((0x3Eull << 56) | 1, "untiled area verify: frame %llu: a counted draw's scissor %ux%u@%d,%d would be %ux%u@%d,%d with "
+                        "NFSMW_UNTILED_AREA=0 (its samples counted differently)", (unsigned long long)s_frame, drawScissor.extent.width,
+                        drawScissor.extent.height, drawScissor.offset.x, drawScissor.offset.y, twinScissor.extent.width, twinScissor.extent.height,
+                        twinScissor.offset.x, twinScissor.offset.y);
+                }
+            }
+        }
         if (s_passBarrier >= 2)
+            LendVertexCheck(pc.indexAddress, pc.indexAddress ? count << (src.is32 ? 2 : 1) : 0);
             VertexBarrierIfNeeded(layout.vsMasks, pc.indexAddress, pc.indexAddress ? count << (src.is32 ? 2 : 1) : 0);
+        // NFSMW_MV_JFA: before a combine draw that reads the dilated map (the JFA per-object blur),
+        // the picture's object velocities are dilated once (the JFA passes, binding 30's output).
+        // It ends the open pass, so this draw begins its own.
+        if ((motionVariant & kPipelineVariantJfaBlur) != 0 && ((layout.psMasks[0] >> 4u) & 1u))
+            RecordVelocityDilation(textureInfos[4]);
         BeginPass(color, depth, scissor);
         if (s_profiling && !s_passInfos.empty())
         {
             PassInfo& pi = s_passInfos.back();
+            // (PassInfo's lrz fields, from this draw's pipeline key.)
+            if (key.depthFormat)
+            {
+                reg::RB_DEPTHCONTROL dc{};
+                dc.value = key.depthControl;
+                const bool zWrite = dc.z_enable && dc.z_write_enable;
+                const uint32_t zfunc = uint32_t(dc.zfunc);
+                bool blends = false;
+                for (int i = 0; i < 4; i++)
+                {
+                    const uint32_t m = (key.colorMask >> (4 * i)) & 0xF;
+                    blends = blends || (key.colorFormats[i] && m && (key.blend[i] != ~0u || m != 0xF));
+                }
+                if (zWrite && (zfunc == 7 || zfunc == 5) && pi.lrzAlways < 0)
+                    pi.lrzAlways = int32_t(pi.draws);
+                if (zWrite && blends && pi.lrzBlend < 0)
+                    pi.lrzBlend = int32_t(pi.draws);
+            }
             if (pi.draws++ < 3)
                 pi.desc += std::format(" [vs_{:016x} ps_{:016x} n{}]", s_vs->hash, s_ps->hash, vertexCount);
         }
@@ -9479,8 +16635,88 @@ void main()
                 };
                 plan = gpu::bars::PlanVignette(draw, read, texel);
             }
+            // Vert+: menu art authored a little past the 16:9 frame's top or
+            // bottom (the Options screens' graffiti header) whose own edge
+            // showed as a cut with the scene above it: carried to the
+            // screen's edge by a copy stretched from a pivot inside it
+            // (GitHub #87, gpu/edge_bars.h).
+            // NFSMW_EDGE_PIECES=0 turns it off (an A/B switch).
+            static const bool edgePieces = [] { const char* v = std::getenv("NFSMW_EDGE_PIECES"); return !(v && v[0] == '0'); }();
+            // The Options hub's graffiti tags, revealed in place below the
+            // 16:9 frame's top: moved up so their art's top is the screen's
+            // (GitHub #87, gpu/edge_bars.h's raise), at every screen shape
+            // (Vert+, 16:9 and Hor+: an iPhone's too). Same switch.
+            // Asked before the edge piece: mid-reveal a tag's quad crosses
+            // the band edge like one.
+            if (plan.fill == gpu::bars::Fill::None && edgePieces)
+            {
+                // Only a picture seen mid-reveal, and from then on while it
+                // is drawn (the same texture, drawn within the last 4 s; the
+                // two tags share theirs): a still picture of the same shape
+                // stays.
+                struct Revealed { uint64_t key, frame; };
+                static Revealed revealed[16]{};
+                static uint32_t nextRevealed = 0;
+                const uint64_t key = (uint64_t((uint32_t(t0.base_address) << 12) & 0x1FFFFFFFu) << 32) | (uint64_t(draw.t0Width) << 16) | draw.t0Height;
+                auto admit = [&](bool revealing) {
+                    Revealed* r = nullptr;
+                    for (Revealed& e : revealed)
+                        if (e.frame && e.key == key && s_frame - e.frame <= 240)
+                            r = &e;
+                    if (!r && revealing)
+                        r = &revealed[nextRevealed++ % 16], r->key = key;
+                    if (!r)
+                        return false;
+                    r->frame = s_frame;
+                    return true;
+                };
+                // The art's visible top: its picture's first ink row
+                // (alpha), once per picture.
+                struct Ink { uint64_t key; int row; };
+                static Ink inks[16]{};
+                static uint32_t nextInk = 0;
+                int inkRow = -2;
+                for (const Ink& e : inks)
+                    if (e.key == key && e.row != -2)
+                        inkRow = e.row;
+                if (inkRow == -2 && gpu::bars::RaiseCandidate(draw))
+                {
+                    const uint32_t rt0Base = (uint32_t(t0.base_address) << 12) & 0x1FFFFFFFu;
+                    const uint32_t rt0Pitch = uint32_t(t0.pitch) << 5;
+                    auto rtexel = [&](uint32_t x, uint32_t y, uint32_t& word) {
+                        if (!rt0Pitch || x >= draw.t0Width || y >= draw.t0Height || x >= rt0Pitch)
+                            return false;
+                        word = GpuSwap(LoadPhysical(rt0Base + gpu::bars::TexelOffset32(x, y, rt0Pitch, t0.tiled != 0)), uint32_t(t0.endianness));
+                        return true;
+                    };
+                    inkRow = gpu::bars::FirstInkRow(rtexel, draw.t0Width, draw.t0Height);
+                    inks[nextInk++ % 16] = { key, inkRow };
+                    // Each byte's largest value over the picture's first rows,
+                    // to check the alpha byte: once per picture, in every log.
+                    std::string bytes;
+                    for (uint32_t y = 0; y < std::min(8u, draw.t0Height); y++)
+                    {
+                        uint32_t mx[4] = {};
+                        for (uint32_t x = 0; x < draw.t0Width; x++)
+                        {
+                            uint32_t w = 0;
+                            if (rtexel(x, y, w))
+                                for (int b = 0; b < 4; b++)
+                                    mx[b] = std::max(mx[b], (w >> (24 - 8 * b)) & 0xFFu);
+                        }
+                        bytes += std::format(" {:02X}{:02X}{:02X}{:02X}", mx[0], mx[1], mx[2], mx[3]);
+                    }
+                    fprintf(stderr, "[renderer] raise: t0 %08X %ux%u: first ink row %d (each row's largest byte, top byte first:%s)\n", rt0Base,
+                        draw.t0Width, draw.t0Height, inkRow, bytes.c_str());
+                }
+                plan = gpu::bars::PlanRaise(draw, read, admit, gpu::bars::FirstInkV(inkRow, draw.t0Height));
+            }
+            if (plan.fill == gpu::bars::Fill::None && edgePieces)
+                plan = gpu::bars::PlanEdgePiece(draw, read);
             // A flat full-screen layer short of the screen's edges (the fade
-            // to black before a load): stretched to them (gpu/edge_bars.h).
+            // to black before a load), or a dim's column short of a taller
+            // screen's top and bottom (the World Map's, GitHub #137):
+            // stretched to them (gpu/edge_bars.h).
             if (plan.fill == gpu::bars::Fill::None)
                 plan = gpu::bars::PlanLayer(draw, read);
             return plan;
@@ -9496,10 +16732,12 @@ void main()
             const bool backdrop = barPlan.fill == gpu::bars::Fill::Backdrop;
             const bool vignette = barPlan.fill == gpu::bars::Fill::Vignette;
             const bool layer = barPlan.fill == gpu::bars::Fill::Layer;
+            const bool piece = barPlan.fill == gpu::bars::Fill::EdgePiece;
+            const bool raise = barPlan.fill == gpu::bars::Fill::Raise;
             const gpu::bars::Box& box = barPlan.box;
             const uint64_t key = (0x36ull << 56) | (uint64_t(kind) << 40) | (uint64_t(barPlan.rectCount) << 36) |
                 (uint64_t(std::lround(aspectX * 4096.0f)) << 18) | uint64_t(std::lround(aspectY * 4096.0f));
-            static uint64_t loggedKey[7] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
+            static uint64_t loggedKey[9] = { ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull, ~0ull };
             if (loggedKey[kind] != key)
             {
                 loggedKey[kind] = key;
@@ -9507,15 +16745,19 @@ void main()
                 if (barPlan.rectCount)
                     snprintf(fills, sizeof(fills), "fills %u rectangle(s) %s, first [%d,%d)x[%d,%d) (host px)", barPlan.rectCount,
                         backdrop ? "outside it (past the 16:9 band, and the band's overscan rows)"
+                            : piece ? "from its pivot to the screen's edge, its art there stretched"
                             : blackout ? "outside it (past the 16:9 band, and the band's border round it)" : "past the 16:9 band", barPlan.rects[0].x0,
                         barPlan.rects[0].x1, barPlan.rects[0].y0, barPlan.rects[0].y1);
                 else
-                    snprintf(fills, sizeof(fills), "%s", vignette || layer ? "stretched to the screen's edges"
+                    snprintf(fills, sizeof(fills), "%s", raise ? "moved so its art's top is the screen's edge"
+                        : vignette || layer ? "stretched to the screen's edges"
                         : blackout || backdrop ? "fills nothing" : "reaches the screen edge: nothing to fill");
                 LogOnce(key,
                     "edge bars: frame %llu vs_%016llx ps_%016llx: %s (clip x %.3f..%.3f y %.3f..%.3f, colour %08X; view scale x %.4f y %.4f) %s",
                     (unsigned long long)s_frame, (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash,
-                    vignette ? "the Showcase's vignette (clear in the middle)" : layer ? "a full-screen layer short of the screen's edges (a fade)"
+                    raise ? "menu art revealed below the 16:9 band's edge (a raise)"
+                        : piece ? "menu art past the 16:9 band's edge (an edge piece)"
+                        : vignette ? "the Showcase's vignette (clear in the middle)" : layer ? "a layer short of the screen's edges (a fade or a dim)"
                         : backdrop ? "a full-band backdrop (black outside it)"
                         : blackout ? "a black frame" : kind == uint32_t(gpu::bars::Fill::RightBar) ? "the right vid-cam bar" : "the left vid-cam bar",
                     box.x0, box.x1, box.y0, box.y1, barPlan.argb, aspectX, aspectY, fills);
@@ -9523,14 +16765,14 @@ void main()
             // NFSMW_LOG_FRONTEND=1: the first frame of each run of frames
             // with a match, bars and black frames apart (one run per vid-cam
             // scene and per cut; any other is a draw this should not take).
-            static uint64_t lastBarFrame[5] = { ~0ull - 1, ~0ull - 1, ~0ull - 1, ~0ull - 1, ~0ull - 1 };
-            uint64_t& last = lastBarFrame[layer ? 4 : vignette ? 3 : backdrop ? 2 : blackout ? 1 : 0];
+            static uint64_t lastBarFrame[7] = { ~0ull - 1, ~0ull - 1, ~0ull - 1, ~0ull - 1, ~0ull - 1, ~0ull - 1, ~0ull - 1 };
+            uint64_t& last = lastBarFrame[raise ? 6 : piece ? 5 : layer ? 4 : vignette ? 3 : backdrop ? 2 : blackout ? 1 : 0];
             if (logFrontEnd && s_frame != last && s_frame != last + 1)
             {
                 xenos::xe_gpu_texture_fetch_t t0;
                 memcpy(&t0, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0], sizeof(t0));
                 fprintf(stderr, "[frontend] edge bars: matching from frame %llu: %s x %.3f..%.3f y %.3f..%.3f colour %08X blend %08X t0 %08X %ux%u, %u rect(s)\n",
-                    (unsigned long long)s_frame, layer ? "layer" : vignette ? "vignette" : backdrop ? "backdrop" : blackout ? "black frame"
+                    (unsigned long long)s_frame, raise ? "raise" : piece ? "edge piece" : layer ? "layer" : vignette ? "vignette" : backdrop ? "backdrop" : blackout ? "black frame"
                         : kind == uint32_t(gpu::bars::Fill::RightBar) ? "right bar" : "left bar",
                     box.x0, box.x1, box.y0, box.y1, barPlan.argb, s_regs[XE_GPU_REG_RB_BLENDCONTROL0] & 0x1FFF1FFF,
                     (uint32_t(t0.base_address) << 12) & 0x1FFFFFFFu, uint32_t(t0.size_2d.width) + 1, uint32_t(t0.size_2d.height) + 1,
@@ -9538,7 +16780,8 @@ void main()
             }
             last = s_frame;
         };
-        gpu::bars::Plan barPlan;
+        gpu::bars::Plan& barPlan = scratch.barPlan;
+        barPlan = {};
         if (const float s = game::AspectScaleX(), sv = game::AspectScaleY(); s < 1.0f || sv < 1.0f)
         {
             if (const float feX = game::FrontEndScaleX(); feX > 0.0f)
@@ -9547,7 +16790,7 @@ void main()
                 // as the hook left it, no rotation, no projection), and its
                 // vertices are ePolys (32 bytes: x, y, z, colour, uv0, uv1;
                 // written at 0x82445DC8) at vertex fetch constant 95.
-                float c[16];
+                float(&c)[16] = scratch.matrix;
                 memcpy(c, &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X], sizeof(c));
                 const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 95 * 2];
                 if (std::fabs(c[0] - feX) <= feX * 1e-5f && c[1] == 0.0f && c[2] == 0.0f &&
@@ -9785,8 +17028,13 @@ void main()
                     if (const float reachAllY = std::min(-allLoY, allHiY); cover && reachAllY < 1.0f)
                     {
                         // posScale.x and .y alone: about the viewport's centre
-                        // (clip 0,0), as above.
-                        kCover = std::min(1.0f / sv, 1.01f / reachAllY);
+                        // (clip 0,0), as above. Up to kFillEdge / sv, not 1 /
+                        // sv: a layer authored a hair short of the 16:9
+                        // frame's edge (the dialogs' dim, y -0.999..0.995 of
+                        // the band) scaled by 1 / sv alone stopped as short of
+                        // the screen's, and its top rows showed the menu
+                        // undimmed (GitHub #87).
+                        kCover = std::min(gpu::bars::kFillEdge / sv, 1.01f / reachAllY);
                         pc.posScale[0] *= kCover;
                         pc.posScale[1] *= kCover;
                     }
@@ -9855,6 +17103,16 @@ void main()
                             memcpy(pc.posScale, barPlan.posScale, sizeof(pc.posScale));
                         if (barPlan.fill == gpu::bars::Fill::Vignette)
                             memcpy(pc.posScale, barPlan.posScale, sizeof(pc.posScale));
+                        if (barPlan.fill == gpu::bars::Fill::Raise)
+                            memcpy(pc.posScale, barPlan.posScale, sizeof(pc.posScale));
+                        // An edge piece: the draw itself stops at the band's
+                        // edge; its copy (below, after it) fills the rows past.
+                        if (barPlan.fill == gpu::bars::Fill::EdgePiece && barPlan.clipOwn)
+                        {
+                            const gpu::bars::Rect& r = barPlan.own;
+                            scissor.offset = { r.x0, r.y0 };
+                            scissor.extent = { uint32_t(std::max(r.x1 - r.x0, 0)), uint32_t(std::max(r.y1 - r.y0, 0)) };
+                        }
                     }
                     // The edge candidates (above) that still stop short of
                     // the screen's edge after the rules, each distinct line
@@ -9905,7 +17163,9 @@ void main()
                         uint32_t& perT0Edge = perKey[(uint64_t(t0) << 32) | (kind << 3) | edgeCode];
                         if (perT0Edge >= 4)
                             continue;
-                        const std::string action = barPlan.fill == gpu::bars::Fill::Vignette ? std::string("vignette stretched to the screen's edges")
+                        const std::string action = barPlan.fill == gpu::bars::Fill::Raise ? std::string("raised: art top on the screen's edge")
+                            : barPlan.fill == gpu::bars::Fill::EdgePiece ? std::string("edge piece stretched to the screen's edge")
+                            : barPlan.fill == gpu::bars::Fill::Vignette ? std::string("vignette stretched to the screen's edges")
                             : barPlan.fill == gpu::bars::Fill::Layer ? std::string("layer stretched to the screen's edges")
                             : barPlan.rectCount
                             ? std::string(barPlan.fill == gpu::bars::Fill::Backdrop ? "backdrop fill"
@@ -10006,16 +17266,20 @@ void main()
             // cleared to black (gpu::bars::OverscanRows); and the Showcase's
             // vignette leaves a thin border of the garage undimmed all round
             // it: it is stretched to the screen's edges
-            // (gpu::bars::PlanVignette).
+            // (gpu::bars::PlanVignette); the Options hub's graffiti tags
+            // leave a gap of the scene above them: they are raised to the
+            // screen's top (gpu::bars::PlanRaise).
             // A front-end draw as above (the front-end matrix in c0..c3,
             // ePolys at fetch constant 95, read by the vertex shader); nothing
             // is measured, and only one quad gets as far as reading its
             // vertices: over a small t0 its first colour only (a black frame
             // needs black, gpu::bars::Candidate), over a large t0
-            // (gpu::bars::BackdropCandidate, VignetteCandidate) all four.
+            // (gpu::bars::BackdropCandidate, VignetteCandidate,
+            // RaiseCandidate) all four; a raise candidate's picture is read
+            // once for its first ink row (gpu::bars::FirstInkRow).
             if (const float feX = game::FrontEndScaleX(); feX > 0.0f)
             {
-                float c[16];
+                float(&c)[16] = scratch.matrix;
                 memcpy(c, &s_regs[XE_GPU_REG_SHADER_CONSTANT_000_X], sizeof(c));
                 const uint32_t* vf = &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 95 * 2];
                 if (std::fabs(c[0] - feX) <= feX * 1e-5f && c[1] == 0.0f && c[2] == 0.0f &&
@@ -10026,6 +17290,8 @@ void main()
                         (vi.constRelative || (vi.constUsed[0] & 0xFull) == 0xFull);
                     barPlan = planEdgeFills(c, game::FrontEndScaleY(), s, sv, feShader, true);
                     logEdgeFill(barPlan, s, sv);
+                    if (barPlan.fill == gpu::bars::Fill::Raise)
+                        memcpy(pc.posScale, barPlan.posScale, sizeof(pc.posScale));
                     if (barPlan.fill == gpu::bars::Fill::Layer)
                         memcpy(pc.posScale, barPlan.posScale, sizeof(pc.posScale));
                     if (barPlan.fill == gpu::bars::Fill::Vignette)
@@ -10043,6 +17309,8 @@ void main()
         if (game::covers::Enabled())
             LogCovers(count, uint32_t(initiator.prim_type), src, pc.posScale, scissor, w * float(scaleX), h * float(scaleY), float(scaleX),
                 float(scaleY), barPlan);
+        if (sharpMode != gpu::sharp_ui::Mode::Off)
+            NoteSharpRect(count, src, pc.posScale, scissor, w * float(scaleX), h * float(scaleY));
         // NFSMW_LOG_DRAWS=<seconds>: every draw of one frame (target, viewport,
         // scissor, textures, shaders), consecutive duplicates folded.
         if (s_logDrawsNow)
@@ -10054,14 +17322,17 @@ void main()
                     line += std::format(" {}:{:08X}", n, (s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + n * 6 + 1] & 0x1FFFF000u));
             if (barPlan.rectCount)
                 line += std::format(" +edge {} fill x{}", barPlan.fill == gpu::bars::Fill::Backdrop ? "backdrop"
-                    : barPlan.fill == gpu::bars::Fill::Blackout ? "black frame" : "bar", barPlan.rectCount);
+                    : barPlan.fill == gpu::bars::Fill::Blackout ? "black frame" : barPlan.fill == gpu::bars::Fill::EdgePiece ? "edge piece" : "bar",
+                    barPlan.rectCount);
             else if (barPlan.fill == gpu::bars::Fill::Vignette)
                 line += " +vignette stretched";
             else if (barPlan.fill == gpu::bars::Fill::Layer)
                 line += " +layer stretched";
             static std::string last;
             static uint32_t repeats = 0;
-            if (line == last)
+            // (In detail a pass into a small target is never folded: the
+            // bloom's two wide blurs differ only in their constants.)
+            if (line == last && !(s_logDrawDetail && count <= 6 && targetW <= 320))
                 repeats++;
             else
             {
@@ -10070,6 +17341,8 @@ void main()
                 fprintf(stderr, "[draws] %s\n", line.c_str());
                 last = line;
                 repeats = 0;
+                if (s_logDrawDetail && count <= 6)
+                    LogDrawDetail(attached, textureInfos);
             }
         }
         // DIAG (v0.1.5 HFR scoping): NFSMW_HFR_DRAWMATCH=<from s>,<frames>: draw-list stability between consecutive
@@ -10122,7 +17395,14 @@ void main()
         // layouts (same set-0 layout and push-constant range); set 1 is
         // pushed again whenever the layout changes. Compute work and a new
         // command buffer reset it (s_stateEpoch).
-        struct BoundState
+        // One 4 KB page, aligned: every draw compares and stores into it (the
+        // push constants are 116 bytes, copied with 32-byte stores), and a
+        // store that straddles a page boundary waits until every older store
+        // has gone out. On the Steam Machine those are the draw's write-
+        // combined stores into the ring in CPU-mapped VRAM, so in a layout
+        // where `pc` crossed a page each draw waited for them: ~25 % more
+        // command-processor time a draw (found before v0.2.6 shipped).
+        struct alignas(4096) BoundState
         {
             uint64_t epoch = 0;
             VkPipeline pipeline = VK_NULL_HANDLE;
@@ -10131,11 +17411,13 @@ void main()
             uint32_t stencil[6] = {};
             float blend[4] = {}, bias[3] = {};
             uint32_t setOffset = ~0u;
+            VkIndexType indexType = VK_INDEX_TYPE_MAX_ENUM;  // of the ring bound whole (gpu/index_binding.h)
             VkPipelineLayout textureLayout = VK_NULL_HANDLE;
             uint32_t textureCount = ~0u;
-            VkDescriptorImageInfo textures[96];
+            VkDescriptorImageInfo textures[97];
             DrawConstants pc{};
         };
+        static_assert(sizeof(BoundState) <= 4096, "BoundState must fit the one page it is aligned to");
         static BoundState bound;
         // The first draw after a reset sets everything: dynamic state must be
         // set before a draw uses it, whatever the values.
@@ -10145,27 +17427,51 @@ void main()
             bound = BoundState{};
             bound.epoch = s_stateEpoch;
         }
+        // NFSMW_UNTILED_AREA_VERIFY: each command recorded below for the
+        // pass's twins too (TwinReplay), the same but the draw's scissor.
+        // (Kept only while a twin records: nothing is allocated otherwise.)
+        auto twinOp = [](auto&& f) {
+            if (s_twinActive)
+                s_twin.ops.emplace_back(std::forward<decltype(f)>(f));
+        };
         if (fresh || bound.pipeline != pipeline)
         {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.pipelines++;  // NFSMW_CP_STATS
+#endif
             vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
             bound.pipeline = pipeline;
+            twinOp([pipeline] { vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline); });
         }
         if (fresh || memcmp(&bound.viewport, &viewport, sizeof(viewport)) != 0)
         {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.viewports++;
+#endif
             vkCmdSetViewport(s_cmd, 0, 1, &viewport);
             bound.viewport = viewport;
+            twinOp([viewport] { vkCmdSetViewport(s_cmd, 0, 1, &viewport); });
         }
         // The scissor and the push constants are recorded through these, so
         // the bound state always follows what was recorded: the edge-bar
         // copies (below) change both, and a stale cache would skip the next
         // draw's own scissor and clip it to a fill rectangle.
         auto setScissor = [&](const VkRect2D& r) {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.scissors++;
+#endif
             vkCmdSetScissor(s_cmd, 0, 1, &r);
             bound.scissor = r;
         };
         auto pushConstants = [&](const DrawConstants& c) {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.pushConstants++;
+#endif
             vkCmdPushConstants(s_cmd, layout.pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(c), &c);
             bound.pc = c;
+            twinOp([c, pl = layout.pipeline] {
+                vkCmdPushConstants(s_cmd, pl, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(c), &c);
+            });
         };
         if (fresh || memcmp(&bound.scissor, &scissor, sizeof(scissor)) != 0)
             setScissor(scissor);
@@ -10175,6 +17481,9 @@ void main()
             front.stencilref, back.stencilref };
         if (fresh || memcmp(bound.stencil, stencil, sizeof(stencil)) != 0)
         {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.stencils++;
+#endif
             vkCmdSetStencilCompareMask(s_cmd, VK_STENCIL_FACE_FRONT_BIT, front.stencilmask);
             vkCmdSetStencilCompareMask(s_cmd, VK_STENCIL_FACE_BACK_BIT, back.stencilmask);
             vkCmdSetStencilWriteMask(s_cmd, VK_STENCIL_FACE_FRONT_BIT, front.stencilwritemask);
@@ -10182,13 +17491,25 @@ void main()
             vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_FRONT_BIT, front.stencilref);
             vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_BACK_BIT, back.stencilref);
             memcpy(bound.stencil, stencil, sizeof(stencil));
+            twinOp([st = std::to_array(stencil)] {
+                vkCmdSetStencilCompareMask(s_cmd, VK_STENCIL_FACE_FRONT_BIT, st[0]);
+                vkCmdSetStencilCompareMask(s_cmd, VK_STENCIL_FACE_BACK_BIT, st[1]);
+                vkCmdSetStencilWriteMask(s_cmd, VK_STENCIL_FACE_FRONT_BIT, st[2]);
+                vkCmdSetStencilWriteMask(s_cmd, VK_STENCIL_FACE_BACK_BIT, st[3]);
+                vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_FRONT_BIT, st[4]);
+                vkCmdSetStencilReference(s_cmd, VK_STENCIL_FACE_BACK_BIT, st[5]);
+            });
         }
         float blendConstants[4] = { RegF(XE_GPU_REG_RB_BLEND_RED), RegF(XE_GPU_REG_RB_BLEND_GREEN),
             RegF(XE_GPU_REG_RB_BLEND_BLUE), RegF(XE_GPU_REG_RB_BLEND_ALPHA) };
         if (fresh || memcmp(bound.blend, blendConstants, sizeof(blendConstants)) != 0)
         {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.blends++;
+#endif
             vkCmdSetBlendConstants(s_cmd, blendConstants);
             memcpy(bound.blend, blendConstants, sizeof(blendConstants));
+            twinOp([b = std::to_array(blendConstants)] { vkCmdSetBlendConstants(s_cmd, b.data()); });
         }
         float bias[3] = { 0.0f, 0.0f, 0.0f };
         if (depthBias)
@@ -10199,44 +17520,106 @@ void main()
         }
         if (fresh || memcmp(bound.bias, bias, sizeof(bias)) != 0)
         {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.biases++;
+#endif
             vkCmdSetDepthBias(s_cmd, bias[0], bias[1], bias[2]);
             memcpy(bound.bias, bias, sizeof(bias));
+            twinOp([b = std::to_array(bias)] { vkCmdSetDepthBias(s_cmd, b[0], b[1], b[2]); });
         }
 
-#ifdef _WIN32
-        // The constants' slot's set and their offset in it (see s_slotSet0).
-        // `bound` keeps the whole ring offset, which names both, so a skip
-        // never leaves another slot's set bound.
-        VkDescriptorSet set0 = s_slotSets ? s_slotSet0[constantsOffset / kSlotSize] : s_set0;
-        uint32_t dynamicOffset = uint32_t(s_slotSets ? constantsOffset % kSlotSize : constantsOffset);
-        if (fresh || bound.setOffset != uint32_t(constantsOffset))
+        // A vehicle's draw: where a fragment is in guest clip space, from
+        // gl_FragCoord (the host viewport covers the whole target; the final
+        // posScale, after the ultrawide and bar adjustments above, is what
+        // the vertex shader used), for the velocity the pixel shader writes.
+        if (vehicleIndex >= 0 && !markerOnly)
         {
-            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &set0, 1, &dynamicOffset);
-            bound.setOffset = uint32_t(constantsOffset);
+            float* map = reinterpret_cast<float*>(s_ringHost + constantsOffset + kVehicleInfoOffset + 4 * 16);
+            map[0] = 2.0f / (viewport.width * pc.posScale[0]);
+            map[1] = 2.0f / (viewport.height * pc.posScale[1]);
+            map[2] = (-1.0f - pc.posScale[2]) / pc.posScale[0];
+            map[3] = (-1.0f - pc.posScale[3]) / pc.posScale[1];
         }
-#else
-        uint32_t dynamicOffset = uint32_t(constantsOffset);
-        if (fresh || bound.setOffset != dynamicOffset)
+
+        // Relative constant reads and the velocity variants' per-draw data find
+        // their bytes in g_ring (constRel), which a set binds from the ring's
+        // start, or its slot's (s_ringBySlot).
+        if (s_vs->info.constRelative || s_ps->info.constRelative || vehicleIndex >= 0)
+            pc.constRing = RingForShader(constantsOffset);
+#ifdef __ANDROID__
+        if (s_constRing)
+            pc.constRing = RingForShader(constantsOffset);  // NFSMW_CONST_RING: every shader finds them there
+#endif
+        // The constants' slot's set and their offset in it (see s_slotSet0), or
+        // the one set and their offset in the ring. `bound` keeps the whole
+        // ring offset, which names both, so a skip never leaves another slot's
+        // set bound.
+        const VkDescriptorSet set0 = s_slotSets ? s_slotSet0[constantsOffset / kSlotSize] : s_set0;
+        uint32_t dynamicOffset = uint32_t(s_slotSets ? constantsOffset % kSlotSize : constantsOffset);
+        uint32_t setOffset = uint32_t(constantsOffset);
+#ifdef __ANDROID__
+        // NFSMW_CONST_RING=2: the shaders read no constants through set 0's
+        // uniform buffer, so its offset stays 0: bound once (once a slot).
+        if (s_constRing >= 2 && !s_constRingKept.load(std::memory_order_relaxed))
         {
-            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &s_set0, 1, &dynamicOffset);
-            bound.setOffset = dynamicOffset;
+            setOffset -= dynamicOffset;
+            dynamicOffset = 0;
         }
 #endif
+        if (fresh || bound.setOffset != setOffset)
+        {
+#ifdef __ANDROID__
+            gpu::cpstats::g_counts.sets++;
+#endif
+            vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 0, 1, &set0, 1, &dynamicOffset);
+            bound.setOffset = setOffset;
+            twinOp([set0, dynamicOffset, pl = layout.pipeline] {
+                vkCmdBindDescriptorSets(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &set0, 1, &dynamicOffset);
+            });
+        }
 
-        VkWriteDescriptorSet writes[96];
+        VkWriteDescriptorSet(&writes)[97] = scratch.writes;
         uint32_t writeCount = 0;
-        for (uint32_t d = 0; d < 3; d++)
-            for (uint32_t n = 0; n < 32; n++)
+        auto writeSlot = [&](uint32_t d, uint32_t n) {
+            VkWriteDescriptorSet& wds = writes[writeCount++];
+            wds = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            wds.dstBinding = d * 32 + n;
+            wds.descriptorCount = 1;
+            wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            wds.pImageInfo = &textureInfos[d * 32 + n];
+        };
+        if (textureBits)  // NFSMW_CP_TEXTURE_BITS
+        {
+            gpu::slots::ForEachSlot(slotMasks, writeSlot);
+#ifdef __ANDROID__
+            if (gpu::cptune::Verify())  // NFSMW_CP_VERIFY: the 96-slot loop's writes, in order
             {
-                if (!(((layout.vsMasks[d] | layout.psMasks[d]) >> n) & 1))
-                    continue;
-                VkWriteDescriptorSet& wds = writes[writeCount++];
-                wds = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
-                wds.dstBinding = d * 32 + n;
-                wds.descriptorCount = 1;
-                wds.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-                wds.pImageInfo = &textureInfos[d * 32 + n];
+                uint32_t k = 0;
+                bool same = true;
+                for (uint32_t d = 0; d < 3; d++)
+                    for (uint32_t n = 0; n < 32; n++)
+                        if (((layout.vsMasks[d] | layout.psMasks[d]) >> n) & 1)
+                        {
+                            same = same && k < writeCount && writes[k].dstBinding == d * 32 + n && writes[k].pImageInfo == &textureInfos[d * 32 + n];
+                            k++;
+                        }
+                gpu::cptune::g_verify.textureDraws++;
+                if (!same || k != writeCount)
+                    gpu::cptune::g_verify.textureDiffer++;
             }
+#endif
+        }
+        else
+            gpu::slots::ForEachNumber(slotMasks, writeSlot);
+        if (uiMaskInfo.imageView)
+        {
+            VkWriteDescriptorSet& wds = writes[writeCount++];
+            wds = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+            wds.dstBinding = 127;
+            wds.descriptorCount = 1;
+            wds.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+            wds.pImageInfo = &uiMaskInfo;
+        }
         if (writeCount)
         {
             bool same = !fresh && bound.textureLayout == layout.pipeline && bound.textureCount == writeCount;
@@ -10246,11 +17629,27 @@ void main()
                     bound.textures[i].imageLayout == writes[i].pImageInfo->imageLayout;
             if (!same)
             {
+#ifdef __ANDROID__
+                gpu::cpstats::g_counts.pushSets++;
+                gpu::cpstats::g_counts.pushWrites += writeCount;
+#endif
                 s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, layout.pipeline, 1, writeCount, writes);
                 bound.textureLayout = layout.pipeline;
                 bound.textureCount = writeCount;
                 for (uint32_t i = 0; i < writeCount; i++)
                     bound.textures[i] = *writes[i].pImageInfo;
+                if (s_twinActive)
+                {
+                    std::vector<VkWriteDescriptorSet> tw(writes, writes + writeCount);
+                    std::vector<VkDescriptorImageInfo> ti(writeCount);
+                    for (uint32_t i = 0; i < writeCount; i++)
+                        ti[i] = *writes[i].pImageInfo;
+                    twinOp([tw, ti, pl = layout.pipeline]() mutable {
+                        for (size_t i = 0; i < tw.size(); i++)
+                            tw[i].pImageInfo = &ti[i];
+                        s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 1, uint32_t(tw.size()), tw.data());
+                    });
+                }
             }
         }
         if (fresh || memcmp(&bound.pc, &pc, sizeof(pc)) != 0)
@@ -10268,8 +17667,9 @@ void main()
             // 1000). Each submit costs the CP ~20 us on RADV plus a pass
             // restart; every 128 draws was ~25 submits a frame in races.
             static const int64_t starveUs = [] { const char* v = std::getenv("NFSMW_STARVE_SUBMIT_US"); return v ? int64_t(std::atoll(v)) : 1000; }();
-            bool submit = writewatch::g_submitRequested.exchange(false);
-            if (!submit && std::chrono::steady_clock::now() - s_recordStart >= std::chrono::microseconds(starveUs))
+            bool submit = TakeSubmitRequest();
+            const bool requested = submit;  // a guest waits: never held
+            if (!submit && !PassStaysWhole(8) && std::chrono::steady_clock::now() - s_recordStart >= std::chrono::microseconds(starveUs))
             {
                 std::lock_guard lock(s_submitMutex);
                 submit = s_inFlight.size() < 2;
@@ -10277,7 +17677,11 @@ void main()
             if (submit)
             {
                 // Record this draw first: submit right after it.
-                s_submitAfterDraw = true;
+                s_submitAfterDraw = requested ? 2 : 8;
+#ifdef __ANDROID__
+                if (!requested && PassSubmitHold(8))
+                    s_submitAfterDraw = 0;  // NFSMW_PASS_SUBMIT: after the pass instead
+#endif
             }
         }
 
@@ -10286,10 +17690,13 @@ void main()
         if (zpdCount)
         {
             // Weighted by the guest's samples per pixel (its MSAA; the host
-            // renders 1) over host pixels per guest pixel (the render scale).
+            // renders 1, or the cube's 4 with NFSMW_CUBE_AA=msaa) over host
+            // pixels per guest pixel (the render scale): gpu/cube_aa.h.
             const uint64_t segments = s_zpdSegNext;
             // (At 1.5x a host pixel is 4/9 of a guest one: msaa x 4 / 9.)
-            ZpdBeginSegment((1u << uint32_t(surface.msaa_samples)) * scale.PixelsDen(), scale.PixelsNum());
+            const gpu::cube_aa::Weight zpdWeight =
+                gpu::cube_aa::OcclusionWeight(uint32_t(surface.msaa_samples), hostSamples, scale.PixelsNum(), scale.PixelsDen());
+            ZpdBeginSegment(zpdWeight.num, zpdWeight.den);
             s_zpdCounts.draws++;
             if (ZpdLogging())
             {
@@ -10301,18 +17708,57 @@ void main()
                     (unsigned long long)s_frame, (unsigned long long)s_vs->hash, (unsigned long long)s_ps->hash, vertexCount,
                     s_zpdQuery < 0 ? "not counted (this command buffer's queries are used up)"
                         : std::format("{} {}", s_zpdSegNext != segments ? "new segment" : "segment", s_zpdSegNext - 1).c_str(),
-                    (1u << uint32_t(surface.msaa_samples)) * scale.PixelsDen(), scale.PixelsNum(), targets.c_str(), scissor.extent.width,
+                    zpdWeight.num, zpdWeight.den, targets.c_str(), scissor.extent.width,
                     scissor.extent.height, scissor.offset.x, scissor.offset.y);
             }
         }
+        s_submissions[s_slot].draws++;
+        if (s_markers.level)
+            StepDraw(s_vs->hash, s_ps->hash, vertexCount, uint32_t(initiator.prim_type));
+#ifdef __ANDROID__
+        gpu::cpstats::g_counts.drawCalls++;
+        const bool bindOnce = !s_uaVerify && gpu::cptune::g_on.indexBase;
+#else
+        const bool bindOnce = !s_uaVerify && s_indexBase;
+#endif
+        // The ring bound once, the indices found by firstIndex
+        // (gpu/index_binding.h; not with NFSMW_UNTILED_AREA_VERIFY, whose
+        // replays bind at their offsets).
+        uint32_t firstIndex = 0;  // the edge-bar copies' too
         if (useIndices)
         {
-            vkCmdBindIndexBuffer(s_cmd, s_ring, indexOffset, indices16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
-            vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+            const VkIndexType type = indices16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
+            if (!bindOnce || bound.indexType != type)
+            {
+                vkCmdBindIndexBuffer(s_cmd, s_ring, bindOnce ? 0 : indexOffset, type);
+                bound.indexType = bindOnce ? type : VK_INDEX_TYPE_MAX_ENUM;
+#ifdef __ANDROID__
+                gpu::cpstats::g_counts.indexBinds++;
+#endif
+            }
+            if (bindOnce)
+                firstIndex = gpu::indices::First(indexOffset, indices16);
+            vkCmdDrawIndexed(s_cmd, vertexCount, 1, firstIndex, 0, 0);
         }
         else
-        {
             vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
+        if (s_twinActive)
+        {
+            // (A draw not given the whole target keeps the scissor it has
+            // now: the front end's band and rectangles change it above.)
+            s_twinCounts.draws++;
+            if (twinWhole && memcmp(&scissor, &drawScissor, sizeof(VkRect2D)) != 0)
+                LogOnce((0x3Eull << 56) | 2, "untiled area verify: frame %llu: an untiled draw's scissor changed after its cut", (unsigned long long)s_frame);
+            twinOp([twinScissor = twinWhole ? twinScissor : scissor, useIndices, ring = s_ring, indexOffset, i16 = indices16, vertexCount] {
+                vkCmdSetScissor(s_cmd, 0, 1, &twinScissor);
+                if (useIndices)
+                {
+                    vkCmdBindIndexBuffer(s_cmd, ring, indexOffset, i16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                    vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+                }
+                else
+                    vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
+            });
         }
         // Edge bars (above): the same draw again per rectangle, with the
         // stretched posScale and the rectangle as its scissor (inside this
@@ -10340,7 +17786,12 @@ void main()
                 cr[i] = { { { r.x0, r.y0 }, { uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0) } }, 0, 1 };
             }
             if (attachments)
+            {
                 vkCmdClearAttachments(s_cmd, attachments, ca, barPlan.rectCount, cr);
+                twinOp([attachments, n = barPlan.rectCount, cas = std::to_array(ca), crs = std::to_array(cr)] {
+                    vkCmdClearAttachments(s_cmd, attachments, cas.data(), n, crs.data());
+                });
+            }
         }
         else if (barPlan.rectCount)
         {
@@ -10350,18 +17801,23 @@ void main()
             for (uint32_t i = 0; i < barPlan.rectCount; i++)
             {
                 const gpu::bars::Rect& r = barPlan.rects[i];
-                setScissor(VkRect2D{ { r.x0, r.y0 }, { uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0) } });
+                const VkRect2D rect{ { r.x0, r.y0 }, { uint32_t(r.x1 - r.x0), uint32_t(r.y1 - r.y0) } };
+                setScissor(rect);
                 if (useIndices)
-                    vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+                    vkCmdDrawIndexed(s_cmd, vertexCount, 1, firstIndex, 0, 0);  // the draw's own
                 else
                     vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
+                twinOp([rect, useIndices, vertexCount] {
+                    vkCmdSetScissor(s_cmd, 0, 1, &rect);
+                    if (useIndices)
+                        vkCmdDrawIndexed(s_cmd, vertexCount, 1, 0, 0, 0);
+                    else
+                        vkCmdDraw(s_cmd, vertexCount, 1, 0, 0);
+                });
             }
         }
         if (s_submitAfterDraw)
-        {
-            s_submitAfterDraw = false;
-            SubmitRecorded(8);
-        }
+            SubmitRecorded(std::exchange(s_submitAfterDraw, 0));
     }
 
     void Submit()
@@ -10370,9 +17826,64 @@ void main()
             SubmitRecorded(2);
     }
 
+    void SubmitRequested()
+    {
+        if (TakeSubmitRequest() && s_vk)
+            SubmitRecorded(2);
+    }
+
+    void ReportDeviceLost(const char* where)
+    {
+        DeviceLost(where);
+    }
+
+    void MarkPresent(VkCommandBuffer_T* cmd, bool begin, const char* what)
+    {
+        // The presenter's thread only (its frame's number between the two).
+        static uint32_t step = 0;
+        if (!s_markers.level)
+            return;
+        if (begin)
+        {
+            std::lock_guard lock(s_markers.mutex);
+            uint32_t id = gpu::markers::NextId(s_markers.latest.load(std::memory_order_relaxed));
+            gpu::markers::Step& s = s_markers.steps.Put(id);
+            s.id = id;
+            s.kind = gpu::markers::Kind::Present;
+            s.at = report::SessionSeconds();
+            snprintf(s.text, sizeof(s.text), "%s", what);
+            s_markers.latest.store(id, std::memory_order_release);
+            step = id;
+            if (!(s_markerExp & 2))
+                MarkerWrite(cmd, gpu::markers::BegunWord(id), id);
+            if (s_markers.setCheckpoint)
+                s_markers.setCheckpoint(cmd, reinterpret_cast<void*>(uintptr_t(gpu::markers::Checkpoint(id, 0))));
+            return;
+        }
+        // Its own done word, after everything before it in this command
+        // buffer (the renderer's barriers don't order this one's writes).
+        VkMemoryBarrier mb{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+        mb.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
+        MarkerWrite(cmd, gpu::markers::kPresentDoneWord, step);
+    }
+
+    std::string DescribeGpu()
+    {
+        if (!s_vk)
+            return "";
+        std::string text;
+        for (const std::string& l : DescribeInFlight("", true))
+            text += l + "\n";
+        for (const std::string& l : DescribeMarkers(""))
+            text += l + "\n";
+        return text;
+    }
+
     void SubmitIfIdle()
     {
-        if (!s_vk || !s_recording)
+        if (!s_vk || !s_recording || PassStaysWhole(3))
             return;
         size_t inFlight;
         {
@@ -10380,7 +17891,36 @@ void main()
             inFlight = s_inFlight.size();
         }
         if (inFlight < (g_eagerWrites ? 2u : 1u))
+#ifdef __ANDROID__
+            if (!PassSubmitHold(3))  // NFSMW_PASS_SUBMIT: an open pass ends first
+#endif
             SubmitRecorded(3);
+    }
+
+    namespace
+    {
+        // SubmitIfDue's recording age (NFSMW_SUBMIT_AGE_US), microseconds.
+        int64_t SubmitAgeUs()
+        {
+            static const int64_t ageUs = [] { const char* v = std::getenv("NFSMW_SUBMIT_AGE_US"); return v ? int64_t(std::atoll(v)) : 2000; }();
+            return ageUs;
+        }
+    }
+
+    std::optional<std::chrono::steady_clock::time_point> RecordingDue()
+    {
+        if (!s_vk || !s_recording)
+            return std::nullopt;
+#ifdef __ANDROID__
+        // NFSMW_SUBMIT_HOLD: a held recording is due again in 1 ms at the
+        // latest (a park also ends when a submission completes), not at its
+        // age, which has passed.
+        if (s_dueHeld)
+            return std::max(s_recordStart + std::chrono::microseconds(SubmitAgeUs()), std::chrono::steady_clock::now() + std::chrono::milliseconds(1));
+#endif
+        if (PassStaysWhole(4))
+            return PassHeldUntil();
+        return s_recordStart + std::chrono::microseconds(SubmitAgeUs());
     }
 
     void SubmitIfDue()
@@ -10391,7 +17931,7 @@ void main()
         // queue is shallow, or when the recording has aged.
         // Eager writes: nothing waits on the recording, so keep the GPU fed.
         static const uint32_t depth = [] { const char* v = std::getenv("NFSMW_SUBMIT_DEPTH"); return v ? uint32_t(std::atoi(v)) : g_eagerWrites ? 2u : 1u; }();
-        static const int64_t ageUs = [] { const char* v = std::getenv("NFSMW_SUBMIT_AGE_US"); return v ? int64_t(std::atoll(v)) : 2000; }();
+        const int64_t ageUs = SubmitAgeUs();
         if (!s_vk || !s_recording)
             return;
         if (!s_fenceEvents)
@@ -10403,6 +17943,25 @@ void main()
         {
             std::lock_guard lock(s_submitMutex);
             inFlight = s_inFlight.size();
+        }
+#ifdef __ANDROID__
+        // NFSMW_SUBMIT_HOLD (gpu/tiler2.h): an aged recording waits while a
+        // pass is open and the GPU has `depth` submissions or more.
+        s_dueHeld = gpu::tiler2::HoldsDue(gpu::tiler::LevelAt(s_submitHold, s_tilerFrame), s_passActive, inFlight, depth) &&
+            std::chrono::steady_clock::now() - s_recordStart > std::chrono::microseconds(ageUs);
+        if (s_dueHeld)
+        {
+            if (s_dueHeldRecording != s_submissionCounter)
+                s_submitHoldCount++;
+            s_dueHeldRecording = s_submissionCounter;
+            return;
+        }
+#endif
+        if (PassStaysWhole(4))
+        {
+            if (!PassStaysWhole(4, std::chrono::steady_clock::now() >= PassHeldUntil()))
+                SubmitRecorded(4);
+            return;
         }
         if (inFlight < depth || std::chrono::steady_clock::now() - s_recordStart > std::chrono::microseconds(ageUs))
             SubmitRecorded(4);
@@ -10420,9 +17979,13 @@ void main()
 
     void QueueWrite(std::function<void()> write)
     {
+#ifdef __ANDROID__
+        gpu::cptune::Release();  // NFSMW_CP_COPY_REUSE: the guest may move on after this
+#endif
         if (!s_vk || g_eagerWrites)
         {
             write();
+            backoff::NoteGpuProgress();
             return;
         }
         // Attach to the newest submission: the one being recorded (it then
@@ -10447,6 +18010,7 @@ void main()
         {
             lock.unlock();
             write();
+            backoff::NoteGpuProgress();
             return;
         }
         s_submissions[s_inFlight.back()].writes.push_back({ std::move(write) });
@@ -10578,6 +18142,10 @@ void main()
             fetch[1] & 0x1FFFF000u, pitch ? pitch : (width + 31) & ~31u, (fetch[0] >> 31) & 1, (fetch[1] >> 6) & 3,
             fetch[1] & 0x3F, (fetch[3] >> 1) & 0xFFF, width, height, 1, 1, 0, 0, 1, 1 };
         uint32_t frontBytes = pc.pitch * ((height + 31) & ~31u) * 4;
+#ifdef __ANDROID__
+        if (s_cubePairs.now && between == 0.0f)
+            CubePairsWrite(pc.base, frontBytes, pc.pitch, width, height, fetch[1]);  // NFSMW_CUBE_PAIRS (waits for the GPU)
+#endif
         // At host resolution when a scaled resolve wrote it (the game's frames;
         // movies and loading screens drawn at 1x use the 1x image). At 1.5x
         // only a front buffer of whole blocks (even; 1280x720 is).
@@ -10654,17 +18222,87 @@ void main()
             s_frontFixedScale = sc;
         }
         VkPipelineLayout frontLayout = fixedFront ? s_frontFixedLayout : s_frontLayout;
+        StepBegin(gpu::markers::Kind::Present, "the front buffer %08X (%ux%u%s) into the front image (%ux%u%s), for the presenter", pc.base, width,
+            height, pc.tiled ? ", tiled" : "", outW, outH, b ? ", an in-between picture" : "");
         vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, fixedFront ? s_frontFixedPipeline : s_frontPipeline);
         s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, frontLayout, 0, AddSharedParts(w, 4), w);
         vkCmdPushConstants(s_cmd, frontLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(pc), &pc);
         vkCmdDispatch(s_cmd, (outW + 7) / 8, (outH + 7) / 8, 1);
         GuardGpu(pc.base, frontBytes, false, "front buffer");
         FullBarrier();
-#ifdef _WIN32
+        // UI-C: this frame's UI weights for the presenter, the accumulator
+        // cleared for the next (a real picture's only; in-between pictures
+        // keep none).
+        VkImageView uiMaskView = VK_NULL_HANDLE;
+        if (scaled && !b && !s_renderScale.BelowOne() && settings::GetBool(settings::Id::SharpUi) && UiMaskWanted())
+        {
+            s_uiMask.armed = true;  // (the images exist from here on: the draws take the mask-writing variant)
+            if (s_uiMask.live)
+                EnsureUiMaskImages(outW, outH);
+            if (s_uiMask.live && s_uiMask.written)
+            {
+                if (!s_uiMask.pipeline)
+                {
+                    VkDescriptorSetLayoutBinding mb[2] = {
+                        { 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                        { 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+                    };
+                    CreateComputePipeline(kUiMaskGlsl, mb, 2, 2 * sizeof(int32_t), s_uiMask.setLayout, s_uiMask.layout, s_uiMask.pipeline);
+                }
+                Image& out = s_uiMask.out[s_uiMask.next];
+                s_uiMask.next ^= 1;
+                VkDescriptorImageInfo src{ VK_NULL_HANDLE, s_uiMask.accum.view, VK_IMAGE_LAYOUT_GENERAL };
+                VkDescriptorImageInfo dst{ VK_NULL_HANDLE, out.view, VK_IMAGE_LAYOUT_GENERAL };
+                VkWriteDescriptorSet mw[2] = {
+                    { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 0, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &src, nullptr, nullptr },
+                    { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, VK_NULL_HANDLE, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, &dst, nullptr, nullptr },
+                };
+                const int32_t size[2] = { int32_t(outW), int32_t(outH) };
+                StepBegin(gpu::markers::Kind::Compute, "Sharper UI's weights for the presenter (%ux%u)", outW, outH);
+                vkCmdBindPipeline(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_uiMask.pipeline);
+                s_pushDescriptorSet(s_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, s_uiMask.layout, 0, 2, mw);
+                vkCmdPushConstants(s_cmd, s_uiMask.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(size), size);
+                vkCmdDispatch(s_cmd, (outW + 7) / 8, (outH + 7) / 8, 1);
+                FullBarrier();
+                VkClearColorValue zero{};
+                VkImageSubresourceRange range{ VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+                vkCmdClearColorImage(s_cmd, s_uiMask.accum.image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
+                FullBarrier();
+                s_uiMask.written = false;
+                uiMaskView = out.view;
+            }
+            // The next front image's draws: the mask only if the presenter's
+            // UI pass will read it (video::UiMaskUseful; NFSMW_UI_MASK_LAZY).
+            // NFSMW_UI_MASK_LAZY_AB=1 (a diagnostic): lazy on and off by turns
+            // every 4 images (on where the image's number has bit 2 set; the
+            // next real picture is video::SubmittedImages() + 2), so captures
+            // a few frames apart compare the two ways in one session; the
+            // presenter names each capture's image and state.
+            static const bool lazyAb = [] { const char* v = std::getenv("NFSMW_UI_MASK_LAZY_AB"); return v && v[0] == '1'; }();
+            const bool lazyNext = lazyAb ? (((video::SubmittedImages() + 2) >> 2) & 1) != 0 : UiMaskLazy();
+            const bool live = !lazyNext || video::UiMaskUseful(outW, outH);
+            if (live != s_uiMask.live)
+            {
+                static int lines = 0;
+                if (lines++ < 16)
+                    fprintf(stderr, "[renderer] UI mask %s for %ux%u front images (NFSMW_UI_MASK_LAZY: %s)\n", live ? "built" : "skipped",
+                        outW, outH, live ? "the presenter's UI pass applies, or no word yet" : "the presenter's UI pass doesn't apply");
+                if (live)
+                    EnsureUiMaskImages(outW, outH);
+                else if (!s_uiMask.dummy.view)
+                {
+                    s_uiMask.dummy = CreateImage(VK_IMAGE_TYPE_2D, VK_FORMAT_R32_UINT, { 1, 1, 1 }, 1, VK_IMAGE_USAGE_STORAGE_BIT,
+                        VK_IMAGE_VIEW_TYPE_2D, VK_IMAGE_ASPECT_COLOR_BIT);
+                    ToGeneral(s_uiMask.dummy.image, VK_IMAGE_ASPECT_COLOR_BIT, 1);
+                }
+                s_uiMask.written = false;
+                s_uiMask.live = live;
+            }
+        }
         if (s_black.on)
             RecordBlackProbe(front, outW, outH);
-#endif
         SubmitRecorded(7);  // the presenter's blit comes later in queue order
+        video::SubmitUiMask(uiMaskView);  // (null: none for this picture)
         video::SubmitFrontImage(front.image, outW, outH, width, height, between, shift, target);
         // Back at 1x (a live change): the host-resolution image is no longer
         // needed. The presenter has this frame to show instead.
@@ -10726,6 +18364,7 @@ void main()
             region.bufferOffset = at;
             region.imageSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
             region.imageExtent = { width, height, 1 };
+            StepBegin(gpu::markers::Kind::Copy, "a front image capture (NFSMW_CHECK_FRONT), %ux%u", width, height);
             vkCmdCopyImageToBuffer(s_cmd, front.image, VK_IMAGE_LAYOUT_GENERAL, s_ring, 1, &region);
             Flush();
             if (FILE* f = fopen(checkPath.c_str(), "wb"))
@@ -10745,11 +18384,222 @@ void main()
         return true;
     }
 
+    // NFSMW_SHADOW_AB (gpu/shadow_ab.h): the phase's variant, and its frames' GPU time.
+    static void ShadowAbOnSwap()
+    {
+        const auto& plan = gpu::shadow_ab::EnvPlan();
+        if (plan.period <= 0.0)
+            return;
+        ShadowAbState& ab = s_shadowAb;
+        const auto now = std::chrono::steady_clock::now();
+        const size_t n = plan.variants.size();
+        if (!ab.started)
+        {
+            ab.started = true;
+            ab.start = now;
+            ab.ns.assign(n, 0);
+            ab.frames.assign(n, 0);
+            ab.lastExecNs = s_gpuExecNs.load();
+        }
+        const double t = std::chrono::duration<double>(now - ab.start).count();
+        const int64_t phase = int64_t(t / plan.period);
+        // The frame that just ended belonged to the variant in force.
+        const uint64_t exec = s_gpuExecNs.load();
+        if (ab.variant >= 0 && t >= plan.from && t - double(ab.phase) * plan.period >= 0.5)
+        {
+            ab.ns[size_t(ab.variant)] += exec - ab.lastExecNs;
+            ab.frames[size_t(ab.variant)]++;
+        }
+        ab.lastExecNs = exec;
+        if (phase != ab.phase)
+        {
+            if (ab.phase >= 0 && phase % int64_t(n) == 0 && t >= plan.from)
+            {
+                std::string line;
+                for (size_t i = 0; i < n; i++)
+                    line += std::format(" | {}: {} frames, GPU {:.3f} ms", plan.variants[i].name, ab.frames[i],
+                        ab.frames[i] ? double(ab.ns[i]) / 1e6 / double(ab.frames[i]) : 0.0);
+                fprintf(stderr, "[shadowab] t=%.2f totals%s\n", t, line.c_str());
+            }
+            ab.phase = phase;
+            ab.variant = int(phase % int64_t(n));
+            const auto& v = plan.variants[size_t(ab.variant)];
+            gpu::shadow_ab::g_fit.store(v.fit, std::memory_order_relaxed);
+            fprintf(stderr, "[shadowab] t=%.2f phase %lld: %s\n", t, (long long)phase, v.name.c_str());
+        }
+    }
+
+#ifdef __ANDROID__
+    namespace
+    {
+        // gpu/tiler_passes.h's switches in this file: the frame their alt
+        // windows count; at each 120-frame window's start an alt switch's
+        // level for it, and with each [perf] window the counts of those set.
+        void TilerOnSwap(uint64_t frame)
+        {
+            s_tilerFrame = frame;
+            if (frame % gpu::tiler::kAltWindow)
+                return;
+            for (const auto& [name, s] : { std::pair{ "NFSMW_PASS_SUBMIT", s_passSubmit }, std::pair{ "NFSMW_BLOOM_HALF", s_bloomHalf },
+                     std::pair{ "NFSMW_SHADOW_CARRY", s_shadowCarry } })
+                if (s.alt)
+                    fprintf(stderr, "[tiler] %s alt: frames %llu-%llu run with %u\n", name, (unsigned long long)(frame + 1),
+                        (unsigned long long)(frame + gpu::tiler::kAltWindow), gpu::tiler::LevelAt(s, frame));
+            const double n = gpu::tiler::kAltWindow;
+            if (s_passSubmit.level)
+            {
+                static PassSubmitCounts last{};
+                const PassSubmitCounts& c = s_passSubmitCounts;
+                fprintf(stderr, "[tiler] NFSMW_PASS_SUBMIT per frame: %.2f submits held while a pass was open, %.2f sent between passes, "
+                    "%.2f no longer needed, %.2f carried by another submit\n", double(c.held - last.held) / n, double(c.released - last.released) / n,
+                    double(c.dropped - last.dropped) / n, double(c.taken - last.taken) / n);
+                last = c;
+            }
+            if (s_bloomHalf.level)
+            {
+                static uint64_t lastBuilds = 0, lastRefused = 0;
+                std::string verify;
+                if (s_half.verifyCounts)
+                {
+                    uint32_t v[4] = { s_half.verifyCounts[0], s_half.verifyCounts[1], s_half.verifyCounts[2], s_half.verifyCounts[3] };
+                    float worst;
+                    memcpy(&worst, &v[3], 4);
+                    verify = std::format(" | verify: {} builds checked, {} taps (mod 2^32), {} not equal, {} round to another 8-bit value, max "
+                        "|difference| {:.3g} (all so far)", s_half.verifyRuns, v[0], v[1], v[2], worst);
+                }
+                fprintf(stderr, "[tiler] NFSMW_BLOOM_HALF per frame: %.2f half-size images made, %.2f first passes left to fill (their reads "
+                    "didn't fit)%s\n", double(s_half.builds - lastBuilds) / n, double(s_half.refused - lastRefused) / n, verify.c_str());
+                lastBuilds = s_half.builds;
+                lastRefused = s_half.refused;
+            }
+            if (s_shadowCarry.level)
+            {
+                static uint64_t lastCarried = 0, lastRefused = 0;
+                std::string verify;
+                if (s_carry.verify && s_shadowCopyVerifyCounts)
+                {
+                    const uint32_t v[3] = { s_shadowCopyVerifyCounts[0], s_shadowCopyVerifyCounts[1], s_shadowCopyVerifyCounts[2] };
+                    verify = std::format(" | verify: {} carries compared, {} texels (mod 2^32), {} depth differ, {} stencil differ (all so far)",
+                        s_shadowCopyVerifyRuns, v[0], v[1], v[2]);
+                }
+                fprintf(stderr, "[tiler] NFSMW_SHADOW_CARRY per frame: %.2f passes carried a lent depth image's depth, %.2f couldn't (the "
+                    "resolves ran)%s\n", double(s_carry.carried - lastCarried) / n, double(s_carry.refused - lastRefused) / n, verify.c_str());
+                lastCarried = s_carry.carried;
+                lastRefused = s_carry.refused;
+            }
+        }
+
+        // NFSMW_CUBE_PAIRS (gpu/tiler2.h): a pair frame's cube faces and its
+        // front buffer (guest base, bytes, pitch, size, the fetch's second
+        // word: format and endianness), from guest memory once the GPU has
+        // made them, to <external files>/cubepairs/f<frame>_<mode>.bin (the
+        // ranges one after another) and a line each in index.txt.
+        void CubePairsWrite(uint32_t frontBase, uint32_t frontBytes, uint32_t frontPitch, uint32_t width, uint32_t height, uint32_t fetch1)
+        {
+            static uint64_t written = ~0ull;
+            if (written == s_cubePairs.frame || platform::android::GameFolder().empty())
+                return;
+            written = s_cubePairs.frame;
+            Flush();  // (the frame's resolves made: a diagnostic's stall)
+            const std::filesystem::path dir = platform::android::GameFolder().parent_path() / "cubepairs";
+            std::error_code ec;
+            std::filesystem::create_directories(dir, ec);
+            const char* mode = gpu::cube_aa::ModeName(s_cubeAA);
+            const std::string name = std::format("f{}_{}.bin", s_cubePairs.frame, mode);
+            FILE* bin = fopen((dir / name).string().c_str(), "wb");
+            FILE* index = fopen((dir / "index.txt").string().c_str(), "a");
+            if (!bin || !index)
+            {
+                fprintf(stderr, "[tiler] NFSMW_CUBE_PAIRS: can't write %s\n", (dir / name).string().c_str());
+                if (bin)
+                    fclose(bin);
+                if (index)
+                    fclose(index);
+                return;
+            }
+            uint64_t at = 0;
+            auto put = [&](const char* what, uint32_t base, uint32_t bytes, uint32_t pitch, uint32_t w, uint32_t h, uint32_t info) {
+                if (uint64_t(base) + bytes > kGuestPages * 4096ull)
+                    return;
+                // (Copied out first: a large fwrite hands the mapping itself to
+                // write(), which the GPU's memory refuses: 0 bytes written.)
+                const std::vector<uint8_t> copy(s_sharedHost + base, s_sharedHost + base + bytes);
+                fwrite(copy.data(), 1, copy.size(), bin);
+                fprintf(index, "%s %s %s base %08X bytes %u at %llu pitch %u size %ux%u info %08X\n", name.c_str(), mode, what, base, bytes,
+                    (unsigned long long)at, pitch, w, h, info);
+                at += bytes;
+            };
+            for (const CubePairDest& f : s_cubePairs.faces)
+                put("face", f.base, f.bytes, f.pitch, f.width, f.height, f.info);
+            put("front", frontBase & 0x1FFFFFFF, frontBytes, frontPitch, width, height, fetch1);
+            fclose(bin);
+            fclose(index);
+            fprintf(stderr, "[tiler] NFSMW_CUBE_PAIRS: frame %llu (cube %s): %zu faces and the front buffer written to %s\n",
+                (unsigned long long)s_cubePairs.frame, mode, s_cubePairs.faces.size(), (dir / name).string().c_str());
+        }
+
+        // gpu/tiler2.h's switches (NFSMW_SUBMIT_HOLD, NFSMW_RING_SLOT): what
+        // the ring's slots may be filled to in this frame; at each 120-frame
+        // window's start an alt switch's level for it (the [tiler] line
+        // gpu/tiler_passes.h's take), and with each window, either set, the
+        // submits a frame that split passes before: the idle loop's held and
+        // made, the ring's.
+        void Tiler2OnSwap(uint64_t frame)
+        {
+            s_ringSlotFill = gpu::tiler2::RingSlotBytes(gpu::tiler::LevelAt(s_ringSlot, frame));
+            // NFSMW_CUBE_PAIRS: the frame drawn next, a pair frame or not;
+            // the cube's targets for its mode (CubeAAAlt, one frame each).
+            if (s_cubePairs.on)
+            {
+                const int m = gpu::tiler2::CubePairMode(s_cubePairs.first, frame + 1);
+                s_cubePairs.now = m != 0 && s_cubeAAAlt;
+                s_cubePairs.frame = frame + 1;
+                s_cubePairs.faces.clear();
+                if (s_cubePairs.now)
+                {
+                    s_cubePairs.mode = m == 2 ? gpu::cube_aa::Mode::Msaa : gpu::cube_aa::Mode::Supersample;
+                    CubeAAAlt(frame);
+                }
+            }
+            if (frame % gpu::tiler::kAltWindow)
+                return;
+            for (const auto& [name, s] : { std::pair{ "NFSMW_SUBMIT_HOLD", s_submitHold }, std::pair{ "NFSMW_RING_SLOT", s_ringSlot } })
+                if (s.alt)
+                    fprintf(stderr, "[tiler] %s alt: frames %llu-%llu run with %u\n", name, (unsigned long long)(frame + 1),
+                        (unsigned long long)(frame + gpu::tiler::kAltWindow), gpu::tiler::LevelAt(s, frame));
+            if (s_submitHold.level || s_ringSlot.level)
+            {
+                static uint64_t lastHeld = 0;
+                static uint32_t lastDue = 0, lastRing = 0;
+                const double n = gpu::tiler::kAltWindow;
+                fprintf(stderr, "[tiler] NFSMW_SUBMIT_HOLD and NFSMW_RING_SLOT per frame: %.2f idle-loop submits held while a pass was open, "
+                    "%.2f idle-loop submits made, %.2f submits for a full ring (slots %llu MB, filled to %llu MB now)\n",
+                    double(s_submitHoldCount - lastHeld) / n, double(s_submitWhy[4] - lastDue) / n, double(s_submitWhy[1] - lastRing) / n,
+                    (unsigned long long)(kSlotSize >> 20), (unsigned long long)(s_ringSlotFill >> 20));
+                lastHeld = s_submitHoldCount;
+                lastDue = s_submitWhy[4];
+                lastRing = s_submitWhy[1];
+            }
+        }
+    }
+#endif
+
     void OnSwap(uint64_t frame)
     {
+#ifdef __ANDROID__
+        gpu::cptune::Release();  // NFSMW_CP_COPY_REUSE
+        gpu::cptune::OnFrame(frame);  // the switches' levels for this frame's draws (gpu/cp_tune.h)
+#endif
         HfrDrawMatchSwap(frame);  // DIAG (v0.1.5 HFR scoping)
+        ShadowAbOnSwap();
         if (s_vk)
             ApplyLiveSettings();
+        if (s_vk)
+            EvictOverrides();
+        if (s_vk && s_cubeAAAlt && frame % 120 == 0)
+            CubeAAAlt(frame);
+        if (s_vk && s_bloomAlt && frame % s_bloomAltWindow == 0)
+            BloomAlt(frame);
         if (s_uploadLog)
         {
             UploadLog& log = *s_uploadLog;
@@ -10772,6 +18622,20 @@ void main()
             writewatch::SetWriterFrame(frame);
         }
         s_frame = frame;
+        static const bool logRing = std::getenv("NFSMW_LOG_LATENCY") != nullptr;
+        if (logRing && frame % 120 == 0)
+        {
+            static uint64_t told = 0;
+            if (const uint64_t n = s_ringMoreTotal - std::exchange(told, s_ringMoreTotal))
+                fprintf(stderr, "[latency] frame %llu: %llu times in 120 frames a recording went on in the next ring slot, its pass being open\n",
+                    (unsigned long long)frame, (unsigned long long)n);
+        }
+        if (s_still)
+            StillOnSwap(frame);
+#ifdef __ANDROID__
+        TilerOnSwap(frame);  // gpu/tiler_passes.h's switches
+        Tiler2OnSwap(frame);  // gpu/tiler2.h's
+#endif
         if (s_zpdOn)
             ZpdOnSwap(frame);
         if (s_logShadowMap)
@@ -10808,6 +18672,75 @@ void main()
         }
         // NFSMW_LOG_UNTILED_AREA=1: with each [perf] line, whether the toggle
         // was on in its window (=alt: every other one) and what it did.
+        // The [shadow] line (deferred shadow resolves), when any were; with
+        // NFSMW_SHADOW_VERIFY also when a depth copy was compared: above
+        // Shadow Resolution 1x the map is scaled, nothing is deferred, and
+        // the copies are the direct shadow samples' snapshots (the Mac at 2x,
+        // the Steam Machine at 3x), whose counts would otherwise never show.
+        if (frame % 120 == 0 && (s_lendCounts.deferred || s_shadowDefer == 2 || (s_shadowVerify && s_shadowCopyVerifyRuns)))
+        {
+            static LendCounts last;
+            const LendCounts& n = s_lendCounts;
+            std::string verify;
+            if (s_shadowVerifyCounts)
+            {
+                uint32_t v[3] = { s_shadowVerifyCounts[0], s_shadowVerifyCounts[1], s_shadowVerifyCounts[2] };
+                float maxDiff;
+                memcpy(&maxDiff, &v[2], 4);
+                verify = std::format(" | verify: {} resolves recorded, {} texels compared (mod 2^32), {} differ, max |depth - texel| {:.3g} (all so far)",
+                    s_shadowVerifyRuns, v[0], v[1], maxDiff);
+            }
+            if (s_shadowVerify)
+            {
+                uint32_t v[3] = {};
+                if (s_shadowCopyVerifyCounts)
+                    v[0] = s_shadowCopyVerifyCounts[0], v[1] = s_shadowCopyVerifyCounts[1], v[2] = s_shadowCopyVerifyCounts[2];
+                verify += std::format(" | copy verify: {} copies recorded, {} texels compared (mod 2^32), {} depth differ, {} stencil differ"
+                    " | 1600-pitch depth draws: {}, {} stencil-tested (all so far)",
+                    s_shadowCopyVerifyRuns, v[0], v[1], v[2], s_shadowTargetDraws, s_shadowTargetStencilDraws);
+            }
+            fprintf(stderr, "[shadow] %s per frame: %.2f deferred, %.2f fresh images (%.2f copies), runs %.2f texture %.2f guest %.2f vertex, "
+                "%.2f superseded, %.2f dropped (CPU) | %zu pending, %u images%s\n",
+                s_shadowDefer == 2 ? (frame / 120 % 2 == 0 ? "alt: this window on," : "alt: this window off,")
+                                   : n.deferred ? "on," : "nothing deferred (copies checked),",
+                double(n.deferred - last.deferred) / 120, double(n.fresh - last.fresh) / 120, double(n.copies - last.copies) / 120, double(n.textureRuns - last.textureRuns) / 120,
+                double(n.guestRuns - last.guestRuns) / 120, double(n.vertexRuns - last.vertexRuns) / 120,
+                double(n.superseded - last.superseded) / 120, double(n.cpuDropped - last.cpuDropped) / 120, s_lends.size(), s_lendImages,
+                verify.c_str());
+            last = n;
+        }
+        // NFSMW_UNTILED_AREA_VERIFY: with each [perf] line, the passes and
+        // draws drawn again for the twins in its window, and the comparisons
+        // so far (the GPU's counts, a frame or two behind).
+        if (s_uaVerify && frame % 120 == 0)
+        {
+            static TwinCounts last;
+            const TwinCounts& n = s_twinCounts;
+            uint32_t g[8] = {};
+            if (s_twinCompareCounts)
+                for (int i = 0; i < 8; i++)
+                    g[i] = s_twinCompareCounts[i];
+            float maxDiff;
+            memcpy(&maxDiff, &g[7], 4);
+            fprintf(stderr, "[ua-verify] %s per frame: %.1f passes and %.1f draws drawn again, %.1f given the whole target | total: %llu resolves "
+                "compared, %u texels compared (mod 2^32), %u differ (largest difference %g)%s | counted draws with another scissor %llu, twins dropped %llu\n",
+                s_uaVerify == 1 ? "untiled area off in the twins," : s_uaVerify == 2 ? "the targets' scissors, the area and clears off, in the twins,"
+                    : s_uaVerify == 4 ? "the targets' scissors and area, every clear in the pass, in the twins," : "replayed exactly in the twins (control),",
+                double(n.passes - last.passes) / 120,
+                double(n.draws - last.draws) / 120, double(n.wholeScissors - last.wholeScissors) / 120, (unsigned long long)n.resolves, g[0], g[1], maxDiff,
+                g[2] ? std::format(" (the first: target b{} p{}{} at {},{})", g[3] >> 16, (g[3] >> 1) & 0x7FFF, g[3] & 1 ? " depth" : "", g[4], g[5]).c_str() : "",
+                (unsigned long long)n.countedDiffer, (unsigned long long)n.dropped);
+            // The texels kept since the last line: target, x, y, its words, the twin's.
+            static uint32_t printed = 0;
+            for (; s_twinCompareCounts && printed < std::min(g[6], 64u); printed++)
+            {
+                const volatile uint32_t* t = s_twinCompareCounts + 8 + printed * 12;
+                fprintf(stderr, "[ua-verify] differs: frame %llu (or before): target b%u p%u%s at %u,%u: %08X %08X %08X %08X, twin %08X %08X %08X %08X\n",
+                    (unsigned long long)frame, t[0] >> 16, (t[0] >> 1) & 0x7FFF, t[0] & 1 ? " depth" : "", t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8],
+                    t[9], t[10]);
+            }
+            last = n;
+        }
         if (s_logUntiledArea && frame % 120 == 0)
         {
             static UntiledAreaCounts last;
@@ -10816,11 +18749,12 @@ void main()
             const bool on = s_untiledArea == 1 || (s_untiledArea == 2 && (frame - 1) / 120 % 2 == 1);
             fprintf(stderr, "[untiled-area] %s per frame: %.1f untiled draws cut to their viewport, %.1f whole target (%.1f clipping off, "
                 "%.1f no viewport transform, %.1f read past), %.1f nothing inside; %.2f pass restarts | %.1f passes, %.2f Mpx, %.1f MB loaded+stored; "
-                "untiled %.1f passes, %.2f Mpx, %.1f MB | %llu resolves read past (total)\n",
+                "untiled %.1f passes, %.2f Mpx, %.1f MB | %llu resolves read past (total) | clears: %.2f load ops, %.2f in passes (%.2f passes)\n",
                 on ? "on" : "off", per(n.cut, last.cut), per(n.whole, last.whole), per(n.clipOff, last.clipOff), per(n.noViewport, last.noViewport),
                 per(n.wholeArea, last.wholeArea), per(n.empty, last.empty), per(n.restarts, last.restarts), per(n.passes, last.passes),
                 per(n.passPixels, last.passPixels) / 1e6, per(n.passBytes, last.passBytes) / 1e6, per(n.untiledPasses, last.untiledPasses),
-                per(n.untiledPixels, last.untiledPixels) / 1e6, per(n.untiledBytes, last.untiledBytes) / 1e6, (unsigned long long)n.resolvesPast);
+                per(n.untiledPixels, last.untiledPixels) / 1e6, per(n.untiledBytes, last.untiledBytes) / 1e6, (unsigned long long)n.resolvesPast,
+                per(n.loadOpClears, last.loadOpClears), per(n.inPassClears, last.inPassClears), per(n.inPassPasses, last.inPassPasses));
             last = n;
         }
         // NFSMW_LOG_CP_CACHES=1 (or NFSMW_CP_CACHE_VERIFY): the command
@@ -10848,11 +18782,11 @@ void main()
                 pct(d[4], d[0] + d[1]), double(d[6]) / 120, pct(d[7], d[6]), double(d[8]) / 1024 / 120,
                 (unsigned long long)t.mismatches, (unsigned long long)sh.mismatches, (unsigned long long)t.raced);
         }
-        s_pipelineWaitLeftUs = s_pipelineWaitUs;
-        // A loading screen (or movie): wait for pipelines in full for 2 s.
-        if (s_stats.draws - s_drawsAtSwap < 64)
-            s_waitPipelinesUntil = frame + 120;
+        s_pipelineWait.OnSwap(frame, s_stats.draws - s_drawsAtSwap);
         s_drawsAtSwap = s_stats.draws;
+        s_fullWaitUs = 0;
+        if (s_preparingNote.Up() && s_preparingNote.Over(SteadyNs() / 1000))
+            ui::WithdrawToast(PreparingText());  // (another toast may have kept it waiting its turn)
         if (s_pipelineSkips)
         {
             static uint32_t logged = 0;
@@ -10862,6 +18796,8 @@ void main()
             s_stats.pipelineSkips += s_pipelineSkips;
             s_pipelineSkips = 0;
         }
+        if (frame == gpu::store::kFineFrames)
+            StoreFine();
         // New pipelines are saved every 10 s, on a thread of its own: getting a
         // large cache's data and writing it took ~70 ms, a visible stutter
         // when it ran here (the pipeline cache is internally synchronized).
@@ -10891,12 +18827,17 @@ void main()
         }
         if (!s_vk || s_profileFrame < 0)
             return;
-        if (frame == uint64_t(s_profileFrame))
+        if (frame == uint64_t(s_profileFrame) ||
+            (s_profileEvery >= 2 && frame > uint64_t(s_profileFrame) && (frame - uint64_t(s_profileFrame)) % s_profileEvery == 0))
         {
+            s_profiledFrame = frame;
             s_profiling = true;
             s_passInfos.clear();
             s_gapLast = { s_stats.resolves, s_stats.uploads, s_stats.submits, writewatch::GetGuardStats().uploadBytes };
             s_passQueryNext = 0;
+#ifdef __ANDROID__
+            memcpy(s_profileWhyLast, s_submitWhy, sizeof(s_submitWhy));  // ProfileSubmitWhy counts from here
+#endif
             return;
         }
         if (!s_profiling)
@@ -10908,19 +18849,33 @@ void main()
         // where a submission waited).
         double total = 0, between = 0;
         uint64_t lastEnd = 0;
-        fprintf(stderr, "[profile] frame %d: %zu passes\n", s_profileFrame, s_passInfos.size());
+        fprintf(stderr, "[profile] frame %llu: %zu passes\n", (unsigned long long)s_profiledFrame, s_passInfos.size());
         for (const PassInfo& pi : s_passInfos)
         {
             uint64_t ts[2] = {};
             vkGetQueryPoolResults(s_dev, s_passQueries, pi.query, 2, sizeof(ts), ts, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
             double us = ts[1] > ts[0] ? double(ts[1] - ts[0]) * s_timestampPeriod / 1000.0 : 0.0;
             double gap = lastEnd && ts[0] > lastEnd ? double(ts[0] - lastEnd) * s_timestampPeriod / 1000.0 : 0.0;
+#ifdef __ANDROID__
+            // With narrowed barriers (NFSMW_PASS_BARRIER, on by default on
+            // Android) the next pass's start overlaps the last one's end:
+            // then what each adds to the timeline, end to end, is its cost.
+            if (s_passBarrier && lastEnd && ts[1] > lastEnd)
+            {
+                us = double(ts[1] - lastEnd) * s_timestampPeriod / 1000.0;
+                gap = 0.0;
+            }
+#endif
             total += us;
             between += gap;
             if (ts[1] > ts[0])
                 lastEnd = ts[1];
-            fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced)  %s\n",
-                us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, pi.desc.c_str());
+            std::string lrz;
+            if (pi.lrzAlways >= 0 || pi.lrzBlend >= 0)
+                lrz = std::format(" lrz[{}{}{}]", pi.lrzAlways >= 0 ? std::format("zw+always@{}", pi.lrzAlways) : "",
+                    pi.lrzAlways >= 0 && pi.lrzBlend >= 0 ? " " : "", pi.lrzBlend >= 0 ? std::format("zw+blend@{}", pi.lrzBlend) : "");
+            fprintf(stderr, "[profile] %8.1f us  %4u draws  (+%7.1f us before: %u resolves, %u uploads, %u submits, %llu KB synced)  %s%s\n",
+                us, pi.draws, gap, pi.resolves, pi.uploads, pi.submits, (unsigned long long)pi.shadowKB, pi.desc.c_str(), lrz.c_str());
         }
         fprintf(stderr, "[profile] total %.1f us in passes, %.1f us between them\n", total, between);
     }
@@ -10933,8 +18888,31 @@ void main()
         return CompileGlsl(glsl, stages[std::clamp(stage, 0, 2)], log);
     }
 
+    gpu::RenderScale InternalResolutionScale(int32_t setting, uint32_t regionW, uint32_t regionH)
+    {
+        // (s_scaleFixed and s_renderScale are set once, before the menu
+        // can be opened, while NFSMW_RENDER_SCALE holds.)
+        if (s_scaleFixed)
+            return s_renderScale;
+        return WantedRenderScale(setting, regionW, regionH);
+    }
+
+    bool SmoothShadowEdges(int32_t setting)
+    {
+        return gpu::ShadowEdgesSmooth(setting, video::ThisSteamDevice());
+    }
+
+    gpu::RenderScale ShadowResolutionScale(int32_t setting, uint32_t regionW, uint32_t regionH)
+    {
+        if (setting != settings::kShadowResolutionAuto)
+            return gpu::ShadowScale(uint32_t(setting));
+        const gpu::RenderScale scene = InternalResolutionScale(settings::GetInt(settings::Id::InternalResolution), regionW, regionH);
+        return gpu::AutoShadowScale(scene, kAppleGpu, video::ThisSteamDevice(), IntelIntegratedGpu());
+    }
+
     void Shutdown()
     {
+        s_motionVectorAccess = false;
         if (!s_vk)
             return;
         {
@@ -10942,11 +18920,13 @@ void main()
             // cache being saved); drop the queued ones.
             std::unique_lock lock(s_compileMutex);
             s_compileQueue.clear();
+            s_compileLater.clear();
             s_compileCv.wait_for(lock, std::chrono::seconds(2), [] { return s_compileActive == 0; });
             s_compileStopping = true;
         }
         s_compileCv.notify_all();
         SavePipelineCache();
+        StoreFine();
     }
 
     void HitchReport(uint64_t frame, double frameMs, uint32_t vblanks)
@@ -10976,7 +18956,7 @@ void main()
 
         struct Totals
         {
-            uint64_t busyNs, waitNs[CP_WAIT_KINDS], draws, tileSkips, resolves, submits, snapshotBytes, gpuExecNs, gameWaitNs, gamePresentNs,
+            uint64_t busyNs, waitNs[CP_WAIT_KINDS], draws, tileSkips, resolves, submits, snapshotBytes, gpuExecNs, gameWaitNs,
                 allocations, allocationNs;
             writewatch::GuardStats guard;
             uint64_t cpuNs = 0;
@@ -10984,7 +18964,7 @@ void main()
         };
         static Totals last{};
         Totals now{ g_cpBusyNs, {}, s_stats.draws, s_stats.tileSkips, s_stats.resolves, s_stats.submits, s_stats.snapshotBytes,
-            s_gpuExecNs.load(), timeline::g_gameWaitNs.load(), timeline::g_gamePresentNs.load(), s_imageTotals.allocations,
+            s_gpuExecNs.load(), timeline::g_gameWaitNs.load(), s_imageTotals.allocations,
             s_imageTotals.allocationNs, writewatch::GetGuardStats() };
         std::copy(std::begin(g_cpWaitKindNs), std::end(g_cpWaitKindNs), now.waitNs);
         // This (the command processor's) thread's CPU time, and on Linux the
@@ -11041,7 +19021,7 @@ void main()
                 "image memory allocations %llu (%.1f ms), shaders %u (%.1f ms), pipelines %u (%.1f ms), submits %llu (%.1f ms), draws %llu (%llu later tiles), resolves %llu, "
                 "snapshots %.0f KB | guard: %llu faults, %llu stalls (%.1f ms), %llu mprotect (%.1f ms), %.0f KB read back, "
                 "%.0f KB file reads | "
-                "game: longest frame %.1f ms, present %.1f ms, D3D waits %.1f ms | GPU executing %.1f ms\n",
+                "game: longest frame %.1f ms, D3D waits %.1f ms | GPU executing %.1f ms\n",
                 (unsigned long long)frame, frameMs, median, vblanks, busyMs, waitMs, waits[CP_WAIT_THROTTLE], waits[CP_WAIT_REGMEM],
                 waits[CP_WAIT_SHADOW], waits[CP_WAIT_FLUSH], waits[CP_WAIT_PIPELINE], waits[CP_WAIT_SLOT], suspended,
                 std::max(0.0, frameMs - busyMs - waitMs), ms(now.cpuNs - last.cpuNs), preempted, s_hitch.shadowMs, double(g.uploadBytes - lg.uploadBytes) / 1024,
@@ -11053,7 +19033,7 @@ void main()
                 (unsigned long long)(now.resolves - last.resolves), double(now.snapshotBytes - last.snapshotBytes) / 1024,
                 (unsigned long long)(g.faults - lg.faults), (unsigned long long)(g.stalls - lg.stalls), double(g.stallUs - lg.stallUs) / 1000,
                 (unsigned long long)(g.protects - lg.protects), ms(g.protectNs - lg.protectNs), double(g.readbackBytes - lg.readbackBytes) / 1024, double(g.hostWriteBytes - lg.hostWriteBytes) / 1024,
-                gameFrameMs, ms(now.gamePresentNs - last.gamePresentNs), ms(now.gameWaitNs - last.gameWaitNs),
+                gameFrameMs, ms(now.gameWaitNs - last.gameWaitNs),
                 ms(now.gpuExecNs - last.gpuExecNs));
         }
         last = now;
@@ -11083,7 +19063,9 @@ void main()
         MemoryStats m{};
         for (const auto& [key, rt] : s_targets)
         {
-            m.targets += rt->image.bytes;
+            // msImage: the cube's 4-sample image under NFSMW_CUBE_AA=msaa
+            // (0 bytes otherwise); it is the target's memory as well.
+            m.targets += rt->image.bytes + rt->msImage.bytes;
             m.targetCount++;
         }
         for (const auto& [key, t] : s_textures)
@@ -11101,10 +19083,13 @@ void main()
             }
         };
         for (const auto& [key, rt] : s_targets)
+        {
             own(rt->image);
+            own(rt->msImage);
+        }
         for (const auto& [key, t] : s_textures)
             own(t->image);
-        for (const Image* image : { &s_front, &s_frontScaled, &s_frontBetween, &s_frontBetweenScaled, &s_dummy[0], &s_dummy[1], &s_dummy[2], &s_dummyStorage })
+        for (const Image* image : { &s_front, &s_frontScaled, &s_frontBetween, &s_frontBetweenScaled, &s_dummy[0], &s_dummy[1], &s_dummy[2], &s_dummyStorage, &s_dummyVelocity })
             own(*image);
         for (const auto& block : s_blocks)
         {

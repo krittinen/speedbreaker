@@ -15,27 +15,75 @@
 // shared object), and
 // SIGSEGV and SIGBUS go to HandleFault as main.cpp sends them (Windows: a
 // vectored exception handler, as platform/win32/fault.cpp does, and the
-// runtime's own mapping, platform/win32/memory.cpp). Under a second.
+// runtime's own mapping, platform/win32/memory.cpp). Each of those runs also
+// runs with NFSMW_EFFICIENCY=cpsync (PR #93's kCpSync: a store that waits for
+// the GPU asks for its submission once and blocks until a completion), so
+// every case is checked both ways; case 16 is the iPhone's "park storm", case 17
+// the copy of guest memory on a graphics card (shadow mode), case 18 the stores
+// past the watch (Memory::unwatched), with the GPU's copy and without, case 19
+// the shorter way back from that copy, case 20 the question that a store
+// anywhere in the host page answers. A few seconds.
 #include <stdafx.h>
 #include <kernel/write_watch.h>
+#include <gpu/command_processor.h>
+#include <cpu/efficiency.h>
+#include <report/cpu_use.h>
 
 #include <chrono>
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 #ifdef _WIN32
 #include <platform/memory.h>
+#include <timeapi.h>
 #else
 #include <fcntl.h>
 #include <spawn.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#endif
 
 extern char** environ;
 #endif
+
+// The command processor's wake (PR #93's kCpSync): the write watch calls it when
+// it asks for a submission (WaitForGpu); nothing parks in this test, the wakes
+// are counted.
+static std::atomic<int> s_wakes{ 0 };
+namespace gpu
+{
+    void WakeCommandProcessor() { s_wakes++; }
+}
+
+// What write_watch.cpp needs of cpu/efficiency.cpp (efficiency.cpp is not
+// linked): kCpSync on when NFSMW_EFFICIENCY names "cpsync", everything else
+// off; and of report/cpu_use.cpp: the counters, always counting.
+namespace efficiency::detail
+{
+    std::atomic<bool> g_on[kChanges];
+    void Init()
+    {
+        static const bool once = [] {
+            const char* v = std::getenv("NFSMW_EFFICIENCY");
+            g_on[kCpSync].store(v && std::strstr(v, "cpsync"));
+            return true;
+        }();
+        (void)once;
+    }
+}
+namespace cpuuse
+{
+    std::atomic<uint64_t> g_counts[kCounters];
+    bool On() { return true; }
+}
 
 // What write_watch.cpp needs of the runtime's memory: the base and the 0xE
 // window's shift (memory.cpp is not linked).
@@ -93,20 +141,27 @@ static bool MapMemory()
 {
 #ifdef _WIN32
     // The runtime's own: a view must fill its placeholder, so 0xE is unshifted.
-    g_memory.base = platform::MapGuestSpace();
+    g_memory.base = platform::MapGuestSpace(&g_memory.unwatched);
     g_memory.eWindowShift = 0;
-    return g_memory.base != nullptr;
+    return g_memory.base != nullptr && g_memory.unwatched != nullptr;
 #else
     void* reserved = mmap(nullptr, size_t(1) << 32, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (reserved == MAP_FAILED)
         return false;
     g_memory.base = static_cast<uint8_t*>(reserved);
+#ifdef __ANDROID__
+    // Bionic has no shm_open: an anonymous memfd, as memory.cpp makes there.
+    int fd = int(syscall(__NR_memfd_create, "ww-test", MFD_CLOEXEC));
+    if (fd < 0)
+        return false;
+#else
     char name[64];
     snprintf(name, sizeof(name), "/ww-test-%d", int(getpid()));
     int fd = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
     if (fd < 0)
         return false;
     shm_unlink(name);
+#endif
     if (ftruncate(fd, off_t(kPhysicalSize)) != 0)
         return false;
     for (uint32_t window : { 0xA0000000u, 0xC0000000u, 0xE0000000u })
@@ -117,6 +172,10 @@ static bool MapMemory()
         if (mmap(g_memory.base + window, kPhysicalSize - offset, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, off_t(offset)) == MAP_FAILED)
             return false;
     }
+    void* view = mmap(nullptr, kPhysicalSize, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    if (view == MAP_FAILED)
+        return false;
+    g_memory.unwatched = static_cast<uint8_t*>(view);
     return true;
 #endif
 }
@@ -174,13 +233,20 @@ static uint64_t Completed()
     return s_completed;
 }
 
+static std::atomic<int> s_takes{ 0 };  // the times the GPU thread took a submit request (SubmittedStall counts them)
+static std::atomic<uint64_t> s_wanted{ 0 };  // g_submitWanted at the last of them
+
 static void GpuThread()
 {
     while (!s_gpuQuit.load())
     {
         uint64_t target = s_gpuTarget.load();  // before the request: one left from an earlier wait completes no newer target
         if (writewatch::g_submitRequested.exchange(false))
+        {
+            s_wanted = writewatch::g_submitWanted.load();
+            s_takes++;
             Complete(target);
+        }
         std::this_thread::sleep_for(std::chrono::microseconds(20));
     }
 }
@@ -694,11 +760,335 @@ static void UntileBehindRead(Quad h, uint64_t& submission)
     }
 }
 
+// 16) The iPhone's "park storm": a store waits for GPU work that is already
+// submitted (here it completes 30 ms later and nobody needs to ask; the race
+// waited 12-16 ms a frame). With kCpSync the command processor parks: the
+// store asks once (one wake) and blocks until the completion. The old loop
+// (kCpSync off) asks at every 20 us poll, so each time the command processor
+// has taken the request (the GPU thread here, every 20 us) the next poll wakes
+// it again: with it parked, ~18,000 wakes a second on the phone. Off, that is
+// still the loop (today's: it polls anyway). Either way the store goes on once
+// the GPU is done, and a store whose work is NOT submitted yet still gets it
+// submitted at once (every other case here, run both ways).
+static void SubmittedStall(Quad h, uint64_t& submission)
+{
+    const bool sync = efficiency::On(efficiency::kCpSync);
+    printf("store waiting for work already submitted (%s)\n", sync ? "kCpSync: one ask, then blocks" : "the old loop: asks at every poll");
+    Complete(submission);
+    uint64_t use = ++submission;
+    writewatch::GpuRead(h.k(), kGuestPage, use, "test vertices");
+    GpuAnswers(use - 1);  // asked, the GPU thread completes only what came before: the store's submission is already sent
+    auto before = Stats();
+    int wakes = s_wakes.load(), takes = s_takes.load();
+    uint64_t blocks = cpuuse::g_counts[cpuuse::kStallBlock].load(), missed = cpuuse::g_counts[cpuuse::kStallMissed].load();
+    std::thread late([&] { std::this_thread::sleep_for(std::chrono::milliseconds(30)); Complete(use); });
+    auto start = std::chrono::steady_clock::now();
+    Store(h.k(), 28);
+    double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+    late.join();
+    auto after = Stats();
+    wakes = s_wakes.load() - wakes;
+    takes = s_takes.load() - takes;
+    blocks = cpuuse::g_counts[cpuuse::kStallBlock].load() - blocks;
+    missed = cpuuse::g_counts[cpuuse::kStallMissed].load() - missed;
+    printf("  %.1f ms, %d wakes of the command processor, %d takes of the request, %llu blocks, %llu missed\n", ms, wakes, takes,
+        (unsigned long long)blocks, (unsigned long long)missed);
+    CHECK(Completed() >= use, "the store went on before its submission completed");
+    // Whoever takes the request can tell which submission it is for (gpu/pass_cut.h: this one needs no submit).
+    CHECK(takes >= 1 && s_wanted.load() == use, "the request was for %llu, want %llu", (unsigned long long)s_wanted.load(), (unsigned long long)use);
+    CHECK(ms >= 25 && ms < 1000, "the store took %.1f ms (the completion at 30 ms)", ms);
+    CHECK(after.stalls == before.stalls + 1, "%llu stalls, want 1", (unsigned long long)(after.stalls - before.stalls));
+    if (sync)
+    {
+        CHECK(wakes == 1, "%d wakes of the parked command processor, want 1 (asked once)", wakes);
+        CHECK(blocks >= 1 && blocks <= 10 && missed == 0, "%llu blocks (want a few: the completions and the 20 ms backstop), %llu missed", (unsigned long long)blocks,
+            (unsigned long long)missed);
+    }
+    else
+    {
+        // Each time the GPU thread took the request, the old loop's next poll asked again and woke it: at most the last
+        // take (or one under way when the count began) goes without. Counted against the takes, so it holds at any sleep
+        // granularity (the takes come every ~2 ms on Windows, every few tens of us on macOS and Linux).
+        CHECK(wakes >= takes - 1 && takes >= 3, "the old loop woke it %d times for %d takes of the request: it should ask again after each",
+            wakes, takes);
+#ifndef _WIN32
+        // And the old count of 10, kept off Windows: the stand-in takes every few tens of us here, so a loop that asked only
+        // now and then (every 5 ms: 6-8 wakes) falls short.
+        CHECK(wakes >= 10, "the old loop woke it %d times: it should ask at every poll", wakes);
+#else
+        // Not on Windows: at timeBeginPeriod(1) the stand-in's sleep_for(20 us) lasts ~1.9 ms, so the ~30 ms stall has
+        // only ~15-17 takes, too near any count or rate threshold under load, and a loop that asked every 5 ms can't be
+        // told apart there. The check above (every take asked again) is the one that holds at that granularity.
+#endif
+        CHECK(blocks == 0, "%llu blocks without kCpSync", (unsigned long long)blocks);
+    }
+    Complete(submission);
+    writewatch::Rearm();
+}
+
+// 17) Shadow mode: the renderer keeps a copy of guest memory. A resolve that is put
+// off counts as a write to whoever cached its range, but the bytes are the old
+// ones: a copy that was current isn't made again, however often it is put off. A
+// store since is still copied, whether it came before or after, and so is what was
+// never copied; what the GPU wrote stays the GPU's. (Last: nothing ends this mode.)
+// 20) HostPagesWrittenSince: a store anywhere in the range's host pages counts,
+// none outside them, and asking compares nothing, so that an open page stays open.
+static void AnywhereInThePage(Quad h)
+{
+    printf("a store anywhere in the host page\n");
+    // (The host page behind the four guest pages, which on a 4 KB host are a
+    // host page each.)
+    const uint32_t span = std::max<uint32_t>(uint32_t(s_hostPage), 4 * kGuestPage), next = (h.j() & ~(span - 1)) + span;
+    const bool shared = s_hostPage > kGuestPage;
+    uint64_t q = Load(h.k(), kGuestPage);
+    writewatch::Watch(next, kGuestPage);
+    CHECK(!writewatch::HostPagesWrittenSince(h.k() + 8, 16, q), "written, with no store");
+    CHECK(!writewatch::HostPagesWrittenSince(h.k(), 0, 0), "an empty range has a write");
+    Store(next, 1);
+    CHECK(!writewatch::HostPagesWrittenSince(h.k() + 8, 16, q), "a store into the next host page counts");
+    CHECK(writewatch::HostPagesWrittenSince(next - 4, 8, q), "a range that reaches into the written host page");
+    CHECK(!writewatch::HostPagesWrittenSince(next - 4, 4, q), "one that ends before it");
+    auto before = Stats();
+    Store(h.j(), 1);  // (on a 4 KB host a page of its own, not watched)
+    CHECK(writewatch::HostPagesWrittenSince(h.k() + 8, 16, q) == shared, "the neighbour's store: want %d", int(shared));
+    if (s_subpages)
+    {
+        Store(h.j(), 2);
+        Store(h.l(), 3);
+        CHECK(writewatch::HostPagesWrittenSince(h.m(), 4, q), "asked again");
+        const auto after = Stats();
+        CHECK(after.faults == before.faults + 1 && after.snapOpened == before.snapOpened + 1 && after.snapClean == before.snapClean &&
+                after.snapChanged == before.snapChanged,
+            "asking protected the page again: %llu faults, want 1", (unsigned long long)(after.faults - before.faults));
+        // Whoever keeps something of one guest page still gets his answer.
+        CHECK(!writewatch::WrittenSince(h.k(), kGuestPage, q) && writewatch::WrittenSince(h.l(), kGuestPage, q), "the compare after it");
+    }
+    // Watched again, the stores so far are over and done with.
+    q = Load(h.k(), kGuestPage);
+    CHECK(!writewatch::HostPagesWrittenSince(h.k() + 8, 16, q), "written, watched again");
+    Store(h.k(), 4);
+    CHECK(writewatch::HostPagesWrittenSince(h.k() + 8, 16, q), "its own guest page's store");
+    CHECK(!writewatch::HostPagesWrittenSince(0x1FFFFFFC, 4, writewatch::Current()), "the last word of memory");
+}
+
+// Case 18: a word the GPU never reads, stored past the watch
+// (game/buffer_stamps.h) beside data it does read.
+static void StoreUnwatched(uint32_t guest, uint8_t value)
+{
+    *reinterpret_cast<volatile uint8_t*>(g_memory.Unwatched(guest)) = value;
+}
+
+static void PastTheWatch(Quad h, uint64_t& submission)
+{
+    printf("stores past the watch\n");
+    const uint32_t word = h.k() + 0x20;  // beside the data Store() writes
+    CHECK(!g_memory.Unwatched(0x82000000) && !g_memory.Unwatched(0x9FFFFFFC) && !g_memory.Unwatched(0), "only physical memory has the view");
+    CHECK(g_memory.Unwatched(0xA0000000 + word) == g_memory.unwatched + word && g_memory.Unwatched(0xC0000000 + word) == g_memory.unwatched + word &&
+        g_memory.Unwatched(0xE0000000 + word - g_memory.eWindowShift) == g_memory.unwatched + word, "one word in the three windows");
+    CHECK(g_memory.Unwatched(0xBFFFFFFC) == g_memory.unwatched + 0x1FFFFFFC && (g_memory.eWindowShift == 0 || !g_memory.Unwatched(0xFFFFFFFC)), "its end");
+    CHECK(writewatch::MayStoreUnwatched(word), "without the GPU's copy anywhere");
+    Store(h.k(), 1);
+    const uint64_t loaded = Load(h.k(), kGuestPage);
+    const auto before = Stats();
+    StoreUnwatched(0xA0000000 + word, 7);
+    CHECK(*Guest(word) == 7 && *Guest(word, 0xC0000000) == 7, "both see it");
+    CHECK(Stats().faults == before.faults && !writewatch::WrittenSince(h.k(), kGuestPage, loaded), "neither a fault nor a write");
+    // The GPU reads the page: an ordinary store waits for it, this one doesn't.
+    writewatch::GpuRead(h.k(), kGuestPage, ++submission, "vertices");
+    StoreUnwatched(0xC0000000 + word, 8);
+    CHECK(*Guest(word) == 8 && Stats().stalls == before.stalls, "no wait for the GPU");
+    CHECK(!writewatch::WrittenSince(h.k(), kGuestPage, loaded), "still not written");
+    // An ordinary store beside it is seen as ever.
+    GpuAnswers(submission);
+    Store(h.k(), 2);
+    CHECK(Stats().faults > before.faults && writewatch::WrittenSince(h.k(), kGuestPage, loaded), "a store to the data is seen");
+    CHECK(*Guest(word) == 8, "and leaves the word");
+}
+
+// With the GPU's copy of guest memory (after PutOff, which switches it on).
+static void PastTheWatchInCopy(uint8_t* copy, uint32_t base)
+{
+    const uint32_t word = base + 0x20, size = uint32_t(s_hostPage), apart = base + 4 * size;
+    const auto sync = [&](uint32_t at) { CHECK(writewatch::SyncShadow(at, size, 0) == 0, "nothing is in flight"); };
+    const auto count = [&](auto run) { const uint64_t b = Stats().uploadBytes; run(); return Stats().uploadBytes - b; };
+    Store(base, 1);
+    sync(base);
+    CHECK(writewatch::MayStoreUnwatched(word), "no resolve was here");
+    StoreUnwatched(0xA0000000 + word, 7);
+    CHECK(count([&] { sync(base); }) == 0 && copy[word] == 0, "the copy doesn't have the word, and nothing reads it there");
+    // A resolve into part of the page: the copy gets the word first, and comes back with it.
+    writewatch::BeforeResolve(base + size - 64, 64);
+    CHECK(!writewatch::MayStoreUnwatched(word) && !writewatch::MayStoreUnwatched(base + size - 4), "none here from now on");
+    CHECK(writewatch::MayStoreUnwatched(base + size) && writewatch::MayStoreUnwatched(base - 4) && writewatch::MayStoreUnwatched(apart), "its neighbours may");
+    CHECK(count([&] { sync(base); }) == size && copy[word] == 7, "the page is copied once more, the word is %d", copy[word]);
+    writewatch::MarkWritten(base + size - 64, 64, writewatch::Writer::kResolve);
+    copy[base + size - 64] = 9;  // the GPU
+    writewatch::MarkGpuOwned(base + size - 64, 64);
+    CHECK(*Guest(base + size - 64) == 9, "the CPU reads what the GPU wrote");
+    CHECK(*Guest(word) == 7, "and the word as it was stored, not %d", *Guest(word));
+    // The next resolve there costs nothing.
+    CHECK(count([&] { writewatch::BeforeResolve(base + size - 64, 64); sync(base); }) == 0, "nothing new to copy");
+    // Many pages at once, over more than one word of the bits, the ends exact.
+    const uint32_t first = base + 8 * size, pages = 150;
+    writewatch::BeforeResolve(first, pages * size);
+    int wrong = 0;
+    for (uint32_t p = 0; p < pages + 2; p++)
+        wrong += writewatch::MayStoreUnwatched(first + (p - 1) * size) != (p == 0 || p == pages + 1);
+    CHECK(wrong == 0, "%d of %u pages wrong", wrong, pages + 2);
+    writewatch::BeforeResolve(first, 0);
+}
+
+// What the game reads back every frame comes through ordinary memory: the GPU
+// copies it there too (`there`, here with other bytes than in its own copy, so
+// that it shows where a page came from).
+static void ComesBack(uint8_t* copy, uint32_t base, uint64_t submission)
+{
+    const uint32_t page = uint32_t(s_hostPage), size = 4 * page;
+    std::vector<uint8_t> there(size, 60), other(size, 70);
+    // A resolve into the range: `value` in the GPU's copy.
+    const auto resolve = [&](uint8_t value, uint32_t at, uint32_t bytes) {
+        writewatch::MarkWritten(at, bytes, writewatch::Writer::kResolve);
+        memset(copy + at, value, bytes);
+        writewatch::MarkGpuOwned(at, bytes);
+    };
+    const auto read = [](uint32_t at) { return int(*static_cast<volatile uint8_t*>(Guest(at))); };
+
+    CHECK(!writewatch::ReadBackBefore(base, size), "nobody read it back yet");
+    resolve(5, base, size);
+    CHECK(!writewatch::ReadBackBefore(base, size) && !writewatch::BackCopy(base, size), "written, not read; and no copy of it");
+    CHECK(read(base + page) == 5, "out of the GPU's copy: %d", read(base + page));
+    CHECK(writewatch::ReadBackBefore(base, size) && writewatch::ReadBackBefore(base + page, 1), "one page came back");
+    CHECK(!writewatch::ReadBackBefore(base, page) && !writewatch::ReadBackBefore(base + 2 * page, size), "its neighbours didn't");
+
+    // From now on with a copy: in place, then page by page.
+    resolve(6, base, size);
+    writewatch::ComesBackAt(3, base, size, there.data());
+    CHECK(writewatch::BackCopy(base, size) == there.data() && writewatch::BackCopy(base + page + 8, 16) == there.data() + page + 8, "to be read in place");
+    CHECK(!writewatch::BackCopy(base, size + 1) && !writewatch::BackCopy(base - 1, 2) && !writewatch::BackCopy(base, 0), "only what it holds");
+    CHECK(writewatch::AnyGpuOwned(base, size) && Stats().readbackBytes >= page, "that brought nothing back");
+    const uint64_t before = Stats().readbackBytes;
+    there[2 * page] = 61;
+    CHECK(read(base + 2 * page) == 61 && read(base + 2 * page + 1) == 60, "a page out of ordinary memory: %d, %d", read(base + 2 * page), read(base + 2 * page + 1));
+    CHECK(Stats().readbackBytes == before + page, "just that page");
+    CHECK(!writewatch::BackCopy(base, size) && !writewatch::BackCopy(base + 2 * page, 1), "the CPU may write to that page now: not in place");
+    CHECK(writewatch::BackCopy(base, 2 * page) == there.data(), "the others still are");
+
+    // The GPU writes there again: the old copy doesn't count, whole or in part.
+    resolve(7, base, size);
+    CHECK(!writewatch::BackCopy(base, size) && read(base) == 7, "a resolve without a copy: %d", read(base));
+    resolve(8, base, size);
+    writewatch::ComesBackAt(3, base, size, there.data());
+    resolve(9, base + 3 * page, 1);
+    CHECK(!writewatch::BackCopy(base, page) && read(base) == 8 && read(base + 3 * page) == 9, "another one into its last page: %d, %d", read(base), read(base + 3 * page));
+    resolve(8, base + page, 3 * page);
+    writewatch::ComesBackAt(3, base + page, 3 * page, there.data());
+    resolve(9, base, page + 1);
+    CHECK(!writewatch::BackCopy(base + 2 * page, page) && read(base + page) == 9 && read(base + 2 * page) == 8, "one that reaches into it from below: %d, %d",
+        read(base + page), read(base + 2 * page));
+
+    // Only pages the copy holds whole.
+    resolve(10, base, size);
+    writewatch::ComesBackAt(3, base + 64, size - 64, there.data() + 64);
+    CHECK(!writewatch::BackCopy(base + 64, 1) && writewatch::BackCopy(base + page, 1) == there.data() + page, "from the first whole page on");
+    CHECK(read(base) == 10 && read(base + page) == 60, "%d, %d", read(base), read(base + page));
+
+    // One range a slot; a null copy ends it; no such slot.
+    resolve(11, base, size);
+    writewatch::ComesBackAt(3, base, size, there.data());
+    resolve(12, base + size, size);
+    writewatch::ComesBackAt(3, base + size, size, other.data());
+    CHECK(!writewatch::BackCopy(base, size) && read(base) == 11, "its slot went to another range: %d", read(base));
+    CHECK(writewatch::BackCopy(base + size, size) == other.data() && read(base + size) == 70, "that one: %d", read(base + size));
+    writewatch::ComesBackAt(3, base, size, nullptr);
+    writewatch::ComesBackAt(writewatch::kBackSlots, base, size, there.data());
+    CHECK(!writewatch::BackCopy(base + size + page, 1) && read(base + size + page) == 12, "ended: %d", read(base + size + page));
+
+    // Not before the GPU is done.
+    resolve(13, base, size);
+    writewatch::GpuWrite(base, size, submission, "resolve");
+    writewatch::ComesBackAt(0, base, size, there.data());
+    CHECK(!writewatch::BackCopy(base, size), "it's still to be written");
+    Complete(submission);
+    CHECK(writewatch::BackCopy(base, size) == there.data() && read(base) == 60, "done: %d", read(base));
+}
+
+static void PutOff(uint64_t submission)
+{
+    constexpr uint32_t kBase = 0x00100000, kSize = 0x40000, kOther = kBase + kSize, kFresh = kOther + kSize, kEnd = kFresh + kSize;
+    constexpr uint32_t kBeside = 0x400000;  // for PastTheWatchInCopy (up to 158 host pages) and ComesBack
+    printf("put-off resolves and the copy of guest memory\n");
+    static std::vector<uint8_t> copy(kEnd + kBeside);
+    writewatch::EnableShadow(copy.data());
+    uint64_t since = 0;
+    const auto copied = [&](uint32_t base) {
+        const uint64_t before = Stats().uploadBytes, sequence = writewatch::Current();
+        CHECK(writewatch::SyncShadow(base, kSize, since) == 0, "nothing is in flight");
+        since = sequence;
+        return Stats().uploadBytes - before;
+    };
+    const auto at = [&](uint32_t physical) { return int(copy[physical + 100]); };
+    const uint32_t page = kBase + 0x20000;
+
+    Store(page, 1);
+    CHECK(copied(kBase) == kSize && at(page) == 1, "the first copy is of everything");
+    CHECK(copied(kBase) == 0, "nothing was written since");
+    // The control: a resolve that did run (into the copy, which MarkGpuOwned
+    // says and this doesn't) has every page copied again.
+    writewatch::MarkWritten(kBase, kSize, writewatch::Writer::kResolve);
+    CHECK(copied(kBase) == kSize, "after MarkWritten every page is copied");
+    for (int i = 0; i < 3; i++)
+    {
+        const uint64_t sequence = writewatch::Current();
+        const uint64_t written = writewatch::MarkPutOff(kBase, kSize, writewatch::Writer::kResolve);
+        CHECK(writewatch::WrittenSince(kBase, kSize, sequence) && (written == 0 || written > sequence), "a put-off resolve counts as a write");
+        CHECK(writewatch::RangeWrittenSince(kBase, kSize, sequence), "to the range check as well");
+        const uint64_t again = copied(kBase);
+        CHECK(again == 0, "put off, time %d: %llu bytes copied again", i + 1, (unsigned long long)again);
+    }
+    // The page is still watched: a store after it is seen and copied.
+    Store(page, 2);
+    CHECK(copied(kBase) == s_hostPage && at(page) == 2, "a store after a put-off resolve: just its page, now %d", at(page));
+    // A store before it, not copied yet, isn't forgotten.
+    Store(page, 3);
+    writewatch::MarkPutOff(kBase, kSize, writewatch::Writer::kResolve);
+    CHECK(copied(kBase) == s_hostPage && at(page) == 3, "a store before a put-off resolve: just its page, now %d", at(page));
+    // Nor when somebody watches the page again in between (a texture there).
+    Store(page, 6);
+    writewatch::Watch(kBase, kSize);
+    writewatch::MarkPutOff(kBase, kSize, writewatch::Writer::kResolve);
+    CHECK(copied(kBase) == s_hostPage && at(page) == 6, "the same, the page watched again: just its page, now %d", at(page));
+    // Never copied: put off or not, it has to be.
+    since = 0;
+    Store(kOther, 4);
+    writewatch::MarkPutOff(kOther, kSize, writewatch::Writer::kResolve);
+    CHECK(copied(kOther) == kSize && at(kOther) == 4, "what was never copied is, now %d", at(kOther));
+    // Nor written, only watched: the same.
+    since = 0;
+    writewatch::Watch(kFresh, kSize);
+    writewatch::MarkPutOff(kFresh, kSize, writewatch::Writer::kResolve);
+    CHECK(copied(kFresh) == kSize, "what was never written or copied is");
+    // Part of a host page's range: the pages around it are untouched.
+    writewatch::MarkPutOff(kBase, kGuestPage, writewatch::Writer::kResolve);
+    since = 0;
+    CHECK(copied(kBase) == 0, "one guest page put off");
+    // The GPU's own pages stay the newer ones, and the CPU reads them back.
+    copy[page + 100] = 5;
+    writewatch::MarkWritten(kBase, kSize, writewatch::Writer::kResolve);
+    writewatch::MarkGpuOwned(kBase, kSize);
+    writewatch::MarkPutOff(kBase, kSize, writewatch::Writer::kResolve);
+    CHECK(writewatch::AnyGpuOwned(page, kGuestPage) && copied(kBase) == 0, "the GPU's pages aren't copied over");
+    CHECK(*static_cast<volatile uint8_t*>(Guest(page) + 100) == 5, "the CPU reads what the GPU wrote");
+    CHECK(!writewatch::AnyGpuOwned(page, kGuestPage) && copied(kBase) == 0, "and then both are the same");
+    PastTheWatchInCopy(copy.data(), kEnd);
+    ComesBack(copy.data(), kEnd + 0x300000, submission);
+}
+
 static int Run()
 {
     s_subpages = Stats().subpages;
-    printf("host pages %zu KB, NFSMW_WATCH_SUBPAGES %s, %s\n", s_hostPage / 1024, std::getenv("NFSMW_WATCH_SUBPAGES") ? std::getenv("NFSMW_WATCH_SUBPAGES") : "unset",
-        s_subpages ? "in use" : "not in use");
+    printf("host pages %zu KB, NFSMW_WATCH_SUBPAGES %s, %s; kCpSync %s\n", s_hostPage / 1024,
+        std::getenv("NFSMW_WATCH_SUBPAGES") ? std::getenv("NFSMW_WATCH_SUBPAGES") : "unset", s_subpages ? "in use" : "not in use",
+        efficiency::On(efficiency::kCpSync) ? "on" : "off");
     CHECK(!s_subpages || s_hostPage > kGuestPage, "subpages in use with 4 KB host pages");
     // Edge calls: empty ranges must do nothing (Settle has no end before its start).
     writewatch::Settle(0, 0);
@@ -723,14 +1113,34 @@ static int Run()
     UntileGivesUp({ page += 0x10000 }, submission);
     UntileAndGpuWrite({ page += 0x10000 }, submission);
     UntileBehindRead({ page += 0x10000 }, submission);
+    SubmittedStall({ page += 0x10000 }, submission);
+    PastTheWatch({ page += 0x10000 }, submission);
+    AnywhereInThePage({ page += 0x20000 });
     s_gpuQuit.store(true);
     gpu.join();
+    PutOff(submission + 1000);
     printf(g_failures ? "%d failure(s)\n" : "all passed\n", g_failures);
     return g_failures ? 1 : 0;
 }
 
+#ifdef _WIN32
+// As the game does first thing (platform/win32/timer.cpp): 1 ms sleeps, not
+// the ~16 ms tick. Without it the stand-in command processor's 20 us sleeps
+// (GpuThread) last ~11 ms each, and it takes the old loop's requests too
+// seldom for SubmittedStall's count of wakes. Each process of the test
+// (the children too) sets it for itself.
+struct TimerResolution
+{
+    TimerResolution() { timeBeginPeriod(1); }
+    ~TimerResolution() { timeEndPeriod(1); }
+};
+#endif
+
 int main(int, char** argv)
 {
+#ifdef _WIN32
+    const TimerResolution timer;
+#endif
     s_hostPage = size_t(sysconf(_SC_PAGESIZE));
     if (!MapMemory())
     {
@@ -763,10 +1173,14 @@ int main(int, char** argv)
     printf("\n");
     fflush(stdout);
     // Off and on, each in a process of its own (the variable is read once, at
-    // static initialization).
-    for (const char* value : { "0", "1" })
+    // static initialization), each with kCpSync off and on.
+    struct Child { const char* subpages; const char* sync; };
+    for (const Child& c : { Child{ "0", "" }, Child{ "0", "cpsync" }, Child{ "1", "" }, Child{ "1", "cpsync" } })
     {
+        const char* value = c.subpages;
+        const char* sync = c.sync;
         setenv("NFSMW_WATCH_SUBPAGES", value, 1);
+        setenv("NFSMW_EFFICIENCY", sync, 1);
 #ifdef _WIN32
         // This executable again, with the variable in its environment.
         wchar_t self[MAX_PATH];

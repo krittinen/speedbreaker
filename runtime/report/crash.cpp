@@ -30,6 +30,7 @@
 // the crash broke it, PPCFuncMappings names the recompiled functions and the
 // RtlVirtualUnwind walk below gives the frames.
 #include <stdafx.h>
+#include <region/region.h>
 #include "report.h"
 #include "internal.h"
 #include "crash_marker.h"
@@ -42,7 +43,11 @@
 #ifndef _WIN32
 #include <cxxabi.h>
 #include <dlfcn.h>
+#if defined(__ANDROID__)
+#include <report/backtrace_compat.h>
+#else
 #include <execinfo.h>
+#endif
 #endif
 #include <fcntl.h>
 #include <fstream>
@@ -304,17 +309,21 @@ namespace report
 
     namespace detail
     {
-        void BuildSymbols()
+        void BuildSymbols(bool elf)
         {
 #ifdef __linux__
-            std::thread(LoadElfSymbols).detach();
+            if (elf)
+                std::thread(LoadElfSymbols).detach();
+#else
+            (void)elf;
 #endif
             std::vector<GuestSymbol> symbols;
-            for (size_t i = 0; PPCFuncMappings[i].guest != 0; i++)
-                if (PPCFuncMappings[i].host != nullptr)
+            const PPCFuncMapping* const mappings = region::FuncMappings();
+            for (size_t i = 0; mappings[i].guest != 0; i++)
+                if (mappings[i].host != nullptr)
                 {
-                    uintptr_t entry = reinterpret_cast<uintptr_t>(PPCFuncMappings[i].host), body = FollowJump(entry);
-                    symbols.push_back({ body, uint32_t(PPCFuncMappings[i].guest), body != entry });
+                    uintptr_t entry = reinterpret_cast<uintptr_t>(mappings[i].host), body = FollowJump(entry);
+                    symbols.push_back({ body, uint32_t(mappings[i].guest), body != entry });
                 }
             std::sort(symbols.begin(), symbols.end(), [](const GuestSymbol& a, const GuestSymbol& b) { return a.host < b.host; });
             symbols.erase(std::unique(symbols.begin(), symbols.end(), [](const GuestSymbol& a, const GuestSymbol& b) { return a.host == b.host; }),
@@ -361,6 +370,8 @@ namespace report
         {
 #if defined(__APPLE__) && defined(__aarch64__)
             return reinterpret_cast<void*>(static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__pc);
+#elif defined(__APPLE__) && defined(__x86_64__)
+            return reinterpret_cast<void*>(static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__rip);
 #elif defined(__linux__) && defined(__x86_64__)
             return reinterpret_cast<void*>(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
 #elif defined(__linux__) && defined(__aarch64__)
@@ -484,6 +495,11 @@ namespace report
                 out.Str("  (").Str(BaseName(info.dli_fname)).Str("+0x").Hex(shown - reinterpret_cast<uintptr_t>(info.dli_fbase)).Char(')');
 #endif
         }
+    }
+
+    void RefreshGuestSymbols()
+    {
+        detail::BuildSymbols(false);
     }
 
     void PrepareCrashReports()
@@ -716,6 +732,10 @@ namespace report
 #if defined(__APPLE__) && defined(__aarch64__)
         auto* mc = static_cast<ucontext_t*>(context)->uc_mcontext;
         b.Str("[crash] host registers: pc=0x").Hex(mc->__ss.__pc).Str(" lr=0x").Hex(mc->__ss.__lr).Str(" sp=0x").Hex(mc->__ss.__sp).Char('\n');
+#elif defined(__APPLE__) && defined(__x86_64__)
+        auto* mc = static_cast<ucontext_t*>(context)->uc_mcontext;
+        b.Str("[crash] host registers: rip=0x").Hex(uint64_t(mc->__ss.__rip)).Str(" rsp=0x").Hex(uint64_t(mc->__ss.__rsp))
+            .Str(" rbp=0x").Hex(uint64_t(mc->__ss.__rbp)).Char('\n');
 #elif defined(__linux__) && defined(__x86_64__)
         auto& gregs = static_cast<ucontext_t*>(context)->uc_mcontext.gregs;
         b.Str("[crash] host registers: rip=0x").Hex(uint64_t(gregs[REG_RIP])).Str(" rsp=0x").Hex(uint64_t(gregs[REG_RSP]))

@@ -30,10 +30,19 @@ if(WIN32)
 else()
     list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/platform/win32/")
 endif()
+# Android's own (platform/android.cpp) only in the Android build.
+if(NOT ANDROID)
+    list(FILTER RUNTIME_SOURCES EXCLUDE REGEX "/platform/android\\.cpp$")
+endif()
 # Nayuki's QR Code generator (thirdparty/qrcodegen, vendored, C): the
 # download page's code in Check for Updates. Part of the runtime itself, not
 # a library of its own, so the iOS app (scripts/ios/build.sh) links it too.
 list(APPEND RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/qrcodegen/qrcodegen.c)
+# Zstandard single-file decoder (thirdparty/zstd, vendored, C; made with
+# build/single_file_libs/create_single_file_decoder.sh from zstd): for the
+# .zst files of the texture packs (mods/pack_list.h), on every platform.
+# Part of the runtime, same as qrcodegen, so the iOS app links it too.
+list(APPEND RUNTIME_SOURCES ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/zstd/zstddeclib.c)
 if(APPLE)
     # Apple's own glue for macOS and iOS (the thermal state) is
     # Objective-C++ on Foundation alone, platform/apple/*.mm. Built with the
@@ -60,6 +69,12 @@ if(IOS)
     # On iOS the app is linked and signed by Xcode (scripts/ios): the runtime
     # is a static library there, and the app links it with the rest.
     add_library(SpeedBreaker STATIC ${RUNTIME_SOURCES})
+elseif(ANDROID)
+    # On Android the game is libmain.so, which SDL's Java activity
+    # (scripts/android/app) loads and starts at SDL_main (main.cpp includes
+    # SDL_main.h there). scripts/android/build_apk.sh packages it.
+    add_library(SpeedBreaker SHARED ${RUNTIME_SOURCES})
+    set_target_properties(SpeedBreaker PROPERTIES OUTPUT_NAME main)
 else()
     add_executable(SpeedBreaker ${RUNTIME_SOURCES})
 endif()
@@ -164,13 +179,47 @@ set(SB_BUILD_LABEL "" CACHE STRING "A label for a build that goes to other peopl
 if(NOT SB_BUILD_LABEL STREQUAL "" AND NOT SB_BUILD_LABEL MATCHES "^[A-Za-z0-9]+( [A-Za-z0-9]+)*$")
     message(FATAL_ERROR "SB_BUILD_LABEL: letters, digits and single spaces only (it goes into file names): \"${SB_BUILD_LABEL}\"")
 endif()
+# -DSB_RELEASE_TAG=<tag>: the exact tag a release build is published as
+# (NFSMW_BUILD_TAG, the update check's identity for it: update/check.h): its
+# version's "v<version>", and on Windows, whose releases are betas for now,
+# "v<version>-windows-beta.<n>" (or "v<version>" the day Windows leaves beta).
+# Anything else is refused here, and the release scripts (make_app.py,
+# make_bundle.sh, make_zip.py, make_ipa.sh) refuse a release package of a
+# build whose tag doesn't match it. Without one the build is a development
+# build: Check for Updates shows a newer release's page, never Update Now.
+set(SB_RELEASE_TAG "" CACHE STRING "The tag this release build is published as (v<version>; Windows: v<version>-windows-beta.<n>); empty for a development build")
+if(NOT SB_RELEASE_TAG STREQUAL "")
+    string(REPLACE "." "[.]" sb_version_re "${CMAKE_PROJECT_VERSION}")
+    if(WIN32)
+        set(sb_tag_re "^v${sb_version_re}(-windows-beta[.][1-9][0-9]*)?$")
+        set(sb_tag_want "v${CMAKE_PROJECT_VERSION}-windows-beta.<n> (or v${CMAKE_PROJECT_VERSION})")
+    else()
+        set(sb_tag_re "^v${sb_version_re}$")
+        set(sb_tag_want "v${CMAKE_PROJECT_VERSION}")
+    endif()
+    if(NOT SB_RELEASE_TAG MATCHES "${sb_tag_re}")
+        message(FATAL_ERROR "SB_RELEASE_TAG \"${SB_RELEASE_TAG}\" doesn't match this build's version and platform: expected ${sb_tag_want}")
+    endif()
+endif()
 add_custom_target(nfsmw_build_info
     COMMAND ${CMAKE_COMMAND} -DSOURCE_DIR=${CMAKE_SOURCE_DIR} -DOUTPUT=${CMAKE_CURRENT_BINARY_DIR}/generated/build_info.inc
-        -DVERSION=${CMAKE_PROJECT_VERSION} -DBUILD_TYPE=${CMAKE_BUILD_TYPE} "-DLABEL=${SB_BUILD_LABEL}" -P ${CMAKE_CURRENT_SOURCE_DIR}/report/build_info.cmake
+        -DVERSION=${CMAKE_PROJECT_VERSION} -DBUILD_TYPE=${CMAKE_BUILD_TYPE} "-DLABEL=${SB_BUILD_LABEL}" "-DTAG=${SB_RELEASE_TAG}" -P ${CMAKE_CURRENT_SOURCE_DIR}/report/build_info.cmake
     BYPRODUCTS ${CMAKE_CURRENT_BINARY_DIR}/generated/build_info.inc
     VERBATIM)
 add_dependencies(SpeedBreaker nfsmw_build_info)
 
+if(SB_HAVE_PAL_ES)
+    target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompPalEsLib)
+    target_compile_definitions(SpeedBreaker PRIVATE SB_PAL_ES=1)
+endif()
+if(SB_HAVE_PAL_DE)
+    target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompPalDeLib)
+    target_compile_definitions(SpeedBreaker PRIVATE SB_PAL_DE=1)
+endif()
+if(SB_HAVE_PAL_UK)
+    target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompPalUkLib)
+    target_compile_definitions(SpeedBreaker PRIVATE SB_PAL_UK=1)
+endif()
 target_link_libraries(SpeedBreaker PRIVATE NfsmwRecompLib XenonUtilsLite o1heap imgui SDL3::SDL3 Vulkan::Vulkan glslang::glslang glslang::glslang-default-resource-limits ${AVCODEC_LIBRARY} ${AVUTIL_LIBRARY})
 # glslang before 15 (the Steam Frame's 14) keeps the C API's SPIR-V
 # generation in its own library.
@@ -178,10 +227,20 @@ if(TARGET glslang::SPIRV)
     target_link_libraries(SpeedBreaker PRIVATE glslang::SPIRV)
 endif()
 # platform/apple/*.mm (iOS: linked by scripts/ios/build.sh): Foundation, and
-# on macOS AppKit (file_dialog.mm) and CoreFoundation (install/placement.cpp:
-# is a folder in iCloud Drive).
+# on macOS AppKit (file_dialog.mm), CoreFoundation (install/placement.cpp:
+# is a folder in iCloud Drive) and QuartzCore (macos_window.mm: the Metal
+# layer's EDRMetadata).
 if(APPLE AND NOT IOS)
-    target_link_libraries(SpeedBreaker PRIVATE "-framework Foundation" "-framework AppKit" "-framework CoreFoundation")
+    target_link_libraries(SpeedBreaker PRIVATE "-framework Foundation" "-framework AppKit" "-framework CoreFoundation" "-framework QuartzCore")
+endif()
+# Android: logcat (the stderr sink, platform/android.cpp) and the native
+# window and asset APIs.
+# The static libraries' symbols stay inside libmain.so (only SDL_main and
+# JNI need exporting), which is also what lets FFmpeg's aarch64 assembly
+# reach its tables with PC-relative addressing in a shared library.
+if(ANDROID)
+    target_link_libraries(SpeedBreaker PRIVATE log android)
+    target_link_options(SpeedBreaker PRIVATE "-Wl,--exclude-libs,ALL" "-Wl,-Bsymbolic")
 endif()
 target_include_directories(SpeedBreaker SYSTEM PRIVATE ${FFMPEG_INCLUDE_DIR} ${XR}/thirdparty/tomlplusplus/include)
 # Assertions stay on in every build type: ported code marks its unhandled
@@ -236,7 +295,9 @@ if(WIN32)
     # The timer resolution (winmm), crash reports (dbghelp), WaitOnAddress
     # (synchronization), and the shell's known folders (shell32, ole32);
     # FFmpeg's own (avcodec: ole32, user32; avutil: user32, bcrypt).
-    target_link_libraries(SpeedBreaker PRIVATE winmm dbghelp synchronization bcrypt user32 shell32 ole32 advapi32)
+    # winhttp: the update check's transport (update/fetch_windows.cpp).
+    # uuid: the shell link's class and interface IDs (platform/win32/shortcut.cpp).
+    target_link_libraries(SpeedBreaker PRIVATE winmm dbghelp synchronization bcrypt user32 shell32 ole32 advapi32 winhttp uuid)
 endif()
 if(IOS)
     # The CPU level both the iPad Pro (M2) and the iPhone 15 Pro (A17 Pro)

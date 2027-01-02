@@ -19,13 +19,18 @@
 // State translation follows Xenia (BSD): draw_util.cc (viewport, scissor,
 // resolve rectangles) and the Vulkan backend's pipeline cache.
 #pragma once
+#include <gpu/render_scale.h>
+
 #include <cstdint>
 #include <cstdlib>
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <functional>
 #include <string>
 #include <vector>
+
+struct VkCommandBuffer_T;  // (VkCommandBuffer)
 
 namespace gpu::renderer
 {
@@ -47,6 +52,9 @@ namespace gpu::renderer
 
     // Submit recorded work without waiting.
     void Submit();
+    // The same if a guest thread that waits for the GPU has asked for it
+    // (writewatch::g_submitRequested) and needs it (gpu/pass_cut.h).
+    void SubmitRequested();
 
     // Submit only if the GPU has nothing in flight (keeps it fed while
     // letting consecutive batches share one submission otherwise).
@@ -54,9 +62,30 @@ namespace gpu::renderer
     // Idle command processor: submit if the GPU queue is shallow or the
     // recording has aged (NFSMW_SUBMIT_DEPTH, NFSMW_SUBMIT_AGE_US).
     void SubmitIfDue();
+    // The command processor, after SubmitIfDue left a recording unsubmitted
+    // (the queue deep enough, the recording young): when its age makes it
+    // due; none when nothing is recorded. For a parked command processor
+    // (cpu/efficiency.h's kCpSync), which the GPU's completion thread also
+    // wakes (gpu::NoteSubmissionDone) once the queue gets shallower.
+    std::optional<std::chrono::steady_clock::time_point> RecordingDue();
 
     // Submit recorded work and wait until the GPU has finished everything.
     void Flush();
+
+    // VK_ERROR_DEVICE_LOST seen anywhere (`where`: the call and the thread):
+    // logs where the GPU was (the submissions in flight; with GPU markers,
+    // the step it had finished and the one it had begun; the driver's
+    // checkpoints and fault description where it has them), then ends the
+    // game with a crash report. Once: another thread that meets the lost
+    // device waits for the first. A lost device never draws again.
+    [[noreturn]] void ReportDeviceLost(const char* where);
+    // NFSMW_GPU_MARKERS (gpu/gpu_markers.h): the presenter's command buffer
+    // for a frame is a step too: `begin` first in it, then (not `begin`) last.
+    // The presenter's thread; nothing without markers.
+    void MarkPresent(VkCommandBuffer_T* cmd, bool begin, const char* what);
+    // The hang report's GPU lines: the submissions in flight (each fence's
+    // state too) and, with GPU markers, where the GPU is. Any thread.
+    std::string DescribeGpu();
 
     // A CPU-visible effect of the command stream (a fence or memory write, the
     // read pointer): runs on the completion thread once the GPU has finished
@@ -94,6 +123,7 @@ namespace gpu::renderer
     {
         uint64_t draws, skipped, resolves, submits, pipelines, uploads, gpuBusyUs, passes, constantUploads, gpuExecUs, tileSkips, snapshotBytes, shadowWaits, shaderCacheHits, pipelineSkips, lateFrames;
         uint64_t narrowedRanges;  // HFR M3: large vertex ranges copied or guarded as the draw's vertices only
+        uint64_t cutPasses, cutAsked, cutIdle, cutFull;  // passes that went on with one a submit had cut (gpu/pass_cut.h): all, a waiting thread's or packet's, the idle loop's, a full ring slot's
     };
     Stats GetStats();
     // The scaled data path (internal resolution above 1x), totals so far:
@@ -137,6 +167,23 @@ namespace gpu::renderer
     void PublishPerfNumbers(const PerfNumbers& numbers);
     // At exit: persist caches.
     void Shutdown();
+    // The scale Settings > Video > Internal Resolution's `setting` (an
+    // entry's value; kResolutionAuto: Auto) renders a picture covering
+    // regionW x regionH with (video::FrameRegion): what the renderer would
+    // take for it, native rows and columns, Auto's budget and Smooth Motion
+    // included; NFSMW_RENDER_SCALE's for every entry while it is set. For
+    // the menu's labels (video::ResolutionLabel). Any thread.
+    gpu::RenderScale InternalResolutionScale(int32_t setting, uint32_t regionW, uint32_t regionH);
+    // The shadow map's scale Settings > Graphics > Shadow Resolution's
+    // `setting` gives with that picture: Auto's pick (gpu/shadow_auto.h) for
+    // the scene Internal Resolution's current setting renders. For the
+    // menu's Auto label. Any thread.
+    gpu::RenderScale ShadowResolutionScale(int32_t setting, uint32_t regionW, uint32_t regionH);
+    // Whether Settings > Graphics > Shadow Edges' `setting` gives smooth sun
+    // shadow edges on this machine (Auto's pick: gpu/shadow_auto.h). For the
+    // menu's Auto label. Any thread.
+    bool SmoothShadowEdges(int32_t setting);
+    // Raw motion resources and independent consumer demand: gpu/motion_vector_frame.h.
     // GLSL to SPIR-V (glslang, through the shader disk cache): stage 0
     // vertex, 1 fragment, 2 compute. Empty on failure, with `log` set.
     std::vector<uint32_t> CompileShader(const std::string& glsl, int stage, std::string& log);
@@ -155,7 +202,7 @@ namespace gpu::renderer
     // completion instead (one frame in flight: ~45 fps in race on the M1 Pro).
     inline const bool g_eagerWrites = [] { const char* v = std::getenv("NFSMW_EAGER_WRITES"); return !v || v[0] != '0'; }();
 
-    // Command-processor fast paths, all on by default; NFSMW_CP_OPT=<mask>
+    // Command-processor fast paths, on by default; NFSMW_CP_OPT=<mask>
     // keeps only the given ones (0: the plain paths, for A/B checks).
     enum : uint32_t
     {
@@ -166,8 +213,14 @@ namespace gpu::renderer
         CP_OPT_SKIP_REDUNDANT = 16,  // Vulkan state commands skipped when the value is already set
         CP_OPT_TEXTURE_CACHE = 32,   // texture lookups kept per fetch slot (NFSMW_TEXTURE_CACHE=0)
         CP_OPT_SHADER_CACHE = 64,    // IM_LOAD shaders found by address (NFSMW_SHADER_CACHE=0)
+        CP_OPT_PLAIN_REGISTERS = 128, // runs from register 0x2000 on written once, not where the CPU sees them too (register_runs.h)
     };
-    inline const uint32_t g_cpOpt = [] { const char* v = std::getenv("NFSMW_CP_OPT"); return v ? uint32_t(strtoul(v, nullptr, 0)) : ~0u; }();
+#ifdef __ANDROID__
+    constexpr uint32_t kCpOptDefault = ~uint32_t(CP_OPT_PLAIN_REGISTERS);  // that one isn't measured there yet
+#else
+    constexpr uint32_t kCpOptDefault = ~0u;
+#endif
+    inline const uint32_t g_cpOpt = [] { const char* v = std::getenv("NFSMW_CP_OPT"); return v ? uint32_t(strtoul(v, nullptr, 0)) : kCpOptDefault; }();
 
     // Command-processor thread time, for the [perf] line: busy in ring
     // batches, i.e. not blocked (WAIT_REG_MEM, the frame throttle, GPU and

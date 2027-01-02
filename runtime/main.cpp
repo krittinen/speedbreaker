@@ -12,32 +12,50 @@
 #include "kernel/arena.h"
 #include "kernel/memory_status.h"
 #include "kernel/module.h"
+#include "kernel/frame_sync.h"
 #include "kernel/write_watch.h"
 #include "kernel/dispatcher.h"
 #include "cpu/guest_time.h"
 #include <video/presenter.h>
 #include <gpu/renderer.h>
 #include <game/hfr.h>
+#include <game/controller_remap.h>
 #include <hid/input.h>
 #include <cpu/guest_thread.h>
 #include <cpu/host_cpu.h>
+#include <download/download.h>
 #include <install/install_cli.h>
 #include <install/locate.h>
 #include <install/placement.h>
 #include <install/sha256.h>
+#include <mods/mods.h>  // mod downloads: swap on start, mod state
 #include <platform/quit_signals.h>
+#include <region/region.h>
 #include <report/report.h>
 #include <ui/installer_screen.h>
 #include <ui/ui.h>
+#include <update/updater.h>  // the startup check: --after-update, NoteWindowUp
 #include <user/paths.h>
 #include <user/settings.h>
 #include <user/version_check.h>
+#include <game/fixes.h>
+#include <game/language.h>
+#include <game/black_edition.h>
+#include <game/achievements.h>
 
 #include <SDL3/SDL.h>
 #if defined(__APPLE__) && TARGET_OS_IOS
 #include <SDL3/SDL_main.h>  // SDL starts UIKit and calls main() from it
 #include <platform/ios_files.h>
 #include <platform/ios_ui.h>
+#endif
+#ifdef __ANDROID__
+#include <SDL3/SDL_main.h>  // SDL's Java activity loads libmain.so and calls SDL_main
+#include <platform/android.h>
+#include <video/gpu_choice.h>  // why the graphics couldn't start
+#endif
+#ifdef _WIN32
+#include <install/game_shortcut.h>
 #endif
 
 #include <cerrno>
@@ -218,6 +236,23 @@ namespace
         return exact;
     }
 
+    // A game copy set up by hand as the player knows it: ~ for the home
+    // folder; on iOS SpeedBreaker's folder in the Files app (install/locate.h).
+    std::string ShownCopy(const std::filesystem::path& folder)
+    {
+#if defined(__APPLE__) && TARGET_OS_IOS
+        constexpr bool ios = true;
+#else
+        constexpr bool ios = false;
+#endif
+#ifdef _WIN32
+        const char* home = nullptr;  // never HOME on Windows (Git Bash and MSYS2 set it)
+#else
+        const char* home = std::getenv("HOME");
+#endif
+        return install::ShownFolder(folder, home ? home : "", ios, "SpeedBreaker");
+    }
+
 #ifndef _WIN32
 #if defined(__linux__) && defined(__aarch64__)
     // Whether a data abort was a write: ESR_EL1's ISS bit 6 (WnR), which the
@@ -256,6 +291,9 @@ namespace
 #if defined(__APPLE__) && defined(__aarch64__)
         // ESR_EL1 data abort, ISS bit 6: WnR.
         isWrite = (static_cast<ucontext_t*>(context)->uc_mcontext->__es.__esr >> 6) & 1;
+#elif defined(__APPLE__) && defined(__x86_64__)
+        // Page-fault error code, bit 1: the access was a write.
+        isWrite = (static_cast<ucontext_t*>(context)->uc_mcontext->__es.__err & 2) != 0;
 #elif defined(__linux__) && defined(__x86_64__)
         // Page-fault error code, bit 1: the access was a write.
         isWrite = (static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_ERR] & 2) != 0;
@@ -266,6 +304,8 @@ namespace
 #endif
 #if defined(__APPLE__) && defined(__aarch64__)
         writewatch::t_faultPc = reinterpret_cast<const void*>(static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__pc);
+#elif defined(__APPLE__) && defined(__x86_64__)
+        writewatch::t_faultPc = reinterpret_cast<const void*>(static_cast<ucontext_t*>(context)->uc_mcontext->__ss.__rip);
 #elif defined(__linux__) && defined(__x86_64__)
         writewatch::t_faultPc = reinterpret_cast<const void*>(static_cast<ucontext_t*>(context)->uc_mcontext.gregs[REG_RIP]);
 #elif defined(__linux__) && defined(__aarch64__)
@@ -281,6 +321,23 @@ namespace
 #endif
 }
 
+// The installed disc's release, before settings load: a PAL disc's own
+// language (Spanish, German) is the Language row's default there (a
+// settings.toml a save wrote keeps the language it holds). Cheap: the
+// installs' default.xex sizes (install/locate.h).
+static void SetReleaseDefaults(int argc, char** argv)
+{
+    const install::Manifest* manifest = nullptr;
+    if (argc > 1)
+        manifest = install::ManifestForXexFile(argv[1]);
+    else if (std::optional<install::GameInstall> game = install::FindGameInstall())
+        manifest = game->manifest;
+    if (!manifest)
+        return;
+    if (const int32_t language = game::language::DiscLanguage(manifest->region); language >= 0)
+        settings::SetDeviceDefault(settings::Id::GameLanguage, language, std::format("the language of the {} disc", manifest->regionName));
+}
+
 int main(int argc, char** argv)
 {
     // Windows: no drive-error dialogs, UTF-8 in the console
@@ -288,6 +345,11 @@ int main(int argc, char** argv)
     // (platform/timer.h).
     platform::PrepareProcess();
     platform::RaiseTimerResolution();
+#ifdef __ANDROID__
+    // No HOME, no terminal and / as the working folder: the app's own
+    // folders and logcat first (platform/android.h).
+    std::string androidSetup = platform::android::Prepare();
+#endif
 #if defined(__APPLE__) && TARGET_OS_IOS
     // iOS starts an app in /, which it can't write. Relative paths (test
     // output in build/, a ./game/files development copy) mean the app's
@@ -309,6 +371,9 @@ int main(int argc, char** argv)
     const portable::Layout& portableLayout = portable::Detect(install::BundleFolder());
     const int portableError = portable::CheckWritable(portableLayout);
     std::string migrated = MigrateUserFolders() + portable::Describe(portableLayout);
+#ifdef __ANDROID__
+    migrated = androidSetup + migrated;
+#endif
     if (portableError)
         migrated += std::format("[paths] portable mode: {} can't be written ({}): settings and saves won't be kept\n",
             portableLayout.data.string(), strerror(portableError));
@@ -387,6 +452,20 @@ int main(int argc, char** argv)
     // Ctrl+Break in a console build's console): before SDL starts, which
     // leaves them to us.
     quitsignals::Install();
+#ifdef __ANDROID__
+    // A return from main() ends the process, as the quit paths do. SDL's
+    // activity would only close, and the process stay in memory until the next
+    // tap on the app's icon, when SDL ends it and Android starts a new one.
+    // (Before the marker's guard below, so that it runs after it.)
+    struct EndProcessOnReturn
+    {
+        ~EndProcessOnReturn()
+        {
+            report::FlushLog();
+            std::_Exit(0);
+        }
+    } endProcessOnReturn;
+#endif
     // From here on a return from main() is a clean end too (an unknown
     // option, a cancelled install, a XEX that can't be read): the session's
     // crash marker goes (report.h). The quit paths' std::_Exit runs no
@@ -396,6 +475,18 @@ int main(int argc, char** argv)
         ~ClearMarkerOnReturn() { report::ClearCrashMarker(); }
     } clearMarkerOnReturn;
 
+    // --after-update [<pid>]: this start is an update's restart (the
+    // updater's relaunch, update/updater.h): no startup check, the update
+    // just checked. The rest of the command line is as without it.
+    if (argc > 1 && std::strcmp(argv[1], "--after-update") == 0)
+    {
+        int skip = argc > 2 && argv[2][0] >= '0' && argv[2][0] <= '9' ? 2 : 1;
+        fprintf(stderr, "[runtime] started after an update%s%s\n", skip == 2 ? " from pid " : "", skip == 2 ? argv[2] : "");
+        update::NoteAfterUpdate();
+        argv[skip] = argv[0];
+        argv += skip;
+        argc -= skip;
+    }
     // Anything else starting with '-' is a mistake, not a XEX path.
     if (argc > 1 && argv[1][0] == '-')
     {
@@ -423,6 +514,7 @@ int main(int argc, char** argv)
         settings::SetDeviceDefault(settings::Id::FrameRate, older ? 30 : settings::kFrameRateAuto, "an iPhone, " + gpu);
     }
 #endif
+    SetReleaseDefaults(argc, argv);
     bool settingsLoaded = settings::Load();
     hfr::Init();  // Smooth Motion, for this run
     // Which version ran last: a line in the log (so a bug report shows when a
@@ -432,6 +524,8 @@ int main(int argc, char** argv)
     std::string lastVersion;  // the last session's ("": not known)
     if (settingsLoaded)
     {
+        // Before the version is recorded: it reads the last one (GitHub #90).
+        settings::MigrateShadowResolution();
         std::string last = lastVersion = settings::LastVersion();
         versionChange = version::Classify(last, settings::FileFound(), report::Version());
         fprintf(stderr, "[version] %s\n", version::Describe(versionChange, last, report::Version()).c_str());
@@ -457,6 +551,22 @@ int main(int argc, char** argv)
             "driver: update your graphics driver and try again.\n\nThe game's log is in %LOCALAPPDATA%\\SpeedBreaker\\logs.",
             "SpeedBreaker", MB_OK | MB_ICONERROR | MB_SETFOREGROUND);
         fprintf(stderr, "[runtime] message box closed (%d)\n", answer);
+        return 1;
+    }
+#endif
+#ifdef __ANDROID__
+    // An app has no console either: without this it would close without a
+    // word (nothing installed yet), or play on behind a black screen.
+    // Android's own dialog, which needs none of the game's graphics, says
+    // what the phone lacks.
+    if (const char* headless = std::getenv("NFSMW_HEADLESS"); !windowed && !(headless && headless[0] == '1'))
+    {
+        const video::GpuProblemText message = video::DescribeGpuProblem(video::StartupProblem(), report::VersionString(),
+            platform::android::DeviceLine());
+        fprintf(stderr, "[runtime] no window: a message says so, then the game ends: %s. %s\n", message.title.c_str(), message.text.c_str());
+        report::FlushLog();
+        const bool shown = SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, message.title.c_str(), message.text.c_str(), nullptr);
+        fprintf(stderr, "[runtime] the message %s\n", shown ? "was closed" : SDL_GetError());
         return 1;
     }
 #endif
@@ -491,6 +601,8 @@ int main(int argc, char** argv)
                 while (kill(lifeline, 0) == 0 || errno != ESRCH)
                     std::this_thread::sleep_for(std::chrono::milliseconds(500));
                 fprintf(stderr, "[runtime] launcher (pid %d) is gone: exiting\n", int(lifeline));
+                FrameSyncShutdown();
+                download::Shutdown();
                 if (settings::Dirty())
                     settings::Save();
                 gpu::renderer::Shutdown();
@@ -502,22 +614,54 @@ int main(int argc, char** argv)
 
     std::filesystem::path xexPath;
     std::string gameOrigin;  // for the system summary
+    // Game copies set up by hand (NFSMW_GAME_DIR, ./game/files) passed over
+    // for missing or wrong-sized files (install/locate.h): the log names the
+    // files; the player is told on the installer screen, or by a toast when
+    // the game starts from its install instead.
+    std::vector<install::CopyCheck> incomplete;
     if (argc > 1)
     {
         // A specific XEX (development): its folder is the disc, unless
         // NFSMW_GAME_DIR says otherwise.
         xexPath = argv[1];
         if (!std::getenv("NFSMW_GAME_DIR"))
+        {
             SetGamePath(std::filesystem::absolute(xexPath).parent_path());
+            // Run as named, whatever the folder holds; the log says what it
+            // lacks against the disc its default.xex is (ManifestForXexFile:
+            // the Spanish and UK ones share a size).
+            if (const install::Manifest* manifest = install::ManifestForXexFile(xexPath))
+                if (install::CopyCheck check = install::CheckCopy(GetGamePath(), *manifest); !check.Whole())
+                    fprintf(stderr, "[install] %s lacks files of the %.*s disc (%zu missing, %zu the wrong size; the first: %s): "
+                        "run anyway, as the XEX was named on the command line\n", GetGamePath().string().c_str(),
+                        int(manifest->regionName.size()), manifest->regionName.data(), check.missing.size(),
+                        check.wrongSize.size(), check.missing.empty() ? check.wrongSize[0].path.c_str() : check.missing[0].c_str());
+        }
         gameOrigin = "the XEX on the command line";
     }
-    else if (std::optional<install::GameInstall> game = install::FindGameInstall())
+    else if (std::optional<install::GameInstall> game = install::FindGameInstall(install::GameManifest(), &incomplete))
     {
         SetGamePath(game->path);
         xexPath = game->xex;  // as spelled on disk
         gameOrigin = game->origin == install::InstallOrigin::Environment ? "NFSMW_GAME_DIR"
             : game->origin == install::InstallOrigin::Development ? "./game/files"
             : game->marker ? "installed by the game's installer" : "installed";
+        // A copy set up by hand came first but isn't whole: the game started
+        // from the next one found; the player put that copy there to use it.
+        for (const install::CopyCheck& check : incomplete)
+            if (std::string notice = install::DescribeIncompleteCopy(check, ShownCopy(check.path), false); !notice.empty())
+            {
+                fprintf(stderr, "[install] %s\n", notice.c_str());
+                if (windowed)
+                    ui::Toast(notice, 12.0);
+            }
+#ifdef _WIN32
+        // An update unpacked into a new folder: SpeedBreaker's shortcuts (in
+        // the game folder, on the desktop) follow the SpeedBreaker.exe that
+        // runs (install/game_shortcut.h).
+        if (game->origin == install::InstallOrigin::User)
+            install::RefreshShortcuts(game->path);
+#endif
 #if defined(__APPLE__) && TARGET_OS_IOS
         // The installer keeps its install out of iCloud and computer backups,
         // but one made by an earlier build wasn't: mark it now (the same mark
@@ -535,8 +679,13 @@ int main(int argc, char** argv)
     }
     else if (windowed)
     {
-        // First run: install from the player's disc image.
-        std::optional<std::filesystem::path> installed = ui::RunInstaller([] { return video::RunFrame(); });
+        // First run: install from the player's disc image. A copy set up by
+        // hand that isn't whole is said at the top of the page.
+        std::string notice;
+        for (const install::CopyCheck& check : incomplete)
+            if (std::string line = install::DescribeIncompleteCopy(check, ShownCopy(check.path), true); !line.empty())
+                notice += (notice.empty() ? "" : "\n") + line;
+        std::optional<std::filesystem::path> installed = ui::RunInstaller([] { return video::RunFrame(); }, notice);
         if (!installed)
         {
             if (settings::Dirty())
@@ -576,12 +725,59 @@ int main(int argc, char** argv)
     // Which game files this is, then the whole system summary for the log.
     {
         std::string sha = install::ToHex(install::Sha256Of(file.data(), file.size()));
-        const install::Manifest& manifest = install::GameManifest();
+        const install::Manifest* known = install::ManifestForXexHash(sha);
+        const install::Manifest& manifest = known ? *known : install::GameManifest();
         report::SetSystemItem("Game", std::format("{} ({}); default.xex {} bytes, SHA-256 {} ({}); manifest {}",
-            GetGamePath().string(), gameOrigin, file.size(), sha, sha == manifest.Xex().sha256 ? "the supported version" : "NOT the supported version",
+            GetGamePath().string(), gameOrigin, file.size(), sha,
+            known ? std::format("a supported version: {}", manifest.regionName) : std::string("NOT a supported version"),
             manifest.version));
+        // That release's own recompiled code and addresses (region/region.h).
+        region::Release release = region::Release::Usa;
+        if (known && region::FromId(known->region, release) && release != region::Release::Usa)
+        {
+            if (!region::Available(release))
+            {
+                fprintf(stderr, "[runtime] %s is the %.*s release's default.xex, and this build has no recompiled code "
+                    "for it (built without ppc-%.*s/)\n", xexPath.string().c_str(), int(known->regionName.size()),
+                    known->regionName.data(), int(known->region.size()), known->region.data());
+                return 1;
+            }
+            region::Select(release);
+            report::RefreshGuestSymbols();
+            // A first run that installed a PAL disc just now loaded the
+            // settings before the disc was known: its language (Spanish,
+            // German) becomes the default and this run's (SetReleaseDefaults
+            // does it before loading on later runs).
+            const int32_t language = game::language::DiscLanguage(known->region);
+            if (language >= 0 && settings::IsDefault(settings::Id::GameLanguage)
+                && !settings::EnvOverride(settings::Id::GameLanguage) && settings::GetInt(settings::Id::GameLanguage) != language)
+            {
+                settings::SetDeviceDefault(settings::Id::GameLanguage, language,
+                    std::format("the language of the {} disc, installed this run", known->regionName));
+                settings::Reset(settings::Id::GameLanguage);
+                game::language::SetLaunchLanguage(language);
+            }
+        }
     }
     report::LogSystemSummary();
+    // Black Edition (#100): the game's own flag, once, before any guest code runs.
+    game::black_edition::ApplyAtLaunch();
+    // The 360's achievements (game/achievements.h): the SPA among the XEX's
+    // resources (optional header 0x000002FF), in the image just loaded.
+    {
+        std::span<const uint8_t> resources;
+        if (auto* info = static_cast<const uint8_t*>(getOptHeaderPtr(file.data(), 0x000002FF));
+            info && info >= file.data() && info + 4 <= file.data() + file.size())
+        {
+            const size_t size = size_t(info[0]) << 24 | size_t(info[1]) << 16 | size_t(info[2]) << 8 | info[3];
+            resources = { info, std::min<size_t>(size, size_t(file.data() + file.size() - info)) };
+        }
+        achievements::Load(resources);
+    }
+
+    // Downloaded mod sets move in before the game indexes mods (mods/mods.h).
+    mods::StartSession(GetUserPath());
+    fixes::ApplyAtBoot();  // the Restart fixes that write game data, before the game's code runs
 
     g_userHeap.Init();
     module::Initialize(file, uint32_t(image.base), image.size, uint32_t(image.entry_point));
@@ -611,6 +807,9 @@ int main(int argc, char** argv)
         if (int sig = quitsignals::Requested())
         {
             fprintf(stderr, "[runtime] %s: quitting\n", quitsignals::Name(sig));
+            FrameSyncShutdown();  // PR #93's frame hand-over: no game thread left blocked
+            if (game::controller::ProfileControlTypeSeen())
+                settings::MigrateLegacyKeys();
             if (settings::Dirty())
                 settings::Save();
             gpu::renderer::Shutdown();
@@ -633,11 +832,17 @@ int main(int argc, char** argv)
     // iOS: the "needs a controller" notice, a few seconds into the game
     // (not over the installer).
     hid::NoteGameStarting();
+    // The update check at startup, a few seconds from now (update/updater.h).
+    update::NoteWindowUp();
     while (video::RunFrame())
         ;
     if (int sig = quitsignals::Requested())
         fprintf(stderr, "[runtime] %s: quitting, as the window's close button does\n", quitsignals::Name(sig));
     fprintf(stderr, "[runtime] window closed\n");
+    FrameSyncShutdown();  // PR #93's frame hand-over: no game thread left blocked
+    download::Shutdown();
+    if (game::controller::ProfileControlTypeSeen())
+        settings::MigrateLegacyKeys();
     if (settings::Dirty())
         settings::Save();
     gpu::renderer::Shutdown();

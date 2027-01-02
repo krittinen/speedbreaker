@@ -8,8 +8,48 @@
 #include <platform/macos_window.h>
 
 #import <AppKit/AppKit.h>
+#import <QuartzCore/CAMetalLayer.h>
 #include <cmath>
 #include <SDL3/SDL.h>
+#include <ui/ui.h>
+
+// SpeedBreaker > Settings... in the menu bar (GitHub pull request #47). SDL's
+// default app menu has the item with no action, so AppKit showed it greyed
+// out, though Cmd+, opened the settings menu.
+@interface SpeedBreakerMenuHandler : NSObject
+- (void)openSettings:(id)sender;
+@end
+
+// Whether the game has the Cmd+, press itself (ui.cpp's ProcessEvent).
+static bool GameHasCmdComma()
+{
+    SDL_Event events[64];
+    int count = SDL_PeepEvents(events, 64, SDL_PEEKEVENT, SDL_EVENT_KEY_DOWN, SDL_EVENT_KEY_DOWN);
+    for (int i = 0; i < count; i++)
+        if (events[i].key.key == SDLK_COMMA && (events[i].key.mod & SDL_KMOD_GUI))
+            return true;
+    return false;
+}
+
+@implementation SpeedBreakerMenuHandler
+- (void)openSettings:(id)sender
+{
+    // For a click on the item. Cmd+, is its key equivalent, so AppKit sends
+    // this for the key too, but SDL has put the key in the game's queue by
+    // then: acting on both opened the settings and closed them again at once.
+    // The item takes the key only when the game doesn't have it as Cmd+, (a
+    // keyboard layout SDL reads differently), and not for its repeats.
+    NSEvent* event = NSApp.currentEvent;
+    if (event.type == NSEventTypeKeyDown && (event.isARepeat || GameHasCmdComma()))
+        return;
+    ui::ToggleSettings();
+}
+
+- (BOOL)validateMenuItem:(NSMenuItem*)item
+{
+    return YES;
+}
+@end
 
 namespace platform::macos
 {
@@ -18,6 +58,7 @@ namespace platform::macos
         NSWindow* s_window = nil;      // the game's (SDL's, not retained here)
         bool s_inTransition = false;   // between a fullscreen transition's "will" and its "did" (or "did fail")
         NSMutableArray* s_observers = nil;
+        SpeedBreakerMenuHandler* s_menuHandler = nil;
 
         NSWindow* CocoaWindow(SDL_Window* window)
         {
@@ -39,6 +80,32 @@ namespace platform::macos
         {
             id token = [NSNotificationCenter.defaultCenter addObserverForName:name object:window queue:nil usingBlock:block];
             [s_observers addObject:token];
+        }
+
+        // Gives SDL's Settings... item (the app menu's Cmd+, one) its action.
+        // Once; tried again at the next ConfigureWindow if the menu isn't
+        // there yet.
+        void WireSettingsMenu()
+        {
+            if (s_menuHandler)
+                return;
+            NSMenu* mainMenu = NSApp.mainMenu;
+            if (!mainMenu || mainMenu.numberOfItems == 0)
+                return;
+            NSMenuItem* appMenuItem = [mainMenu itemAtIndex:0];
+            NSMenu* appMenu = appMenuItem.submenu;
+            if (!appMenu)
+                return;
+            for (NSMenuItem* item in appMenu.itemArray)
+            {
+                if ([item.keyEquivalent isEqualToString:@","])
+                {
+                    s_menuHandler = [[SpeedBreakerMenuHandler alloc] init];
+                    item.target = s_menuHandler;
+                    item.action = @selector(openSettings:);
+                    break;
+                }
+            }
         }
     }
 
@@ -73,6 +140,7 @@ namespace platform::macos
         }
         if (windowed)
             ApplyLook(w);
+        WireSettingsMenu();
     }
 
     bool RestoreAfterFullscreen(SDL_Window* window)
@@ -129,6 +197,51 @@ namespace platform::macos
         if (number && CGDisplayIsBuiltin(CGDirectDisplayID(number.unsignedIntValue)))
             return false;
         return shortest > 0 && longest > 0 && std::abs(longest - shortest) <= 0.01 * shortest;
+    }
+
+    float DisplayHeadroom(SDL_Window* window)
+    {
+        NSWindow* w = CocoaWindow(window);
+        NSScreen* screen = w ? w.screen : nil;
+        if (!screen)
+            return 1.0f;
+        const CGFloat headroom = screen.maximumExtendedDynamicRangeColorComponentValue;
+        return headroom > 1.0 ? float(headroom) : 1.0f;
+    }
+
+    float DisplayPotentialHeadroom(SDL_Window* window)
+    {
+        NSWindow* w = CocoaWindow(window);
+        NSScreen* screen = w ? w.screen : nil;
+        if (!screen)
+            return 1.0f;
+        const CGFloat headroom = screen.maximumPotentialExtendedDynamicRangeColorComponentValue;
+        return headroom > 1.0 ? float(headroom) : 1.0f;
+    }
+
+    void ClearEdrMetadata(SDL_Window* window)
+    {
+        NSWindow* w = CocoaWindow(window);
+        if (!w || !w.contentView)
+            return;
+        @autoreleasepool
+        {
+            // SDL's Metal view sits under the content view: every Metal layer
+            // there, depth first.
+            NSMutableArray<NSView*>* views = [NSMutableArray arrayWithObject:w.contentView];
+            while (views.count)
+            {
+                NSView* view = views.lastObject;
+                [views removeLastObject];
+                if ([view.layer isKindOfClass:[CAMetalLayer class]])
+                {
+                    CAMetalLayer* layer = (CAMetalLayer*)view.layer;
+                    if (layer.EDRMetadata)
+                        layer.EDRMetadata = nil;
+                }
+                [views addObjectsFromArray:view.subviews];
+            }
+        }
     }
 
     void ForgetWindow(SDL_Window*)

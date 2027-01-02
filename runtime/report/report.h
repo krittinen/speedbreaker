@@ -26,8 +26,8 @@
 //     logs/hang-<session>-<n>.txt once per episode: every runtime thread's
 //     stack, the command processor's last packets, the recent log.
 //   - Bug reports (bug_report.cpp): one .zip on the Desktop (else the user
-//     data folder; on iOS the Documents folder the Files app shows) with all
-//     of that, settings.toml and a screenshot. Home-folder paths in it read
+//     data folder; on iOS the Documents folder the Files app shows; on
+//     Android the shared Downloads folder) with all of that, settings.toml and a screenshot. Home-folder paths in it read
 //     "~" (Windows: the user's folder reads "%USERPROFILE%").
 #pragma once
 #include <atomic>
@@ -90,6 +90,14 @@ namespace report
     // "" for every other build.
     const char* ReleaseName();
     const char* ReleaseFileTag();
+    // The exact tag the build is published as (SB_RELEASE_TAG at configure
+    // time, checked against the version and platform there and by the
+    // release scripts): "v0.2.4", "v0.2.4-windows-beta.7". "" for an
+    // untagged build. The update check treats an untagged or dirty build
+    // as a development build (update/check.h Running).
+    const char* ReleaseTag();
+    // Built with uncommitted changes (BuildId's "-dirty").
+    bool Dirty();
 
     // --- System summary (system_info.cpp) ---
 
@@ -108,6 +116,9 @@ namespace report
     // Main thread, before the crash handler is installed: opens the report
     // file and prepares everything the handler can't do safely itself.
     void PrepareCrashReports();
+    // The recompiled functions' names again, for the release region::Select
+    // switched to (PrepareCrashReports took the USA's).
+    void RefreshGuestSymbols();
     // The crash handler (a signal handler; async-signal-safe): logs the
     // crash and writes the report. The caller exits afterwards.
 #ifdef _WIN32
@@ -181,7 +192,8 @@ namespace report
     void SaveBugReport();
     BugReportState GetBugReportState();
     // "Saved to ~/Desktop/speedbreaker-bug-report-v0.1.0-....zip" (on iOS,
-    // "Saved to the Files app, SpeedBreaker folder: ..."), or why it failed.
+    // "Saved to the Files app, SpeedBreaker folder: ..."; on Android, "Saved
+    // to your Downloads folder: ..."), or why it failed.
     std::string BugReportMessage();
 
     // HOME (and its real path) as "~", for text that leaves the machine.

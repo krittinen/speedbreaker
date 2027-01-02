@@ -30,6 +30,8 @@
 #include <SDL3/SDL_video.h>
 #include <vulkan/vulkan.h>
 
+struct ImTextureData;
+
 namespace ui
 {
     struct VulkanTarget
@@ -54,6 +56,13 @@ namespace ui
     // its layout too should the window's size disagree with it in shape
     // (video/swapchain_policy.h: FitUiDisplay). 0, 0: the window's.
     void SetFramebufferSize(uint32_t width, uint32_t height);
+#ifdef __ANDROID__
+    // NFSMW_PRE_ROTATE (gpu/tiler2.h): the swapchain's images are turned
+    // `rotation` quarters (0: not) from the landscape picture the UI is laid
+    // out in; Draw turns what it records to match. Main thread, with the
+    // device idle (each time the swapchain is built).
+    void SetTurn(uint32_t rotation);
+#endif
     // Main thread, with the device idle.
     void Shutdown();
 
@@ -102,8 +111,10 @@ namespace ui
 
     // A full-screen page drawn every frame instead of the game until it is
     // cleared (the installer). Call from the main thread; `draw` runs inside
-    // BeginFrame().
-    void SetModal(std::function<void()> draw);
+    // BeginFrame(). The ways to open the settings (F1, Back + Start...) do
+    // nothing over it, unless it gives way: then they run `giveWay`, which
+    // clears it, and open them.
+    void SetModal(std::function<void()> draw, std::function<void()> giveWay = nullptr);
     bool HasModal();
     // Initialize() succeeded: the UI draws (a modal set without it would
     // hold the game's input with nothing on screen).
@@ -117,8 +128,9 @@ namespace ui
     void ShowWhatsNew(std::string_view version);
     // Main thread: a one-time notice (`title`, a paragraph of `text`, OK) as a
     // panel over the game, which pauses under it, until the player closes it
-    // (A, B, Start, Esc or OK); then `closed` runs with how. False (nothing
-    // shown) without a UI, or while another panel or the settings menu is up.
+    // (A, B, Start, Esc or OK) or opens the settings, which it gives way to;
+    // then `closed` runs with how. False (nothing shown) without a UI, or
+    // while another panel or the settings menu is up.
     bool ShowNotice(std::string title, std::string text, std::function<void(const char*)> closed);
 
     // Main thread, before the game starts (main.cpp): a page saying why the
@@ -131,6 +143,10 @@ namespace ui
     void OpenSettings();
     void CloseSettings();  // saves any change
     bool SettingsOpen();
+    // As F1 (Cmd+, on macOS) does: opens the settings menu or closes it, but
+    // not while one of its own dialogs is up. For the macOS menu bar's
+    // SpeedBreaker > Settings... (platform/apple/macos_window.mm).
+    void ToggleSettings();
 
     // Screens (settings_menu.cpp, perf_overlay.cpp, installer_screen.cpp).
     void DrawSettings();
@@ -141,15 +157,34 @@ namespace ui
     // cancelled it, or this is a repeat or the release of a key it took or
     // refused, so ImGui must not see it.
     bool SettingsMenuTakesKey(const SDL_KeyboardEvent& key);
+    // A Controls row's Controller column waits for a controller button (#27):
+    // Back and Start are its (Back to assign, Start to cancel), not the menu chord.
+    bool SettingsMenuWaitsForPad();
     void DrawPerfOverlay();
+    // The achievement notification (achievement_toast.cpp): one is showing
+    // or waiting its turn; drawn on top of everything, each frame.
+    bool AchievementToastActive();
+    void DrawAchievementToast();
+    // An achievement's icon from the SPA, as an ImGui texture made on first
+    // use (nullptr: none); main thread, inside a frame.
+    ImTextureData* AchievementIcon(uint32_t imageId);
+    // Settings > Achievements > Show Achievements (achievements_panel.cpp):
+    // drawn, opened and forgotten as the update dialog is.
+    void OpenAchievementsPanel();
+    bool DrawAchievementsPanel();
+    bool AchievementsPanelOpen();
+    void ForgetAchievementsPanel();
 
     // Settings > Advanced > Check for Updates (update_dialog.cpp, the check
     // itself is update/updater.h): the row's value and help lines, and its
     // dialog, drawn inside the settings window.
-    const char* UpdateRowValue();  // "Check", "Checking...", "Up to date", "v0.1.2 is out", "Failed"
+    const char* UpdateRowValue();  // "Check", "Checking...", "Up to date", "v0.1.2 is out", "Couldn't check (offline)"
     void UpdateRowHelp();
     // Starts a check (unless one is running) and opens the dialog next frame.
     void OpenUpdateDialog();
+    // Opens the dialog with the last check's result, without asking again
+    // (the footer's "Update to v0.2.5": update::FooterLabel).
+    void ShowUpdateDialog();
     // Every frame inside the settings window, at its top level (not in a
     // child or a table: the popup's ID). True while the dialog is open: B
     // closes it, not the menu.
@@ -158,6 +193,33 @@ namespace ui
     // The menu closed or reopened: the dialog is gone (a check still running
     // then ends in a toast).
     void ForgetUpdateDialog();
+
+    // Download dialog (download_dialog.cpp): shows a download job's phases
+    // (download/download.h). Done: `question` -> `confirm`, then a restart
+    // prompt if `restart` says so, else `note` and OK. Abort, closing the
+    // menu or exiting stop the job and keep the part.
+    struct DownloadDialog
+    {
+        std::string title;   // "Download HD HUD Mod"
+        std::string name;    // "HD HUD Mod": "<name> v2: 120 MB to download."
+        std::string have;    // extra line for Ready ("You have v1."); can be empty
+        std::string credit;  // Ready: who made it (the pack list's credit)
+        std::string notice;  // Ready: the notice that goes with it
+        // Starts the job (download::Start): on open and on Try again.
+        std::function<void()> start;
+        // "Turn on HD HUD Mod?" ("" or unset: none).
+        std::function<std::string()> question;
+        std::string yes = "Yes";               // button for the question
+        std::function<void()> confirm;
+        std::function<bool()> restart;         // a restart applies it
+        std::string note;                      // otherwise, over OK
+    };
+    // Drawn, opened and forgotten same as the update dialog.
+    void OpenDownloadDialog(DownloadDialog dialog);
+    bool DrawDownloadDialog();
+    bool DownloadDialogOpen();
+    void ForgetDownloadDialog();
+
     // The menu closed: Quit Game's prompt (settings_menu.cpp, quit_game.h),
     // if it was asking, is cancelled.
     void ForgetQuitPrompt();

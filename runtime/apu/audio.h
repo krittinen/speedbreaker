@@ -26,8 +26,16 @@ namespace apu
     uint64_t RenderedFrames();
     double QueuedMs();
 
-    // Any thread: the audio's state for a hang report, a line or two: the
+    // Any thread: the audio's state for a hang report, a few lines: the
     // render callbacks (the game's sound runs on them), when the game's mix
-    // last had sound, and the output device (GitHub issue #20).
+    // last had sound, its mixer's buffers, and the output device (GitHub
+    // issue #20).
     std::string DescribeState();
+
+    // Any thread, for Settings > Audio > 7.1 Speakers: the output device's
+    // channels (0: no device, or not open yet), and whether the game's
+    // surround channels go to both of its surround pairs now (7.1 in use:
+    // apu/speaker_layout.h).
+    int OutputChannels();
+    bool SurroundOnBothPairs();
 }

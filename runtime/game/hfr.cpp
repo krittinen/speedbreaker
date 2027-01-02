@@ -1,7 +1,7 @@
 // SpeedBreaker runtime. GPL-3.0-or-later (see COPYING).
 //
-// HFR (v018-hfr; path A of the 120 fps study: v015/hfr-scoping, v017/hfr-spike
-// and v018/hfr in the work notes). NFSMW_HFR=1: the world keeps its 60 steps
+// HFR (path A of the 120 fps study, built after its scoping and its spike,
+// game/hfr_blend.h). NFSMW_HFR=1: the world keeps its 60 steps
 // a second and its 60 Hz guest vblank, and each step is drawn as many times as
 // the display shows pictures between two guest vblanks
 // (video::HfrPicturesPerStep: 2 at 120 Hz), first at fractions of the way
@@ -39,14 +39,23 @@
 // Everything is put back before the real picture's render starts. A frame
 // that runs no world step (or several: a hitch) draws no in-between picture.
 #include <stdafx.h>
+#include <region/region.h>
 #include "hfr.h"
+#include "hfr_late_hold.h"
 #include "hfr_blend.h"
 #include "hfr_grid.h"
+#include "eye_adaptation.h"
 #include "frame_time.h"
+#include "pause_menu_signal.h"
+#include <gpu/motion_vectors.h>
+#include <game/split_screen.h>
 
 #include <kernel/function.h>
 #include <kernel/write_watch.h>
 #include <user/settings.h>
+#include <ui/ui.h>
+#include <cpu/guest_time.h>
+#include <debug/timeline.h>
 #include <video/presenter.h>
 #include <video/vblank_lock.h>
 
@@ -158,7 +167,21 @@ namespace
     constexpr uint32_t kFramePlaying = 0x82A2CF40;       // 1: the render thread is playing a frame
     constexpr uint32_t kRenderSkip = 0x82A2CC08;         // > 0: the render entry skips (and counts down)
     constexpr uint32_t kCarMatrix = 816;                 // vehicle render object: the body's matrix as drawn
+    constexpr uint32_t kHeliMatrix = 368;                // HeliRenderConn: geometry matrix copied from the body (+52)
+    constexpr uint32_t kHeliDraw = 0x824EB340;           // HeliRenderConn's draw (vtable slot 3)
+    constexpr uint32_t kHeliVtableDraw = 12;             // HeliRenderConn's vtable slot 3
     constexpr uint32_t kCarInfo = 68;                    // -> its CarRenderInfo
+    // CarRenderConn::mMaxWheelRenderDeltaAngle: the game's own anti-strobe roll cap of the car's
+    // wheels, a float in radians per picture. OnLoaded (sub_824EA540, vtable slot 0x14) writes it as
+    // DEG2RAD(360/(2*spokes) - 1) from the rim part's spoke count (stfs 0x3c8(r25) at 0x824EA5F0;
+    // the 360 layout puts it at 0x3C8, not the reference decompilation's 0x39C), and UpdateTires
+    // (sub_824E8D00) reads it to clamp the rendered roll step (lfs 0x3c8(r30) at 0x824E9034).
+    constexpr uint32_t kWheelRenderDeltaAngle = 0x3C8;
+    // VehicleRenderConn::mWorldRef (+48) is a WorldConn::Reference: world id, then the body's matrix at +52
+    // (the game's own GetBodyMatrix(), a WorldConn::Server::Body's first member). +816 above is a subclass's
+    // cache of it: CarRenderConn's render update (sub_824E9C38) fills that, but HeliRenderConn copies it to
+    // its drawn geometry matrix at +368 (sub_824EB188), so a helicopter's +816 stays zero while +52 is valid.
+    constexpr uint32_t kBodyMatrixPtr = 52;              // -> the body's matrix (bMatrix4)
     constexpr uint32_t kTrailRing = 4512, kTrailRingBytes = 248;  // RenderFlares' 3 matrices, 3 positions, index
     constexpr uint32_t kCameraFov = 196;                 // camera object: FOV (u16)
     constexpr uint32_t kCameraBytes = 680;               // what sub_82161000 keeps (its dt at +676)
@@ -222,14 +245,29 @@ namespace
     };
     std::vector<Saved> s_ownSaved;
     std::vector<OwnCamera> s_ownCameras;
+    // A particle's position in a step's own picture drawn between: the step's
+    // and the blended one written for the picture. The render moves some
+    // particles itself (the safe house's birds, 2026-10-25: put back to the
+    // step's position after every own picture, they hung in the air at 90 Hz,
+    // where nearly every step's own picture is drawn between): what it moved
+    // keeps its move, from the step's position.
+    struct OwnParticle
+    {
+        uint32_t address;
+        float now[3], blended[3];
+    };
+    std::vector<OwnParticle> s_ownParticles;
+    uint64_t s_ownParticlesMoved = 0, s_ownParticlesKept = 0;  // for the [hfr] line
 
     // A car's render copy: before and after this frame's update.
     struct Car
     {
         float before[16], after[16];
         uint32_t step = 0;
+        bool updated = false;
     };
     std::unordered_map<uint32_t, Car> s_cars;  // vehicle render object -> its poses
+    std::unordered_map<uint32_t, Car> s_helis;  // HeliRenderConn object -> its geometry matrix (+368) poses
     // A camera's view matrix and FOV as the last real picture used them.
     struct Camera
     {
@@ -355,7 +393,7 @@ namespace
     // Stats for the [hfr] line (since the last).
     struct Stats
     {
-        uint64_t frames = 0, skippedNoStep = 0, skippedSteps = 0, skippedStart = 0, skippedLoad = 0, particles = 0, particlesBlended = 0;
+        uint64_t frames = 0, skippedNoStep = 0, skippedSteps = 0, skippedStart = 0, skippedLoad = 0, particles = 0, particlesBlended = 0, settles = 0;
         uint64_t ownPictures = 0;  // steps whose own picture was drawn between
         uint64_t pictures = 0, threaded = 0, cars = 0, carCuts = 0, cameras = 0, cameraCuts = 0, waitTimeouts = 0;
         double waitMs = 0.0, waitMaxMs = 0.0, waitBeforeMs = 0.0;
@@ -447,7 +485,9 @@ namespace
         {
             for (auto& [object, car] : s_cars)
             {
-                if (!s_blendCars || car.step != s_step)
+                if (!s_blendCars)
+                    continue;
+                if (!car.updated)
                     continue;  // not updated this frame (gone, or no world step)
                 float now[16], blended[16];
                 Load(base, object + kCarMatrix, now);
@@ -460,6 +500,22 @@ namespace
                 Store(base, object + kCarMatrix, blended);
                 s_stats.cars++;
             }
+            if (s_blendCars)
+                for (auto& [object, heli] : s_helis)
+                {
+                    if (!heli.updated)
+                        continue;
+                    float now[16], blended[16];
+                    Load(base, object + kHeliMatrix, now);
+                    if (hfr::blend::WorldCut(heli.before, now, kCarMaxMove, kCarMaxTurn) || !hfr::blend::World(heli.before, now, t, blended))
+                    {
+                        s_stats.carCuts++;
+                        continue;
+                    }
+                    Save(base, object + kHeliMatrix, 64);
+                    Store(base, object + kHeliMatrix, blended);
+                    s_stats.cars++;
+                }
             for (auto& [camera, last] : s_cameras)
             {
                 if (!s_blendCameras || last.step >= s_step || s_step - last.step > 2)
@@ -517,13 +573,14 @@ namespace
         WaitPlayed(base, true);
         s_ownSaved.clear();
         s_ownCameras.clear();
+        s_ownParticles.clear();
         auto save = [&](uint32_t address, uint32_t size) {
             s_ownSaved.push_back({ address, std::vector<uint8_t>(base + address, base + address + size) });
         };
         if (s_blendCars)
             for (auto& [object, car] : s_cars)
             {
-                if (car.step != s_step)
+                if (!car.updated)
                     continue;
                 float now[16], blended[16];
                 Load(base, object + kCarMatrix, now);
@@ -531,6 +588,18 @@ namespace
                     continue;
                 save(object + kCarMatrix, 64);
                 Store(base, object + kCarMatrix, blended);
+            }
+        if (s_blendCars)
+            for (auto& [object, heli] : s_helis)
+            {
+                if (!heli.updated)
+                    continue;
+                float now[16], blended[16];
+                Load(base, object + kHeliMatrix, now);
+                if (hfr::blend::WorldCut(heli.before, now, kCarMaxMove, kCarMaxTurn) || !hfr::blend::World(heli.before, now, t, blended))
+                    continue;
+                save(object + kHeliMatrix, 64);
+                Store(base, object + kHeliMatrix, blended);
             }
         if (s_blendCameras)
             for (auto& [camera, last] : s_cameras)
@@ -563,7 +632,10 @@ namespace
                 float blended[3];
                 for (int i = 0; i < 3; i++)
                     blended[i] = n.before[i] + t * (n.now[i] - n.before[i]);
-                save(n.address + kParticlePosition, 12);
+                OwnParticle o{ n.address, {}, {} };
+                memcpy(o.now, n.now, sizeof(o.now));
+                memcpy(o.blended, blended, sizeof(o.blended));
+                s_ownParticles.push_back(o);
                 StoreVec(base, n.address + kParticlePosition, blended);
             }
         s_stats.ownPictures++;
@@ -576,6 +648,17 @@ namespace
         for (auto it = s_ownSaved.rbegin(); it != s_ownSaved.rend(); ++it)
             memcpy(base + it->address, it->bytes.data(), it->bytes.size());
         s_ownSaved.clear();
+        for (const OwnParticle& o : s_ownParticles)
+        {
+            float cur[3], put[3];
+            LoadVec(base, o.address + kParticlePosition, cur);
+            const bool moved = memcmp(cur, o.blended, sizeof(cur)) != 0;
+            for (int i = 0; i < 3; i++)
+                put[i] = moved ? o.now[i] + (cur[i] - o.blended[i]) : o.now[i];
+            StoreVec(base, o.address + kParticlePosition, put);
+            (moved ? s_ownParticlesMoved : s_ownParticlesKept)++;
+        }
+        s_ownParticles.clear();
         for (const OwnCamera& c : s_ownCameras)
         {
             memcpy(base + c.camera, c.state, sizeof(c.state));
@@ -642,6 +725,32 @@ namespace
     std::atomic<float> s_betweenShare{ 1.0f };
     const bool s_loadCheck = [] { const char* v = std::getenv("NFSMW_HFR_LOAD"); return !(v && v[0] == '0'); }();
     std::atomic<bool> s_overloaded{ false };
+    // Off Apple's systems: an even 60 asked for (any thread) for at least
+    // this long (ns; the largest pending), and why: 1 a picture shown on
+    // another refresh than the others (NoteLatePicture), 2 a cut (our settings open or just closed, a
+    // resume from suspension, the refresh grid measured anew). The command
+    // processor thread takes it at the next frame (NoteFrameCost) and comes
+    // back from it as from an overload: after the hold, and only once 120
+    // frames' costs say two pictures a step fit (kResumeMs).
+    std::atomic<int64_t> s_forceHoldNs{ 0 };
+    std::atomic<int> s_forceWhy{ 0 };
+    void RequestSixty(int64_t holdNs, int why)
+    {
+        int64_t cur = s_forceHoldNs.load(std::memory_order_relaxed);
+        while (cur < holdNs && !s_forceHoldNs.compare_exchange_weak(cur, holdNs, std::memory_order_relaxed))
+        {
+        }
+        int w = s_forceWhy.load(std::memory_order_relaxed);
+        if (why == 1 || w == 0)
+            s_forceWhy.store(why, std::memory_order_relaxed);
+    }
+    // A late picture's hold (game/hfr_late_hold.h): 8 s, twice the last one
+    // when pictures are late again within 10 s of coming back, at most 32 s;
+    // a lone one after a clean stretch or near a load starts over at 8 s.
+    constexpr int64_t kFirstLateHoldNs = hfr::late::kFirstNs, kCutHoldNs = 2'000'000'000;
+    // The last load's or long hitch's time (StepFractions' settle; main loop
+    // thread writes, the command processor thread reads).
+    std::atomic<int64_t> s_hitchNs{ 0 };
     struct LoadState  // command processor thread only
     {
         bool late[kRecent] = {};
@@ -654,7 +763,27 @@ namespace
         int64_t liteSince = 0, liteHold = 0, fullTriedAt = 0;
         float liteCosts[kResumeWindow] = {};  // lite: each step's estimated cost with full in-between pictures
         uint32_t liteCount = 0, liteNext = 0;
+        // Off Apple's systems: the frames' cost with in-between pictures,
+        // averaged (an EMA over about 30 frames), and how many fed it since
+        // the last step change.
+        double ema = 0;
+        uint32_t emaFrames = 0;
+        hfr::late::Hold ghost;  // the last late picture's hold, and when
     } s_load;
+    // Off Apple's systems, a step's frames that take the command processor or
+    // the GPU more than kSustainMs on average (s_load.ema) are an overload
+    // too: on a 90 Hz screen a step's 1.5 pictures that take 17-19 ms each
+    // step, under kBudgetMs's single-frame test, came out late every other
+    // frame and on the wrong refreshes for a minute and a half (the Deck OLED
+    // after a long pause, 2026-10-25: the car "ghosted badly"; the CP 13 ms a
+    // real picture there, 6 an in-between one).
+#if defined(__APPLE__)
+    constexpr bool kSustainCheck = false;  // the Mac as M3 measured it
+#else
+    constexpr bool kSustainCheck = true;
+#endif
+    constexpr double kSustainMs = 17.0;
+    constexpr uint32_t kSustainFrames = 60;
     // M3's ladder: full in-between pictures go lite at an overload, back
     // to full after kFirstLiteHold of lite ones without one (twice that, at
     // most kMaxLiteHold, when the full ones overload again within
@@ -671,6 +800,9 @@ namespace
     // (video::HfrPicturesPerStep: n pictures, i/n), NFSMW_HFR_PICTURES's or
     // NFSMW_HFR_FRACTIONS's; one, the real one, while overloaded; 1/2, 1 for
     // NFSMW_HFR_RENDER2.
+    constexpr int64_t kSettleGapNs = 100'000'000;
+    constexpr int kSettleSteps = 60;
+    int s_settle = 0;  // steps left without pictures between (main loop thread)
     int StepFractions(float f[4], uint32_t steps)
     {
         if (!s_enabled)
@@ -678,6 +810,55 @@ namespace
             f[0] = 0.5f;
             f[1] = 1.0f;
             return 2;
+        }
+        // After a load or a long hitch (a render entry more than kSettleGapNs
+        // after the last): kSettleSteps steps with no picture between. Free
+        // roam's start on the Deck OLED at 90 Hz (2026-10-25: "the car ghosted
+        // a bit, then it resolved itself"): the cars and the camera just
+        // placed, the first frames' shaders and the command processor over
+        // budget (20-22 ms a frame) until the load check went lite 0.3 s in.
+        {
+            static int64_t last = 0;
+            const int64_t now = SteadyNs();
+#if defined(__APPLE__)
+            constexpr bool kSettle = false;  // the Mac as M3 measured it
+#else
+            constexpr bool kSettle = true;
+#endif
+            if (kSettle && last && now - last > kSettleGapNs)
+            {
+                if (s_settle == 0)
+                    s_stats.settles++;
+                s_settle = kSettleSteps;
+                s_hitchNs.store(now, std::memory_order_relaxed);
+            }
+            last = now;
+        }
+#if !defined(__APPLE__)
+        {
+            // Cuts: our settings open (the game runs under them) or closed
+            // since the last frame, a resume from suspension, the refresh grid
+            // measured anew: an even 60 until the timing has held again.
+            static bool settingsWere = false;
+            static int64_t resumeSeen = 0;
+            static bool gridWas = false;
+            const bool settings = ui::SettingsOpen();
+            const int64_t resumed = guesttime::LastResumeNs();
+            double gp = 0;
+            int64_t gg = 0;
+            const bool grid = video::HfrGrid(gp, gg);
+            if (settings || settings != settingsWere || resumed != resumeSeen || (grid && !gridWas))
+                RequestSixty(kCutHoldNs, 2);
+            settingsWere = settings;
+            resumeSeen = resumed;
+            gridWas = grid;
+        }
+#endif
+        if (s_settle > 0)
+        {
+            s_settle--;
+            f[0] = 1.0f;
+            return 1;
         }
         if (s_overloaded.load(std::memory_order_relaxed))
         {
@@ -768,17 +949,33 @@ namespace
     const uint32_t s_forcedSkip = [] { const char* v = std::getenv("NFSMW_HFR_SKIP"); return v ? ParseSkip(v) : uint32_t(kSkipLum); }();
     const uint32_t s_liteSkip = [] {
         const char* v = std::getenv("NFSMW_HFR_LITE");
-        return v ? ParseSkip(v) : uint32_t(kSkipShadow | kSkipEnv | kSkipView4);
+        // Off Apple's systems the shadow maps are kept since 2026-10-25: half
+        // a step old in a lite in-between picture, the car's own shadow
+        // flickered as it moved (the Deck OLED at 90 Hz, lite most of free
+        // roam); the Steam Machine's in-between picture took 5.8 ms of command
+        // processor with them, 4.2 without (real 7.0). NFSMW_HFR_LITE=shadow,
+        // env,mirror: M3's set.
+#if defined(__APPLE__)
+        return v ? ParseSkip(v) : uint32_t(kSkipShadow | kSkipEnv | kSkipView4);  // the Mac as M3 measured it
+#else
+        return v ? ParseSkip(v) : uint32_t(kSkipEnv | kSkipView4);
+#endif
     }();
     // The load check's step (command processor thread writes, main loop
     // thread reads): 0 full in-between pictures, 1 lite ones (s_overloaded:
     // none). And what this in-between picture leaves out (main loop thread,
     // latched at each frame's render entry so a step change can't split one).
     std::atomic<int> s_level{ 0 };
+    // A second lite step (s_level 2, the shadow maps left out too) was
+    // tried on the Deck OLED (108c505, 2026-10-25) and taken out: the cars'
+    // shadows on the road ghosted under it. The ladder is full -> lite -> 60.
+    const uint32_t s_lite2Skip = s_liteSkip;
+    int TopLevel() { return (s_lite2Skip & ~s_liteSkip & ~s_forcedSkip) ? 2 : (s_liteSkip & ~s_forcedSkip) ? 1 : 0; }
     std::atomic<uint32_t> s_activeSkip{ 0 };
     uint32_t ActiveSkip()
     {
-        return s_forcedSkip | (s_level.load(std::memory_order_relaxed) >= 1 ? s_liteSkip : 0u);
+        const int level = s_level.load(std::memory_order_relaxed);
+        return s_forcedSkip | (level >= 2 ? s_lite2Skip : level == 1 ? s_liteSkip : 0u);
     }
     std::string SkipNames(uint32_t m)
     {
@@ -838,6 +1035,20 @@ namespace hfr
             fprintf(stderr, "[hfr] NFSMW_HFR_RENDER2=1: the render (sub_823AFC68) runs twice a frame (DIAGNOSTIC)\n");
     }
     bool Enabled() { return s_enabled; }
+    void NoteLatePicture()
+    {
+#if !defined(__APPLE__)
+        if (s_enabled && s_loadCheck && !s_overloaded.load(std::memory_order_relaxed))
+            RequestSixty(kFirstLateHoldNs, 1);
+#endif
+    }
+    void NoteHoldChange()
+    {
+#if !defined(__APPLE__)
+        if (s_enabled && s_loadCheck)
+            RequestSixty(kCutHoldNs, 2);
+#endif
+    }
     bool Render2() { return s_render2; }
     bool InBetween() { return s_inBetween.load(std::memory_order_acquire); }
     float InBetweenFraction() { return s_fraction.load(std::memory_order_relaxed); }
@@ -851,6 +1062,37 @@ namespace hfr
         LoadState& l = s_load;
         const int64_t now = SteadyNs();
         const double cost = std::max(cpMs, gpuMs);
+        if (const int64_t req = s_forceHoldNs.exchange(0, std::memory_order_relaxed))
+        {
+            const int why = s_forceWhy.exchange(0, std::memory_order_relaxed);
+            int64_t hold = req;
+            hfr::late::Kind kind = hfr::late::Kind::kFirst;
+            if (why == 1)
+            {
+                kind = hfr::late::Next(l.ghost, now, l.resumedAt, s_hitchNs.load(std::memory_order_relaxed));
+                hold = std::max(hold, l.ghost.hold);
+            }
+            const bool was = s_overloaded.load(std::memory_order_relaxed);
+            if (!was || hold > l.hold - (now - l.since))
+            {
+                l.since = now;
+                l.hold = hold;
+                l.costCount = l.costNext = 0;
+            }
+            if (!was)
+            {
+                l.overloadedAt = now;
+                l.emaFrames = 0;
+                std::fill(std::begin(l.late), std::end(l.late), false);
+                l.overloads++;
+                s_overloaded.store(true, std::memory_order_relaxed);
+                fprintf(stderr, "[hfr] no in-between pictures for now: %s%s%s; back after %.0f s once two pictures a step would take < %.1f ms in "
+                                "90%% of %u frames\n", why == 1 ? "a picture was shown on another refresh than the others (a ghost" : "a cut (the settings open or just closed, a resume, the refresh grid measured anew)",
+                    why == 1 ? ", " : "", why == 1 ? std::format("{})", hfr::late::Name(kind)).c_str() : "",
+                    double(hold) / 1e9, kResumeMs, kResumeWindow);
+            }
+            return;
+        }
         if (!s_overloaded.load(std::memory_order_relaxed))
         {
             const bool overran = s_overran.exchange(false, std::memory_order_relaxed);
@@ -860,13 +1102,20 @@ namespace hfr
             uint32_t late = 0;
             for (bool b : l.late)
                 late += b;
-            if (late < kLateOfRecent && !overran)
+            bool sustained = false;
+            if (kSustainCheck && hadBetween)
+            {
+                l.ema = l.emaFrames ? l.ema * (29.0 / 30.0) + cost / 30.0 : cost;
+                l.emaFrames++;
+                sustained = l.emaFrames >= kSustainFrames && l.ema > kSustainMs;
+            }
+            if (late < kLateOfRecent && !overran && !sustained)
             {
                 // Lite: full ones again once a step's two full pictures look
                 // affordable (this step's cost, its in-between picture's
                 // share of a real one's swapped for a whole one), or as a try
                 // after the lite hold without an overload.
-                if (s_level.load(std::memory_order_relaxed) == 1)
+                if (const int level = s_level.load(std::memory_order_relaxed); level >= 1)
                 {
                     const double share = s_betweenShare.load(std::memory_order_relaxed);
                     l.liteCosts[l.liteNext++ % kResumeWindow] = float(cost * 2.0 / (1.0 + share));
@@ -882,7 +1131,20 @@ namespace hfr
                     const bool affordable = p90 < kResumeMs && now - l.liteSince >= kFirstHoldNs;
                     if (affordable || now - l.liteSince >= l.liteHold)
                     {
-                        s_level.store(0, std::memory_order_relaxed);
+                        s_level.store(level - 1, std::memory_order_relaxed);
+                        l.emaFrames = 0;
+                        if (level == 2)
+                        {
+                            // Lite with the shadow maps again (the full step's try as below).
+                            const double held = double(now - l.liteSince) / 1e9;
+                            l.liteSince = now;
+                            l.liteCount = l.liteNext = 0;
+                            l.fullTriedAt = now;
+                            s_resumedNs.store(now, std::memory_order_relaxed);
+                            fprintf(stderr, "[hfr] lite in-between pictures with the shadow maps again: %s (%.0f s without an overload)\n",
+                                affordable ? "affordable" : "trying", held);
+                            return;
+                        }
                         l.fullTriedAt = now;
                         s_resumedNs.store(now, std::memory_order_relaxed);  // the overrun grace after a change
                         fprintf(stderr, "[hfr] full in-between pictures again: %s (lite for %.0f s without an overload; two full pictures a "
@@ -895,6 +1157,7 @@ namespace hfr
             // Full ones too heavy: lite ones first (the lite set left out).
             if (s_level.load(std::memory_order_relaxed) == 0 && (s_liteSkip & ~s_forcedSkip))
             {
+                l.emaFrames = 0;
                 if (l.fullTriedAt && now - l.fullTriedAt < kRecentResumeNs)
                     l.liteHold = std::min(l.liteHold * 2, kMaxLiteHoldNs);
                 else if (!l.liteHold || now - l.liteSince >= kHoldResetNs)
@@ -906,9 +1169,26 @@ namespace hfr
                 s_resumedNs.store(now, std::memory_order_relaxed);  // the overrun grace after a change: d8a dropped lite to 60 5 s after
                 fprintf(stderr, "[hfr] lite in-between pictures for now: %s (the last frame: %.1f ms of the command processor, %.1f of the "
                                 "GPU); they leave out %s, full ones again after %.0f s without an overload\n",
-                    overran ? "a frame with full ones ran two world steps" : std::format("{} of the last {} frames with full ones took more than "
+                    overran ? "a frame with full ones ran two world steps" : sustained ? std::format("{:.1f} ms a frame on average with them", l.ema).c_str() : std::format("{} of the last {} frames with full ones took more than "
                         "{:.1f} ms of the command processor or the GPU", late, kRecent, kBudgetMs).c_str(),
                     cpMs, gpuMs, SkipNames(s_liteSkip & ~s_forcedSkip).c_str(), double(l.liteHold) / 1e9);
+                return;
+            }
+            if (s_level.load(std::memory_order_relaxed) == 1 && TopLevel() == 2)
+            {
+                if (l.fullTriedAt && now - l.fullTriedAt < kRecentResumeNs)
+                    l.liteHold = std::min(std::max(l.liteHold, kFirstLiteHoldNs) * 2, kMaxLiteHoldNs);
+                else if (!l.liteHold)
+                    l.liteHold = kFirstLiteHoldNs;
+                l.liteSince = now;
+                l.liteCount = l.liteNext = 0;
+                l.emaFrames = 0;
+                std::fill(std::begin(l.late), std::end(l.late), false);
+                s_level.store(2, std::memory_order_relaxed);
+                s_resumedNs.store(now, std::memory_order_relaxed);
+                fprintf(stderr, "[hfr] lite in-between pictures without the shadow maps for now: %s (the last frame: %.1f ms of the command "
+                                "processor, %.1f of the GPU)\n", sustained ? std::format("{:.1f} ms a frame on average", l.ema).c_str()
+                                    : overran ? "a frame with them ran two world steps" : "frames over budget", cpMs, gpuMs);
                 return;
             }
             // Again soon after a resume: twice the hold (at most kMaxHold); a
@@ -923,10 +1203,11 @@ namespace hfr
             l.since = now;
             l.costCount = l.costNext = 0;
             l.overloads++;
+            l.emaFrames = 0;
             s_overloaded.store(true, std::memory_order_relaxed);
             fprintf(stderr, "[hfr] no in-between pictures for now: %s (the last frame: %.1f ms of the command processor, %.1f of the GPU); "
                             "back when two pictures would take < %.1f ms in 90%% of %u frames (an in-between picture %.2f of a real one), after %.0f s at least (overload %lld)\n",
-                overran ? "a frame with them ran two world steps" : std::format("{} of the last {} frames with them took more than {:.1f} ms "
+                overran ? "a frame with them ran two world steps" : sustained ? std::format("{:.1f} ms a frame on average with them", l.ema).c_str() : std::format("{} of the last {} frames with them took more than {:.1f} ms "
                     "of the command processor or the GPU", late, kRecent, kBudgetMs).c_str(),
                 cpMs, gpuMs, kResumeMs, kResumeWindow, double(s_betweenShare.load(std::memory_order_relaxed)), double(l.hold) / 1e9,
                 (long long)l.overloads);
@@ -954,7 +1235,7 @@ namespace hfr
         // Back lite (when there is a lite step), full ones after its hold.
         if (s_liteSkip & ~s_forcedSkip)
         {
-            s_level.store(1, std::memory_order_relaxed);
+            s_level.store(TopLevel(), std::memory_order_relaxed);
             l.liteSince = now;
             l.liteCount = l.liteNext = 0;
             if (!l.liteHold)
@@ -962,7 +1243,7 @@ namespace hfr
         }
         s_overloaded.store(false, std::memory_order_relaxed);
         fprintf(stderr, "[hfr] in-between pictures again%s: %s (two pictures a step would have taken %.1f ms or less in 90%% of the last %u "
-                        "frames)\n", s_level.load(std::memory_order_relaxed) == 1 ? ", lite" : "", p90 < kResumeMs ? "affordable" : "trying", p90,
+                        "frames)\n", s_level.load(std::memory_order_relaxed) >= 1 ? ", lite" : "", p90 < kResumeMs ? "affordable" : "trying", p90,
             kResumeWindow);
     }
 
@@ -974,11 +1255,83 @@ namespace hfr
     }
 }
 
+namespace
+{
+    constexpr uint32_t kFrontendPauseRequests = 0x82A2C5CC;
+
+    void PauseMenuHook(void (*original)(PPCContext&, uint8_t*), PPCContext& ctx, uint8_t* base,
+        bool openingMenu, const char* source)
+    {
+        const game::PauseMenuState signalBefore = game::g_pauseMenuSignal.Snapshot();
+        if (!signalBefore.event)
+        {
+            original(ctx, base);
+            return;
+        }
+        const int32_t before = int32_t(PPC_LOAD_U32(kFrontendPauseRequests));
+        original(ctx, base);
+        const int32_t after = int32_t(PPC_LOAD_U32(kFrontendPauseRequests));
+        if (before < 0 || after < 0)
+        {
+            fprintf(stderr, "[motion-blur] invalid frontend pause requests %d -> %d from %s\n", before, after, source);
+            return;
+        }
+        game::g_pauseMenuSignal.Apply(openingMenu, before, after, signalBefore.event);
+    }
+}
+
+// Package push/switch inline the frontend pause request, including D-pad menus.
+// The frontend also inlines RequestUnPauseSimulation in several release paths.
+SB_HOOK(sub_82284698)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284698), ctx, base, true, "QueuePackagePush");
+}
+
+SB_HOOK(sub_82284910)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284910), ctx, base, true, "QueuePackageSwitch");
+}
+
+SB_HOOK(sub_82284800)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284800), ctx, base, false, "QueuePackagePop");
+}
+
+SB_HOOK(sub_82284040)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82284040), ctx, base, false, "PopErrorPackage");
+}
+
+SB_HOOK(sub_822840D0)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_822840D0), ctx, base, false, "PopErrorPackage(port)");
+}
+
+SB_HOOK(sub_82285B90)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82285B90), ctx, base, false, "RequestUnPauseSimulation");
+}
+
+SB_HOOK(sub_82285D50)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_82285D50), ctx, base, false, "FrontendReset");
+}
+
+SB_HOOK(sub_822B1B58)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_822B1B58), ctx, base, false, "FrontendUpdate");
+}
+
+SB_HOOK(sub_823B5300)
+{
+    PauseMenuHook(SB_ORIGINAL(sub_823B5300), ctx, base, false, "LoadingBar");
+}
+
 // The frame's render entry (sub_823AFC68: skips while [0x82A2CC08] > 0, else
 // times and calls the render frame sub_82441050). Called from the frame
 // (sub_823AFE20) after the world steps and the cameras' and cars' updates.
 extern "C" PPC_FUNC(__imp__sub_823AFC68);
-PPC_FUNC(sub_823AFC68)
+SB_HOOK(sub_823AFC68)
 {
     s_writeSet = 0;
     float ownFraction = 1.0f;  // < 1: this step's own picture drawn between (no real picture)
@@ -1072,7 +1425,7 @@ PPC_FUNC(sub_823AFC68)
                         s_fraction.store(t, std::memory_order_relaxed);
                         s_inBetween.store(true, std::memory_order_release);
                     }
-                    __imp__sub_823AFC68(ctx, base);
+                    SB_ORIGINAL(sub_823AFC68)(ctx, base);
                     times[2] = SinceVblankMs(vblank);
                     if (s_enabled)
                     {
@@ -1108,7 +1461,7 @@ PPC_FUNC(sub_823AFC68)
             WaitPlayed(base, true);
         s_target.store(lastTarget, std::memory_order_relaxed);
     }
-    __imp__sub_823AFC68(ctx, base);
+    SB_ORIGINAL(sub_823AFC68)(ctx, base);
     if (ownFraction < 1.0f)
         EndOwn(base);
     times[4] = SinceVblankMs(vblank);
@@ -1177,49 +1530,643 @@ PPC_FUNC(sub_823AFC68)
             s_stats.pictures ? double(s_stats.cameras) / double(s_stats.pictures) : 0.0, (unsigned long long)s_stats.cameraCuts,
             s_stats.pictures ? double(s_stats.particlesBlended) / double(s_stats.pictures) : 0.0,
             s_stats.pictures ? double(s_stats.particles) / double(s_stats.pictures) : 0.0, s_cars.size(), s_cameras.size());
+        if (s_ownParticlesMoved || s_ownParticlesKept)
+            fprintf(stderr, "[hfr] steps' own pictures drawn between: %llu particle positions the render moved itself (kept, from the step's), "
+                            "%llu it didn't\n", (unsigned long long)s_ownParticlesMoved, (unsigned long long)s_ownParticlesKept);
+        s_ownParticlesMoved = s_ownParticlesKept = 0;
+        if (s_stats.settles)
+            fprintf(stderr, "[hfr] %llu loads or hitches over %lld ms: %d steps after each drawn without pictures between\n",
+                (unsigned long long)s_stats.settles, (long long)(kSettleGapNs / 1'000'000), kSettleSteps);
         s_stats = {};
         // Forget what wasn't seen for a few seconds (render objects are freed and reused).
         const uint32_t now = s_step;
         std::erase_if(s_cars, [&](const auto& kv) { return now - kv.second.step > 300; });
+        std::erase_if(s_helis, [&](const auto& kv) { return now - kv.second.step > 300; });
         std::erase_if(s_cameras, [&](const auto& kv) { return now - kv.second.step > 300; });
         std::erase_if(s_particles, [&](const auto& kv) { return now - kv.second.step > 2; });
     }
+    for (auto& [object, car] : s_cars)
+        car.updated = false;
+    for (auto& [object, heli] : s_helis)
+        heli.updated = false;
 }
 
 // A car's render update: copies the body's matrix (its pointer at +52) to
 // +816, deriving the render's velocities from the change (dt in f1).
 extern "C" PPC_FUNC(__imp__sub_824E9C38);
-PPC_FUNC(sub_824E9C38)
+SB_HOOK(sub_824E9C38)
 {
     if (!s_enabled)
-        return __imp__sub_824E9C38(ctx, base);
+        return SB_ORIGINAL(sub_824E9C38)(ctx, base);
     const uint32_t object = ctx.r3.u32;
     Car& car = s_cars[object];
     Load(base, object + kCarMatrix, car.before);
-    __imp__sub_824E9C38(ctx, base);
+    SB_ORIGINAL(sub_824E9C38)(ctx, base);
     Load(base, object + kCarMatrix, car.after);
     car.step = Step(base);
+    car.updated = true;
+}
+
+// HeliRenderConn's geometry update: copies the body's matrix (its pointer at +52) to the
+// matrix it draws with (+368). Record before/after so Smooth Motion blends the drawn pose
+// like a car's +816 (the render list's +52 body matrix is not blended).
+extern "C" PPC_FUNC(__imp__sub_824EB188);
+SB_HOOK(sub_824EB188)
+{
+    if (!s_enabled)
+    {
+        SB_ORIGINAL(sub_824EB188)(ctx, base);
+        return;
+    }
+    const uint32_t object = ctx.r3.u32;
+    Car& heli = s_helis[object];
+    if (!heli.updated)
+        Load(base, object + kHeliMatrix, heli.before);
+    SB_ORIGINAL(sub_824EB188)(ctx, base);
+    Load(base, object + kHeliMatrix, heli.after);
+    heli.step = Step(base);
+    heli.updated = true;
+}
+
+static bool GuestRange(uint32_t address, uint32_t bytes)
+{
+    return address >= 0x1000 && bytes && uint64_t(address) + bytes <= 0x100000000ull;
+}
+
+static void LogAllocationFailure(const char* where, const std::exception& e)
+{
+    static std::atomic<uint32_t> failures{ 0 };
+    if (failures.fetch_add(1, std::memory_order_relaxed) < 4)
+        fprintf(stderr, "[motionvec] %s: allocation failed (%s); motion data skipped\n", where, e.what());
+}
+
+// The vertex buffers of the parts a car is built from: its CarRenderInfo's part table (+0xB78: a model per slot,
+// model and level of detail, each an eModel whose word 3 points to its eSolid) and the address blocks those solids
+// occupy (a solid's block runs to the next solid in its list). A draw whose vertex buffers fall in a car's blocks
+// is a part of that car. The result is rebuilt only when the car's set of solids changes (the player's
+// customization, a level of detail the game loads): sorted, merged (low, high) pairs of guest physical addresses.
+struct CarPartTable
+{
+    std::shared_ptr<const std::vector<uint32_t>> ranges;
+    uint32_t tailLow = 0;  // start of the highest-addressed solid when its block end is unknown (Vehicle::tailLow)
+};
+static CarPartTable CarPartBuffers(uint8_t* base, uint32_t object)
+{
+    static std::unordered_map<uint32_t, std::pair<uint64_t, CarPartTable>> cars;
+    const CarPartTable none;
+    if (!GuestRange(object, 72))
+        return none;
+    const uint32_t info = PPC_LOAD_U32(object + 68);
+    if (!info || !GuestRange(info, 0xB78 + 380 * 4))
+        return none;
+    auto plausible = [](uint32_t p) { return p >= 0x10000000 && p < 0xC0000000 && (p & 3) == 0; };
+    std::vector<uint32_t> solids;
+    uint64_t hash = 1469598103934665603ull;
+    for (uint32_t i = 0; i < 380; i++)
+    {
+        const uint32_t model = PPC_LOAD_U32(info + 0xB78 + i * 4) & ~3u;
+        if (!plausible(model) || !PPC_LOAD_U32(model + 8))
+            continue;
+        const uint32_t solid = PPC_LOAD_U32(model + 12);
+        if (!plausible(solid))
+            continue;
+        solids.push_back(solid);
+        hash = (hash ^ solid) * 1099511628211ull;
+        // The block's end is part of what is cached: a solid relinked to another moves it.
+        hash = (hash ^ PPC_LOAD_U32(solid + 4)) * 1099511628211ull;
+    }
+    if (solids.empty())
+        return none;
+    auto& cached = cars[object];
+    if (cached.second.ranges && cached.first == hash)
+        return cached.second;
+    std::sort(solids.begin(), solids.end());
+    solids.erase(std::unique(solids.begin(), solids.end()), solids.end());
+    auto all = std::make_shared<std::vector<uint32_t>>();
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    uint32_t tailLow = 0;
+    for (size_t i = 0; i < solids.size(); i++)
+    {
+        // A solid owns its block: up to the next solid in its list (they are laid out one after the other).
+        // A link that is not one (the list's last, a stale pointer) gives no end: the next of this car's
+        // solids in address order is used (they are laid out together), never a guessed length. A guess
+        // (512 KiB) reached into a neighbouring model's vertices, and the scenery drawn from them took the
+        // car's motion: a roadside barrier blurred as if it were driving.
+        const uint32_t solid = solids[i];
+        const uint32_t low = solid & 0x1FFFFFFF;
+        const uint32_t next = PPC_LOAD_U32(solid + 4) - 4;
+        uint32_t end = 0;
+        if (next > solid && next - solid <= 0x100000)
+            end = next & 0x1FFFFFFF;
+        else if (i + 1 < solids.size())
+            end = std::min(solids[i + 1] & 0x1FFFFFFF, low + 0x100000);
+        if (end > low)
+            ranges.emplace_back(low, end);
+        else if (i + 1 == solids.size())
+            tailLow = low;  // the highest solid with no known end; not added to the ranges (no guessed span)
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (const auto& r : ranges)
+    {
+        if (!all->empty() && r.first <= all->back())
+            all->back() = std::max(all->back(), r.second);
+        else
+        {
+            all->push_back(r.first);
+            all->push_back(r.second);
+        }
+    }
+    cached = { hash, CarPartTable{ all, tailLow } };
+    return cached.second;
+}
+
+// The followed car's speed (m/s): how far its body placement (row 3 of its world matrix) moves
+// between two consecutive pictures, over the simulation steps they cover (60 Hz; wall-clock when
+// the game's step counter does not advance). -1 when unknown (first sighting, another car, a
+// missed picture): the blur's camera speed gate then stays open rather than guessing.
+namespace {
+    struct AnchorSpeedState
+    {
+        uint64_t picture = ~0ull;
+        uint32_t anchorId = 0;
+        float x = 0.0f, y = 0.0f, z = 0.0f;
+        double worldStep = -1.0;
+        double time = 0.0;
+        float speed = -1.0f;
+    };
+    AnchorSpeedState s_anchorSpeed[2];
+
+    float AnchorCarSpeed(size_t viewIndex, uint64_t picture, uint32_t anchorId, const motionvectors::Matrix& world, double worldStep,
+        float pictureStep)
+    {
+        if (viewIndex >= 2 || anchorId == 0)
+            return -1.0f;
+        AnchorSpeedState& s = s_anchorSpeed[viewIndex];
+        if (s.picture == picture && s.anchorId == anchorId)
+            return s.speed;
+        const double time = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        const float x = world[12], y = world[13], z = world[14];
+        float speed = -1.0f;
+        if (s.picture != ~0ull && s.anchorId == anchorId && s.picture + 1 == picture)
+        {
+            // Smooth Motion's pictures cover a fraction of a world step (pictureStep); without it
+            // a picture covers the world steps since the last one.
+            const double steps = pictureStep > 0.0f ? double(pictureStep)
+                : worldStep > s.worldStep && s.worldStep >= 0.0 ? worldStep - s.worldStep : 0.0;
+            double dt = 0.0;
+            if (steps > 0.0 && steps <= 8.0)
+                dt = steps / 60.0;
+            else if (time > s.time)
+                dt = time - s.time;
+            if (dt > 1e-4 && dt < 0.5)
+            {
+                const double dx = double(x) - s.x, dy = double(y) - s.y, dz = double(z) - s.z;
+                speed = float(std::sqrt(dx * dx + dy * dy + dz * dz) / dt);
+                if (!std::isfinite(speed) || speed > 200.0f)
+                    speed = std::isfinite(speed) ? 200.0f : -1.0f;
+            }
+        }
+        s = { picture, anchorId, x, y, z, worldStep, time, speed };
+        return speed;
+    }
 }
 
 // A view setup: records the camera each view of the real picture used.
 extern "C" PPC_FUNC(__imp__sub_8243EAC0);
-PPC_FUNC(sub_8243EAC0)
+SB_HOOK(sub_8243EAC0)
 {
     const uint32_t view = ctx.r4.u32;
+    const bool viewValid = GuestRange(view, 72);
     // M3: an in-between picture that leaves a pass out keeps that pass's
     // views as the real picture set them up (KeepView).
     if (KeepView(view))
         return;
-    if (s_enabled && !s_inBetween.load(std::memory_order_acquire) && s_ownFraction.load(std::memory_order_acquire) == 0.0f && view)
-        if (const uint32_t camera = PPC_LOAD_U32(view + 64))
+    if (s_enabled && !s_inBetween.load(std::memory_order_acquire) && s_ownFraction.load(std::memory_order_acquire) == 0.0f && viewValid)
+        if (const uint32_t camera = PPC_LOAD_U32(view + 64); camera && GuestRange(camera, std::max<uint32_t>(64, kCameraFov + 2)))
         {
-            Camera& c = s_cameras[camera];
-            Load(base, camera, c.m);
-            c.fov = PPC_LOAD_U16(camera + kCameraFov);
-            c.step = Step(base);
+            try
+            {
+                Camera& c = s_cameras[camera];
+                Load(base, camera, c.m);
+                c.fov = PPC_LOAD_U16(camera + kCameraFov);
+                c.step = Step(base);
+            }
+            catch (const std::exception& e)
+            {
+                LogAllocationFailure("camera snapshot", e);
+            }
         }
     hfrdiag::OnViewSetup(base, view);
-    __imp__sub_8243EAC0(ctx, base);
+    const uint32_t matrices = ctx.r3.u32;
+    SB_ORIGINAL(sub_8243EAC0)(ctx, base);
+    // Player views (ids 1 and 2) lay out their matrices at the first argument:
+    // view +0, projection +64, view-projection +128 (16 floats each). Only the
+    // per-object motion blur or a motion-vector consumer uses them and the car list below.
+    const uint32_t viewId = viewValid ? PPC_LOAD_U32(view + 4) : 0;
+    if (matrices && viewValid && GuestRange(matrices, 192) && (viewId == 1 || (viewId == 2 && game::split_screen::GameSaysSplit())) &&
+        motionvectors::g_captureRequired.load(std::memory_order_acquire))
+    {
+        try
+        {
+            motionvectors::Matrix v, vp;
+            Load(base, matrices, v.data());
+            Load(base, matrices + 128, vp.data());
+            // The vehicle render list (the same one hfr_diag reads): render objects, count.
+            std::vector<motionvectors::Vehicle> vehicles;
+            // eView::GetCameraMover (sub_820EA630) uses the first link at +68.
+            // Its virtual GetAnchor (+16) identifies the followed car by world id:
+            // anchor +148, VehicleRenderConn +48 (as in RenderFlares, sub_824E6220).
+            uint32_t anchor = 0;
+            const uint32_t moverLink = PPC_LOAD_U32(view + 68);
+            if (moverLink && moverLink != view + 68 && GuestRange(moverLink, 4) && moverLink > 4)
+            {
+                const uint32_t mover = moverLink - 4;
+                const uint32_t vtable = PPC_LOAD_U32(mover);
+                const uint32_t getAnchor = GuestRange(vtable, 20) ? PPC_LOAD_U32(vtable + 16) : 0;
+                if (getAnchor && GuestRange(getAnchor, 4))
+                    anchor = GuestToHostFunction<uint32_t>(getAnchor, mover);
+            }
+            const uint32_t anchorId = anchor && GuestRange(anchor, 152) ? PPC_LOAD_U32(anchor + 148) : 0;
+            bool nitrous = false;
+            motionvectors::Matrix anchorWorld{};
+            bool haveAnchor = false;
+            const uint32_t items = PPC_LOAD_U32(0x82C84D3C), count = PPC_LOAD_U32(0x82C84D44);
+            if (items && count && count < 64 && GuestRange(items, count * 4))
+                for (uint32_t i = 0; i < count; i++)
+                    if (const uint32_t object = PPC_LOAD_U32(items + i * 4); object && GuestRange(object, kWheelRenderDeltaAngle + 4))
+                    {
+                        motionvectors::Vehicle car;
+                        car.id = object;
+                        // The matrix every car is drawn with (HFR blends it for in-between pictures). The
+                        // body's matrix through +52 is the fallback for a connector with no render copy yet
+                        // or the helicopter (its +816 stays zero or an invalid/near-origin matrix). The
+                        // render update derives +816 from +52 (sub_824E9C38); they are not identical, and
+                        // mixing them across Smooth Motion pictures made the parts miss their pose in the
+                        // picture before (F9 car-coloured, vertical blur).
+                        const uint32_t bodyMatrixRaw = PPC_LOAD_U32(object + kBodyMatrixPtr);
+                        const uint32_t bodyMatrix = GuestRange(bodyMatrixRaw, 64) ? bodyMatrixRaw : 0;
+                        const uint32_t vtable = PPC_LOAD_U32(object);
+                        if (vtable && GuestRange(vtable, kHeliVtableDraw + 4) &&
+                            PPC_LOAD_U32(vtable + kHeliVtableDraw) == region::Addr(kHeliDraw))
+                            Load(base, object + kHeliMatrix, car.world.data());
+                        else
+                            Load(base, object + kCarMatrix, car.world.data());
+                        car.unblended = !motionvectors::VehicleWorldPlaced(car.world);
+                        if (bodyMatrix && car.unblended)
+                            Load(base, bodyMatrix, car.world.data());
+                        // An object not yet placed (or a non-car entry read with the car layout) has no
+                        // usable placement: publishing it at the origin let the at-origin ownership rule
+                        // claim static scenery draws whose local matrix sits at the origin (road chunks).
+                        if (!motionvectors::VehicleWorldPlaced(car.world))
+                            continue;
+                        float wheels[4][3], radius = 0.0f;
+                        for (int w = 0; w < 4; w++)
+                        {
+                            for (int k = 0; k < 3; k++)
+                            {
+                                const uint32_t raw = PPC_LOAD_U32(object + 144 + w * 16 + k * 4);
+                                memcpy(&wheels[w][k], &raw, 4);
+                            }
+                            const uint32_t raw = PPC_LOAD_U32(object + 208 + w * 4);
+                            float r;
+                            memcpy(&r, &raw, 4);
+                            radius = std::max(radius, r);
+                        }
+                        motionvectors::BoxFromWheels(wheels, radius, car);
+                        // The game's own anti-strobe roll cap for this car (radians per picture): the
+                        // wheel vector guard's same-hub limit is derived from it (motion_vectors.h).
+                        {
+                            const uint32_t raw = PPC_LOAD_U32(object + kWheelRenderDeltaAngle);
+                            memcpy(&car.wheelCap, &raw, 4);
+                        }
+                        const CarPartTable partTable = CarPartBuffers(base, object);
+                        car.buffers = partTable.ranges;
+                        car.tailLow = partTable.tailLow;
+                        car.tailLimit = partTable.tailLow ? partTable.tailLow + motionvectors::Vehicle::kTailSpan : 0;
+                        if (anchor && PPC_LOAD_U32(object + 48) == anchorId)
+                        {
+                            anchorWorld = car.world;
+                            haveAnchor = true;
+                            if (const uint32_t info = PPC_LOAD_U32(object + kCarInfo); info && GuestRange(info, 4496))
+                                nitrous = PPC_LOAD_U32(info + 4492) != 0;  // CarRenderInfo::NOSstate, also used by light trails
+                        }
+                        vehicles.push_back(car);
+                    }
+            float pictureStep = 0.0f;
+            if (s_enabled)
+            {
+                static std::array<float, 2> lastBetween{ 0.0f, 0.0f };
+                const size_t vi = viewId - 1;
+                if (s_inBetween.load(std::memory_order_acquire))
+                {
+                    pictureStep = s_fraction.load(std::memory_order_relaxed);
+                    lastBetween[vi] = pictureStep;
+                }
+                else if (s_ownFraction.load(std::memory_order_acquire) > 0.0f)
+                    lastBetween[vi] = 0.0f;
+                else if (lastBetween[vi] > 0.0f)
+                {
+                    pictureStep = 1.0f - lastBetween[vi];
+                    lastBetween[vi] = 0.0f;
+                }
+            }
+            const double worldStep = double(Step(base));
+            const float carSpeed = haveAnchor ? AnchorCarSpeed(viewId - 1, motionvectors::g_guestPictures.load(std::memory_order_relaxed),
+                anchorId, anchorWorld, worldStep, pictureStep) : -1.0f;
+            motionvectors::Publish(v, vp, std::move(vehicles), nitrous, game::g_pauseMenuSignal.Snapshot(), viewId - 1, worldStep, carSpeed,
+                pictureStep);
+        }
+        catch (const std::exception& e)
+        {
+            LogAllocationFailure("vehicle snapshot", e);
+        }
+    }
+}
+
+// ---- Smackable prop motion vectors (runtime/gpu/motion_vectors.h) ----
+//
+// The game's smackables (barrels, fence sections, lightposts) are persistent SmackableRenderConn
+// objects, each owning a WorldModel. Their chain on the guest render thread:
+//   sub_824D9680  constructor: a new SmackableRenderConn gets a creation generation
+//   sub_824D9908  WorldModel attach/change (+48); sub_824D9860 destructor
+//   sub_824F9970  WorldModel::RenderModel: the object whose model is being rendered
+//   sub_824F9888  RenderNode: the hierarchy's stable node index (r5) for the model (r3)
+//   sub_8243E1F0  eView::Render(model, matrix): the queued per-picture scratch matrix
+//   sub_824525C8  sorted playback: the record carries that matrix and its solid into the draw
+// The last hook brackets the draw's own PM4 packets with NOP metadata packets (the object's
+// generation, node, mesh, view, index span and queued world matrix); the command processor
+// decodes them, the renderer matches the draw to them and NoteSmackableDraw gives it the object's
+// own motion. The identity is the SmackableRenderConn (generation) and hierarchy node, not a
+// nearest mesh or proximity: identical props in a row stay separate.
+namespace
+{
+    thread_local hfr::SmackableOrigin s_smackableOrigin;
+    thread_local uint32_t s_smackableNodeModel = 0, s_smackableNode = ~0u;
+    std::unordered_map<uint32_t, hfr::SmackableOrigin> s_smackableOwners;          // WorldModel -> its smackable
+    std::unordered_map<uint32_t, uint64_t> s_smackableGenerations;                 // SmackableRenderConn -> generation
+    std::unordered_map<uint64_t, hfr::SmackableOrigin> s_smackableDrawOrigins;     // (queued matrix, solid) -> smackable
+    uint64_t s_smackablePrunedPicture = ~0ull;
+    std::mutex s_smackableMutex;
+    constexpr uint32_t kD3DDevicePointer = 0x82A2CF60;         // the global holding the D3D device
+    constexpr uint32_t kReserveCommandSpace = 0x82597070;      // the game's command-buffer reserve helper
+
+    // The lifecycle maps below are always kept (an object created before Motion Blur was turned on
+    // must still be known when it is enabled); the per-draw hooks only work while the renderer is
+    // capturing motion vectors.
+    bool SmackableCapture()
+    {
+        return motionvectors::g_captureRequired.load(std::memory_order_acquire);
+    }
+
+    hfr::SmackableOrigin SmackableOrigin(uint32_t connection, uint32_t worldModel)
+    {
+        const auto generation = s_smackableGenerations.find(connection);
+        hfr::SmackableOrigin origin;
+        origin.connection = connection;
+        origin.worldModel = worldModel;
+        origin.generation = generation != s_smackableGenerations.end() ? generation->second : 0;
+        return origin;
+    }
+
+    bool EmitSmackableScope(PPCContext& ctx, uint8_t* base, const motionvectors::SmackableScope& scope)
+    {
+        const auto packet = motionvectors::EncodeSmackableScope(scope);
+        const uint32_t device = PPC_LOAD_U32(region::Addr(kD3DDevicePointer));
+        if (!GuestRange(device, 12) || (device & 3))
+        {
+            static std::atomic<uint32_t> invalid{ 0 };
+            if (invalid.fetch_add(1, std::memory_order_relaxed) < 4)
+                fprintf(stderr, "[smackgpu] invalid D3D device pointer %08X; prop vectors skipped\n", device);
+            return false;
+        }
+        return motionvectors::WriteSmackablePacket(device, packet,
+            [base](uint32_t address) { return PPC_LOAD_U32(address); },
+            [base](uint32_t address, uint32_t word) { PPC_STORE_U32(address, word); },
+            [&ctx, base, device] {
+                PPCContext reserve = ctx;
+                reserve.r3.u64 = device;
+                g_memory.FindFunction(region::Addr(kReserveCommandSpace))(reserve, base);
+            });
+    }
+
+    // eView::Render (sub_8243E1F0): remember which smackable queued this model and matrix (the
+    // sorted playback's record names the same queued matrix pointer and solid), or erase the key
+    // for any other model (the scratch matrix memory is reused from picture to picture).
+    void NoteSmackableQueued(uint8_t* base, uint32_t model, uint32_t matrix)
+    {
+        if (!SmackableCapture() || !model || !matrix || !GuestRange(model, 16) || !GuestRange(matrix, 64))
+            return;
+        std::lock_guard lock(s_smackableMutex);
+        try
+        {
+            const uint64_t picture = motionvectors::g_guestPictures.load(std::memory_order_relaxed);
+            if (picture / 16 != s_smackablePrunedPicture / 16)
+            {
+                std::erase_if(s_smackableDrawOrigins, [&](const auto& entry) {
+                    return entry.second.queuedPicture > picture || picture - entry.second.queuedPicture > 16;
+                });
+                s_smackablePrunedPicture = picture;
+            }
+            const uint64_t key = (uint64_t(matrix) << 32) | PPC_LOAD_U32(model + 12);
+            if (s_smackableOrigin.connection && s_smackableOrigin.generation)
+            {
+                auto origin = s_smackableOrigin;
+                origin.queuedPicture = picture;
+                s_smackableDrawOrigins[key] = origin;
+            }
+            else
+                s_smackableDrawOrigins.erase(key);
+        }
+        catch (const std::exception& e)
+        {
+            LogAllocationFailure("smackable queue", e);
+        }
+    }
+
+    // SmackableRenderConn::SmackableRenderConn (sub_824D9680): a new object, a new generation.
+    void SmackableCreated(uint32_t connection)
+    {
+        std::lock_guard lock(s_smackableMutex);
+        static uint64_t generation = 0;
+        try
+        {
+            s_smackableGenerations[connection] = ++generation;
+        }
+        catch (const std::exception& e)
+        {
+            LogAllocationFailure("smackable creation", e);
+        }
+    }
+
+    // SmackableRenderConn's WorldModel attach/change (sub_824D9908): +48 is its WorldModel.
+    void SmackableModelChanged(uint32_t connection, uint32_t before, uint32_t after)
+    {
+        std::lock_guard lock(s_smackableMutex);
+        try
+        {
+            if (before)
+                s_smackableOwners.erase(before);
+            if (after)
+                s_smackableOwners[after] = SmackableOrigin(connection, after);
+        }
+        catch (const std::exception& e)
+        {
+            LogAllocationFailure("smackable model change", e);
+        }
+    }
+
+    // SmackableRenderConn's destructor (sub_824D9860).
+    void SmackableDestroyed(uint8_t* base, uint32_t connection)
+    {
+        std::lock_guard lock(s_smackableMutex);
+        if (GuestRange(connection, 52))
+        {
+            const uint32_t worldModel = PPC_LOAD_U32(connection + 48);
+            if (worldModel)
+                s_smackableOwners.erase(worldModel);
+        }
+        s_smackableGenerations.erase(connection);
+    }
+}
+
+namespace hfr
+{
+    SmackableOrigin EnterSmackableModel(uint32_t worldModel, uint32_t view)
+    {
+        const SmackableOrigin previous = s_smackableOrigin;
+        s_smackableOrigin = {};
+        if (SmackableCapture())
+        {
+            std::lock_guard lock(s_smackableMutex);
+            if (const auto owner = s_smackableOwners.find(worldModel); owner != s_smackableOwners.end())
+            {
+                s_smackableOrigin = owner->second;
+                s_smackableOrigin.node = s_smackableNodeModel == worldModel ? s_smackableNode : ~0u;
+                s_smackableOrigin.view = view;
+            }
+        }
+        return previous;
+    }
+
+    void LeaveSmackableModel(const SmackableOrigin& previous)
+    {
+        s_smackableOrigin = previous;
+    }
+}
+
+extern "C" PPC_FUNC(__imp__sub_824D9680);
+SB_HOOK(sub_824D9680)
+{
+    const uint32_t connection = ctx.r3.u32;
+    SB_ORIGINAL(sub_824D9680)(ctx, base);
+    SmackableCreated(connection);
+}
+
+extern "C" PPC_FUNC(__imp__sub_824D9908);
+SB_HOOK(sub_824D9908)
+{
+    const uint32_t connection = ctx.r3.u32;
+    if (!GuestRange(connection, 52))
+        return SB_ORIGINAL(sub_824D9908)(ctx, base);
+    const uint32_t before = PPC_LOAD_U32(connection + 48);
+    SB_ORIGINAL(sub_824D9908)(ctx, base);
+    const uint32_t after = PPC_LOAD_U32(connection + 48);
+    if (before != after)
+        SmackableModelChanged(connection, before, after);
+}
+
+extern "C" PPC_FUNC(__imp__sub_824D9860);
+SB_HOOK(sub_824D9860)
+{
+    SmackableDestroyed(base, ctx.r3.u32);
+    SB_ORIGINAL(sub_824D9860)(ctx, base);
+}
+
+// RenderNode's r5 is the hierarchy's stable node index, including recursive children.
+extern "C" PPC_FUNC(__imp__sub_824F9888);
+SB_HOOK(sub_824F9888)
+{
+    if (!SmackableCapture())
+        return SB_ORIGINAL(sub_824F9888)(ctx, base);
+    const uint32_t previousModel = s_smackableNodeModel, previousNode = s_smackableNode;
+    s_smackableNodeModel = ctx.r3.u32;
+    s_smackableNode = ctx.r5.u32;
+    SB_ORIGINAL(sub_824F9888)(ctx, base);
+    s_smackableNodeModel = previousModel;
+    s_smackableNode = previousNode;
+}
+
+// Sorted playback (sub_824525C8): the record's solid (+4) and queued matrix (+24) join back to the
+// smackable that queued them; its mesh (+0, an eModel: index count at +40, index offset at +24 in
+// the solid's platform block) and view give the draw's scope. Bracket the draw's packets with the
+// scope before and the cleared scope (generation 0) after.
+extern "C" PPC_FUNC(__imp__sub_824525C8);
+SB_HOOK(sub_824525C8)
+{
+    motionvectors::SmackableScope scope;
+    if (SmackableCapture())
+    {
+        std::lock_guard lock(s_smackableMutex);
+        const uint64_t picture = motionvectors::g_guestPictures.load(std::memory_order_relaxed);
+        const uint32_t record = ctx.r3.u32;
+        if (GuestRange(record, 32))
+        {
+            const uint32_t solid = PPC_LOAD_U32(record + 4), matrix = PPC_LOAD_U32(record + 24);
+            const uint64_t key = (uint64_t(matrix) << 32) | solid;
+            if (const auto origin = s_smackableDrawOrigins.find(key); origin != s_smackableDrawOrigins.end())
+            {
+                const uint32_t mesh = PPC_LOAD_U32(record);
+                const uint32_t plat = GuestRange(solid, 4) ? PPC_LOAD_U32(solid) : 0;
+                if (GuestRange(mesh, 44) && GuestRange(plat, 48) && GuestRange(matrix, 64))
+                {
+                    scope.generation = origin->second.generation;
+                    scope.picture = picture;
+                    scope.node = origin->second.node;
+                    scope.mesh = mesh;
+                    scope.view = origin->second.view;
+                    scope.count = PPC_LOAD_U16(mesh + 40);
+                    scope.blendMatrices = PPC_LOAD_U32(record + 28);
+                    scope.indices = motionvectors::IndexPhysicalAddress(PPC_LOAD_U32(plat + 44) +
+                        (PPC_LOAD_U32(mesh + 24) - PPC_LOAD_U32(plat + 24)));
+                    for (size_t i = 0; i < scope.world.size(); ++i)
+                    {
+                        const uint32_t bits = PPC_LOAD_U32(matrix + uint32_t(i) * 4);
+                        scope.world[i] = std::bit_cast<float>(bits);
+                    }
+                }
+            }
+        }
+    }
+    const bool opened = scope.generation && EmitSmackableScope(ctx, base, scope);
+    SB_ORIGINAL(sub_824525C8)(ctx, base);
+    if (opened && !EmitSmackableScope(ctx, base, {}))
+        motionvectors::NoteSmackableScopeTainted();
+}
+
+// The GPS direction arrow (Gps::Render, sub_8211D510): renders the Gps singleton's own model (+108)
+// for the player's view through the model render call sub_8243E1F0, which receives the arrow's matrix
+// (a fixed camera-space pose that turns about its centre and pulses in size). motionvectors records
+// the model and that matrix each picture so the renderer gives the arrow's draws their own motion.
+extern "C" PPC_FUNC(__imp__sub_8211D510);
+SB_HOOK(sub_8211D510)
+{
+    if (const uint32_t gps = ctx.r3.u32; GuestRange(gps, 112))
+        motionvectors::NoteArrowModel(PPC_LOAD_U32(gps + 108));
+    SB_ORIGINAL(sub_8211D510)(ctx, base);
+}
+
+extern "C" PPC_FUNC(__imp__sub_8243E1F0);
+SB_HOOK(sub_8243E1F0)
+{
+    const uint32_t model = ctx.r4.u32, matrix = ctx.r5.u32, view = ctx.r3.u32;
+    if (model && model == motionvectors::g_arrowModel.load(std::memory_order_relaxed) && GuestRange(matrix, 64) && GuestRange(view, 8))
+    {
+        motionvectors::Matrix world;
+        Load(base, matrix, world.data());
+        motionvectors::NoteArrowRender(PPC_LOAD_U32(view + 4), world);
+    }
+    NoteSmackableQueued(base, model, matrix);
+    SB_ORIGINAL(sub_8243E1F0)(ctx, base);
 }
 
 // A camera's update (sub_82161000: keeps its last pose at +224 and derives
@@ -1229,7 +2176,7 @@ PPC_FUNC(sub_8243EAC0)
 // (the motion blur's) is the step's, not t of it (run h5: the in-between
 // pictures' road streaks in a cutscene alternated by up to 14 levels).
 extern "C" PPC_FUNC(__imp__sub_82161000);
-PPC_FUNC(sub_82161000)
+SB_HOOK(sub_82161000)
 {
     if (s_enabled && s_inBetween.load(std::memory_order_acquire) && ctx.r3.u32)
     {
@@ -1240,7 +2187,7 @@ PPC_FUNC(sub_82161000)
     }
     else if (const float own = s_ownFraction.load(std::memory_order_acquire); s_enabled && own > 0.0f && s_blendCameras)
         ctx.f1.f64 *= own;
-    __imp__sub_82161000(ctx, base);
+    SB_ORIGINAL(sub_82161000)(ctx, base);
 }
 
 // D3D's swap sync (sub_82598670, from the swap sub_82598DD0, before the
@@ -1253,14 +2200,16 @@ PPC_FUNC(sub_82161000)
 // packets), so the guest vblank, the game's frame clock, still releases one
 // swap a step: the real picture's.
 extern "C" PPC_FUNC(__imp__sub_82598670);
-PPC_FUNC(sub_82598670)
+SB_HOOK(sub_82598670)
 {
-    if (!s_inBetween.load(std::memory_order_acquire))
-        return __imp__sub_82598670(ctx, base);
+    const bool inBetween = s_inBetween.load(std::memory_order_acquire);
+    timeline::GameSwapped(inBetween);  // the hitch reports' "game: longest frame"
+    if (!inBetween)
+        return SB_ORIGINAL(sub_82598670)(ctx, base);
     const uint32_t device = ctx.r3.u32;
     const uint32_t interval = PPC_LOAD_U32(device + kDevicePresentInterval);
     PPC_STORE_U32(device + kDevicePresentInterval, 0x80000000u);
-    __imp__sub_82598670(ctx, base);
+    SB_ORIGINAL(sub_82598670)(ctx, base);
     PPC_STORE_U32(device + kDevicePresentInterval, interval);
 }
 
@@ -1278,7 +2227,7 @@ PPC_FUNC(sub_82598670)
 // segments of the same size (when D3D allocates it itself: no memory given).
 // NFSMW_HFR_SECONDARY=<n> sets the factor (1: the game's own).
 extern "C" PPC_FUNC(__imp__sub_82597FF0);
-PPC_FUNC(sub_82597FF0)
+SB_HOOK(sub_82597FF0)
 {
     const uint32_t params = ctx.r4.u32;
     if (params)
@@ -1312,7 +2261,7 @@ PPC_FUNC(sub_82597FF0)
             fprintf(stderr, "[hfr] D3D's primary ring made %u times larger: %u bytes\n", primaryFactor, size);
         }
     }
-    __imp__sub_82597FF0(ctx, base);
+    SB_ORIGINAL(sub_82597FF0)(ctx, base);
 }
 
 // The eye adaptation's luminance readback (sub_82223308, from sub_822234F0:
@@ -1323,16 +2272,17 @@ PPC_FUNC(sub_82597FF0)
 // stalled a picture against 0.11 ms a frame at 60). Its result is put back
 // with the exposure after the picture anyway: an in-between picture uses
 // the last real one's.
-//   M3: a real picture's own read waits too when the GPU hasn't resolved
-// the target yet: at 120 fps the GPU is behind by the in-between picture's
-// work, and the guard stalled the render thread there 2.5 ms a second on the
-// M1 Pro (M3's run d4a: 141-180 stalls of 3-4 ms in 200 s; 33 at 60 fps). With
-// Smooth Motion the real picture then reads the last real picture's target
-// (a frame old: the exposure moves 2% a frame toward it, which doesn't show).
+//   A real picture's own read waited too when the GPU hadn't resolved the
+// target yet: at 120 fps, where the GPU is behind by the in-between picture's
+// work (M3's run d4a: 141-180 stalls of 3-4 ms in 200 s), and at any frame
+// rate where the GPU sets the pace: one stall a picture of 13-20 ms on the M1
+// Pro at 3x, of 22-25 ms on a UHD 620 once the command processor sleeps
+// instead of spinning. It reads an older one then (eye_adaptation::Reading).
 // NFSMW_HFR_STALE_LUMINANCE=0: it waits, as before.
 extern "C" PPC_FUNC(__imp__sub_82223308);
-PPC_FUNC(sub_82223308)
+SB_HOOK(sub_82223308)
 {
+    using namespace game::eye_adaptation;
     static double last = 0.0;  // the last real picture's (whichever thread plays it)
     if (s_enabled && s_inBetween.load(std::memory_order_acquire))
     {
@@ -1340,42 +2290,24 @@ PPC_FUNC(sub_82223308)
         return;
     }
     static const bool staleOk = [] { const char* v = std::getenv("NFSMW_HFR_STALE_LUMINANCE"); return !(v && v[0] == '0'); }();
-    // The game reads the target it has just resolved, of two it takes in
-    // turn: while the GPU is still on its way there (run d5a: 130-450 of
-    // 600 real pictures), the other one, which the last real picture
-    // resolved and the GPU has finished, is read instead. Failing that the
-    // last reading, at most kStaleReadings frames in a row.
-    constexpr int kStaleReadings = 3;
-    static int stale = 0;
-    static uint32_t targets[2] = {};  // the last two targets read (most recent first)
-    const uint32_t target = ctx.r3.u32;
-    if (target != targets[0])
+    static Reading reading;
+    const auto from = reading.Choose(ctx.r3.u32, !staleOk || PPC_LOAD_U8(kTakeOver),
+        [](uint32_t target) { return writewatch::GpuWritePending(target & 0x1FFFFFFF, kSmallPictureBytes); });
+    if (from != Reading::From::kAsked)
+        s_staleLuminance.fetch_add(1, std::memory_order_relaxed);
+    if (from == Reading::From::kLast)
     {
-        targets[1] = targets[0];
-        targets[0] = target;
+        ctx.f1.f64 = last;
+        return;
     }
-    if (s_enabled && staleOk && writewatch::GpuWritePending(target & 0x1FFFFFFF, 4096))
-    {
-        const uint32_t other = targets[1];
-        if (other && other != target && !writewatch::GpuWritePending(other & 0x1FFFFFFF, 4096))
-        {
-            s_staleLuminance.fetch_add(1, std::memory_order_relaxed);
-            ctx.r3.u32 = other;
-            __imp__sub_82223308(ctx, base);
-            last = ctx.f1.f64;
-            stale = 0;
-            return;
-        }
-        if (stale < kStaleReadings)
-        {
-            stale++;
-            s_staleLuminance.fetch_add(1, std::memory_order_relaxed);
-            ctx.f1.f64 = last;
-            return;
-        }
-    }
-    stale = 0;
-    __imp__sub_82223308(ctx, base);
+    if (from == Reading::From::kOther)
+        ctx.r3.u32 = reading.Other();
+    // On a graphics card with its own copy of guest memory: read where the GPU
+    // left it in ordinary memory, else page by page out of the card.
+    if (const uint8_t* picture = writewatch::BackCopy(ctx.r3.u32 & 0x1FFFFFFF, kSmallPictureBytes))
+        ctx.f1.f64 = Brightness(picture);
+    else
+        SB_ORIGINAL(sub_82223308)(ctx, base);
     last = ctx.f1.f64;
 }
 
@@ -1393,38 +2325,38 @@ PPC_FUNC(sub_82223308)
 // maps, 3.8 without the environment map, 4.5 without the mirror, 1.6
 // without all three.
 extern "C" PPC_FUNC(__imp__sub_824439B0);
-PPC_FUNC(sub_824439B0)
+SB_HOOK(sub_824439B0)
 {
     if (Skip(kSkipShadow))
         return;
-    __imp__sub_824439B0(ctx, base);
+    SB_ORIGINAL(sub_824439B0)(ctx, base);
 }
 
 // The shadow views' fit to the player's view (render setup sub_82440F98:
 // sub_82454DC8 sets up view 13 or 14 from view 1 or 2, sub_82456030 view 15
 // or 16): kept from the real picture with the shadow maps (KeepView).
 extern "C" PPC_FUNC(__imp__sub_82454DC8);
-PPC_FUNC(sub_82454DC8)
+SB_HOOK(sub_82454DC8)
 {
     if (KeepShadowFit())
         return;
-    __imp__sub_82454DC8(ctx, base);
+    SB_ORIGINAL(sub_82454DC8)(ctx, base);
 }
 
 extern "C" PPC_FUNC(__imp__sub_82456030);
-PPC_FUNC(sub_82456030)
+SB_HOOK(sub_82456030)
 {
     if (KeepShadowFit())
         return;
-    __imp__sub_82456030(ctx, base);
+    SB_ORIGINAL(sub_82456030)(ctx, base);
 }
 
 extern "C" PPC_FUNC(__imp__sub_82444178);
-PPC_FUNC(sub_82444178)
+SB_HOOK(sub_82444178)
 {
     if (Skip(kSkipView4))
         return;
-    __imp__sub_82444178(ctx, base);
+    SB_ORIGINAL(sub_82444178)(ctx, base);
 }
 
 // The eye adaptation's luminance measurement (sub_822234F0: downsamples the
@@ -1436,19 +2368,19 @@ PPC_FUNC(sub_82444178)
 // waits for the in-between picture's resolve, in the same pages.
 // NFSMW_HFR_SKIP=lum (M3): none in in-between pictures.
 extern "C" PPC_FUNC(__imp__sub_822234F0);
-PPC_FUNC(sub_822234F0)
+SB_HOOK(sub_822234F0)
 {
     if (Skip(kSkipLum))
         return;
-    __imp__sub_822234F0(ctx, base);
+    SB_ORIGINAL(sub_822234F0)(ctx, base);
 }
 
 extern "C" PPC_FUNC(__imp__sub_82444520);
-PPC_FUNC(sub_82444520)
+SB_HOOK(sub_82444520)
 {
     if (Skip(kSkipEnv))
         return;
-    __imp__sub_82444520(ctx, base);
+    SB_ORIGINAL(sub_82444520)(ctx, base);
 }
 
 // M3: each picture's own command-processor time and draws (command processor

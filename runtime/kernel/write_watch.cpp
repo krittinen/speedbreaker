@@ -3,7 +3,11 @@
 #include "write_watch.h"
 #include "memory.h"
 
+#include <cpu/efficiency.h>
 #include <cpu/guest_time.h>
+#include <cpu/sync_wait.h>
+#include <gpu/command_processor.h>
+#include <report/cpu_use.h>
 #ifndef _WIN32
 #include <sys/mman.h>
 #include <unistd.h>
@@ -16,6 +20,8 @@
 namespace writewatch
 {
     std::atomic<bool> g_submitRequested{ false };
+    std::atomic<uint64_t> g_submitWanted{ 0 };
+    std::atomic<std::atomic<uint64_t>*> g_resolved{ nullptr };
     thread_local bool t_gpuThread = false;
     std::atomic<uint32_t> g_snapsOpen{ 0 };
 
@@ -52,6 +58,8 @@ namespace writewatch
         std::unique_ptr<std::atomic<uint64_t>[]> s_gpuRead, s_gpuWrite;
         std::unique_ptr<std::atomic<uint8_t>[]> s_prot;  // 0 RW, 1 read-only, 2 none
         std::atomic<uint64_t> s_completed{ 0 };
+        // Completions, for the stalls that block on them (kCpSync: WaitForGpu).
+        syncwait::EventCount s_completions;
         // Host pages opened for an access to a guest page without hazards
         // while another of its guest pages still has one: protected again
         // at the next Rearm (submission boundary).
@@ -74,6 +82,15 @@ namespace writewatch
         // (0 = never), and whether the GPU wrote it last (resolves), which
         // makes the guest's copy stale until a CPU access reads it back.
         uint8_t* s_shadow = nullptr;
+        // ComesBackAt(): host pages first to last, and where their bytes are too
+        // (under s_protectMutex). And per host page, whether it ever came back.
+        struct Back
+        {
+            uint32_t first = 1, last = 0;
+            const uint8_t* copy = nullptr;
+        };
+        Back s_back[kBackSlots];
+        std::unique_ptr<std::atomic<uint8_t>[]> s_cameBack;
         std::unique_ptr<std::atomic<uint64_t>[]> s_shadowSeq;
         std::unique_ptr<std::atomic<uint8_t>[]> s_gpuOwned;
         // Highest write sequence per 256 KB block: clean ranges are skipped
@@ -477,7 +494,12 @@ namespace writewatch
             if (!s_shadow || !s_gpuOwned[page].load())
                 return;
             SetProt(page, 0);
-            memcpy(GuestPage(page), s_shadow + (uint64_t(page) << s_pageShift), s_pageSize);
+            const uint8_t* from = s_shadow + (uint64_t(page) << s_pageShift);
+            for (const Back& b : s_back)
+                if (page >= b.first && page <= b.last)
+                    from = b.copy + (uint64_t(page - b.first) << s_pageShift);
+            memcpy(GuestPage(page), from, s_pageSize);
+            s_cameBack[page].store(1, std::memory_order_relaxed);
             s_readbackBytes += s_pageSize;
             s_gpuOwned[page].store(0);
             s_blockOwned[(uint64_t(page) << s_pageShift) >> kBlockShift].fetch_sub(1, std::memory_order_release);  // after the copy
@@ -715,9 +737,10 @@ namespace writewatch
         thread_local uint32_t t_faultPhysical = 0;
         thread_local bool t_faultWrite = false;
 
-        // Wait (spinning; this runs in the fault handler) until the GPU is
-        // done with guest page `sub` for this access (`untile`: with its
-        // texture untile, see OpenSnapshot). False: an untile wait gave up.
+        // Wait (polling, or blocking with kCpSync; this runs in the fault
+        // handler) until the GPU is done with guest page `sub` for this
+        // access (`untile`: with its texture untile, see OpenSnapshot).
+        // False: an untile wait gave up.
         // That one waits for a guest page the store doesn't touch, which the
         // guest never ordered against the GPU: the storing thread may hold
         // what the command processor needs before it next submits (with
@@ -728,6 +751,31 @@ namespace writewatch
         // above a frame of GPU latency: below it, each give-up would reload
         // the texture and the next store would wait again, every frame.
         constexpr auto kUntileWait = std::chrono::milliseconds(100);
+        // With cpu/efficiency.h's kCpSync (PR #93) the command processor
+        // parks when idle: a stall asks for its submission once and blocks
+        // until a completion (SetCompleted notifies s_completions with it
+        // on), at most kStallBlock at a time (syncwait::BlockUntilDone).
+        // Every completion wakes it, so this is a backstop nothing relies on,
+        // as the park's (20 ms, command_processor.cpp kParkBackstop): one
+        // that runs out with the GPU done is a wake-up that never came
+        // (counted: cpuuse kStallMissed). It also covers a suspended game
+        // (its GPU work held back until the resume, which the old loop polled
+        // every 1 ms for) at 50 wake-ups a second. The block takes the event
+        // count's mutex in the fault handler, as the handler takes
+        // s_protectMutex: that mutex is held only inside the count's own Wait
+        // and Notify, never around a guest store, so the faulting thread
+        // can't hold it. Without kCpSync, the old loop: a poll every 20 us
+        // that asks for the submission at each poll.
+        constexpr auto kStallBlock = std::chrono::milliseconds(20);
+        // Asks for the submission `use`: what is needed first, then the
+        // request, so whoever takes the request finds this one or a newer.
+        void RequestSubmit(uint64_t use)
+        {
+            uint64_t seen = g_submitWanted.load();
+            while (seen < use && !g_submitWanted.compare_exchange_weak(seen, use)) {}
+            if (!g_submitRequested.exchange(true))
+                gpu::WakeCommandProcessor();  // the worker may be parked
+        }
         bool WaitForGpu(uint32_t sub, bool write, bool untile = false)
         {
             uint64_t use = untile ? s_gpuUntile[sub].load() : Hazard(sub, write);
@@ -735,21 +783,33 @@ namespace writewatch
                 return true;
             auto start = std::chrono::steady_clock::now();
             bool done = true;
-            while (s_completed.load() < use)
+            if (efficiency::On(efficiency::kCpSync))
             {
-                if (untile && std::chrono::steady_clock::now() - start > kUntileWait)
+                const auto stall = syncwait::BlockUntilDone(
+                    s_completions, [use] { return s_completed.load() >= use; }, [use] { RequestSubmit(use); },
+                    untile ? start + kUntileWait : std::chrono::steady_clock::time_point::max(), kStallBlock);
+                done = stall.done;
+                cpuuse::Count(cpuuse::kStallBlock, stall.blocks);
+                cpuuse::Count(cpuuse::kStallMissed, stall.missed);
+            }
+            else
+            {
+                while (s_completed.load() < use)
                 {
-                    done = false;
-                    break;
+                    if (untile && std::chrono::steady_clock::now() - start > kUntileWait)
+                    {
+                        done = false;
+                        break;
+                    }
+                    RequestSubmit(use);
+                    // While the game is suspended the GPU gate holds the
+                    // submission back until it's resumed: poll every 1 ms instead.
+                    // A signal handler can't wait on the gate, only read the flag
+                    // itself (a lock-free atomic; Suspended()'s seqlock would spin
+                    // forever in a fault that interrupted Suspend or Resume).
+                    struct timespec ts{ 0, guesttime::g_state.suspended.load(std::memory_order_relaxed) ? 1'000'000 : 20'000 };
+                    nanosleep(&ts, nullptr);
                 }
-                g_submitRequested.store(true);
-                // While the game is suspended the GPU gate holds the
-                // submission back until it's resumed: poll every 1 ms instead.
-                // A signal handler can't wait on the gate, only read the flag
-                // itself (a lock-free atomic; Suspended()'s seqlock would spin
-                // forever in a fault that interrupted Suspend or Resume).
-                struct timespec ts{ 0, guesttime::g_state.suspended.load(std::memory_order_relaxed) ? 1'000'000 : 20'000 };
-                nanosleep(&ts, nullptr);
             }
             s_stalls++;
             uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start).count());
@@ -758,7 +818,7 @@ namespace writewatch
             {
                 static std::atomic<uint32_t> logged{ 0 };
 #ifdef _WIN32
-                struct { const char* dli_sname = nullptr; } dl;  // host names on Windows: DbgHelp (PLAN.md P3)
+                struct { const char* dli_sname = nullptr; } dl;  // no host name here on Windows (DbgHelp names them in crash reports)
 #else
                 Dl_info dl{};
                 dladdr(t_faultPc, &dl);
@@ -977,6 +1037,32 @@ namespace writewatch
         return 0;
     }
 
+    uint64_t MarkPutOff(uint32_t physical, uint32_t size, Writer kind, uint32_t tag)
+    {
+        if (!s_shadow || !s_pageCount || size == 0)
+            return MarkWritten(physical, size, kind, tag);
+        const uint32_t first = (physical & (kPhysicalSize - 1)) >> s_pageShift;
+        const uint32_t last = std::min<uint64_t>(s_pageCount - 1, (uint64_t(physical & (kPhysicalSize - 1)) + size - 1) >> s_pageShift);
+        // A page's copy is current: made after its last write, and a store
+        // since would have faulted. (The mark in between is never seen:
+        // everybody else reads these under the lock.)
+        constexpr uint64_t kCurrent = UINT64_MAX;
+        std::lock_guard lock(s_protectMutex);
+        for (uint32_t page = first; page <= last; page++)
+        {
+            const uint64_t copied = s_shadowSeq[page].load(std::memory_order_relaxed);
+            if (copied != 0 && s_watched[page].load() && !s_gpuOwned[page].load() &&
+                !(s_snapOf && s_snapOf[page].load(std::memory_order_relaxed)) && PageWritten(page) <= copied)
+                Put(s_shadowSeq[page], kCurrent);
+        }
+        const uint64_t written = MarkWritten(physical, size, kind, tag);
+        const uint64_t sequence = s_sequence.load();
+        for (uint32_t page = first; page <= last; page++)
+            if (s_shadowSeq[page].load(std::memory_order_relaxed) == kCurrent)
+                Put(s_shadowSeq[page], sequence);
+        return written;
+    }
+
     bool WrittenSince(uint32_t physical, uint32_t size, uint64_t sequence)
     {
         if (!s_pageCount || size == 0)
@@ -984,6 +1070,18 @@ namespace writewatch
         if (g_snapsOpen.load(std::memory_order_acquire))
             return Settled<WrittenAfter>(physical, size, sequence);
         return WrittenAfter(physical, size, sequence);
+    }
+
+    bool HostPagesWrittenSince(uint32_t physical, uint32_t size, uint64_t sequence)
+    {
+        if (!s_pageCount || size == 0)
+            return false;
+        // (A snapshot open on one of these pages needs no compare: the store
+        // that opened it came after the watch, which closes any that was open
+        // before, and has marked its guest page.)
+        const uint64_t start = physical & (kPhysicalSize - 1), mask = s_pageSize - 1;
+        const uint64_t first = start & ~mask, end = std::min<uint64_t>(kPhysicalSize, (start + size + mask) & ~mask);
+        return WrittenAfter(uint32_t(first), uint32_t(end - first), sequence);
     }
 
     void BeforeHostWrite(const void* host, size_t size)
@@ -1161,6 +1259,11 @@ namespace writewatch
     void SetCompleted(uint64_t submission)
     {
         s_completed.store(submission);
+        // kCpSync: the stalls blocked on it (WaitForGpu). Always with it on,
+        // so that none is missed; with it off only if one still blocks (it
+        // was just turned off: NFSMW_EFFICIENCY_AB), else nothing.
+        if (efficiency::On(efficiency::kCpSync) || s_completions.Waiting())
+            s_completions.Notify();
     }
 
     void Quiesce()
@@ -1224,9 +1327,84 @@ namespace writewatch
         GpuThreadWrite(host, size, [&] { memcpy(host, data, size); });
     }
 
+    bool ReadBackBefore(uint32_t physical, uint32_t size)
+    {
+        if (!s_shadow || !s_pageCount || size == 0)
+            return false;
+        const uint64_t start = physical & (kPhysicalSize - 1), end = std::min<uint64_t>(kPhysicalSize, start + size);
+        for (uint64_t page = start >> s_pageShift; page <= (end - 1) >> s_pageShift; page++)
+            if (s_cameBack[page].load(std::memory_order_relaxed))
+                return true;
+        return false;
+    }
+
+    void ComesBackAt(uint32_t slot, uint32_t physical, uint32_t size, const uint8_t* copy)
+    {
+        if (!s_shadow || !s_pageCount || slot >= kBackSlots)
+            return;
+        const uint64_t start = physical & (kPhysicalSize - 1), end = std::min<uint64_t>(kPhysicalSize, start + size);
+        const uint64_t first = (start + s_pageSize - 1) >> s_pageShift, past = end >> s_pageShift;  // whole ones
+        std::lock_guard lock(s_protectMutex);
+        s_back[slot] = {};
+        if (copy && first < past)
+            s_back[slot] = { uint32_t(first), uint32_t(past - 1), copy + ((first << s_pageShift) - start) };
+    }
+
+    const uint8_t* BackCopy(uint32_t physical, uint32_t size)
+    {
+        if (!s_shadow || !s_pageCount || size == 0 || GpuWritePending(physical, size))
+            return nullptr;
+        const uint64_t start = physical & (kPhysicalSize - 1), end = std::min<uint64_t>(kPhysicalSize, start + size);
+        const uint64_t first = start >> s_pageShift, last = (end - 1) >> s_pageShift;
+        std::lock_guard lock(s_protectMutex);
+        for (const Back& b : s_back)
+            if (first >= b.first && last <= b.last)
+            {
+                for (uint64_t page = first; page <= last; page++)
+                    if (!s_gpuOwned[page].load(std::memory_order_relaxed))
+                        return nullptr;
+                return b.copy + (start - (uint64_t(b.first) << s_pageShift));
+            }
+        return nullptr;
+    }
+
     void EnableShadow(uint8_t* shadow)
     {
+        if (!s_cameBack)
+            s_cameBack.reset(new std::atomic<uint8_t>[kPhysicalSize >> kSubShift]{});
         s_shadow = shadow;
+        if (!g_resolved.load())
+            g_resolved.store(new std::atomic<uint64_t>[kPhysicalSize >> 18]{});  // (for good, as the copy is)
+    }
+
+    void BeforeResolve(uint32_t physical, uint32_t size)
+    {
+        auto* resolved = g_resolved.load(std::memory_order_relaxed);
+        if (!resolved || size == 0)
+            return;
+        // Whole host pages: that is what comes back.
+        const uint64_t start = physical & (kPhysicalSize - 1), end = std::min<uint64_t>(kPhysicalSize, start + size);
+        const uint64_t first = start >> s_pageShift << (s_pageShift - kSubShift);
+        const uint64_t last = ((((end - 1) >> s_pageShift) + 1) << (s_pageShift - kSubShift)) - 1;
+        for (uint64_t word = first >> 6; word <= last >> 6; word++)
+        {
+            uint64_t bits = ~uint64_t(0);
+            if (word == first >> 6)
+                bits &= ~uint64_t(0) << (first & 63);
+            if (word == last >> 6)
+                bits &= ~uint64_t(0) >> (63 - (last & 63));
+            uint64_t fresh = bits & ~resolved[word].load(std::memory_order_relaxed);
+            if (!fresh) [[likely]]
+                continue;  // (a target resolved every frame)
+            resolved[word].fetch_or(fresh);
+            std::lock_guard lock(s_protectMutex);
+            for (; fresh; fresh &= fresh - 1)
+            {
+                const uint32_t sub = uint32_t(word << 6) + uint32_t(__builtin_ctzll(fresh));
+                if (!s_gpuOwned[sub / s_subsPerPage].load())
+                    BumpWrittenRange(sub, sub, Writer::kResolve, sub << kSubShift);
+            }
+        }
     }
 
     bool RangeWrittenSince(uint32_t physical, uint32_t size, uint64_t sequence)
@@ -1308,6 +1486,9 @@ namespace writewatch
         uint64_t start = physical & (kPhysicalSize - 1);
         uint64_t end = std::min<uint64_t>(kPhysicalSize, start + size);
         std::lock_guard lock(s_protectMutex);
+        for (Back& b : s_back)
+            if (b.first <= (end - 1) >> s_pageShift && b.last >= start >> s_pageShift)
+                b = {};  // what was written before this
         ProtectRun run;
         for (uint64_t page = start >> s_pageShift; page <= (end - 1) >> s_pageShift; page++)
         {
