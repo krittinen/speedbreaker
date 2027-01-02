@@ -317,6 +317,7 @@ namespace settings
             { int32_t(ShadowEdgesMode::Auto), "auto", "Auto" },
             { int32_t(ShadowEdgesMode::Smooth), "smooth", "Smooth" },
             { int32_t(ShadowEdgesMode::Classic), "classic", "Classic" },
+            { int32_t(ShadowEdgesMode::Pcss), "pcss", "PCSS (experimental)" },
         };
 
         constexpr EnumEntry kMovieUpscalingEntries[] = {
@@ -499,7 +500,7 @@ namespace settings
             // Shadow Edges (gpu/shadow_auto.h ShadowEdgesSmooth): the receivers' PCF or the 360's tests, switched live.
             { .id = Id::ShadowEdges, .category = Category::Graphics, .type = Type::Enum, .apply = Apply::Live,
               .table = "video", .key = "shadow_edges", .label = "Shadow Edges",
-              .description = "Smooth softens the stair steps along sun shadow edges: each shadow test is blended across the shadow map's texels instead of switching at once. Classic: the edges as the 360 drew them. Smooth costs a little GPU time, and on a Steam Deck the busiest city scenes can then drop an occasional frame. Auto: Classic on a Steam Deck, Smooth everywhere else.",
+              .description = "Smooth softens the stair steps along sun shadow edges: each shadow test is blended across the shadow map's texels instead of switching at once. Classic: the edges as the 360 drew them. Smooth costs a little GPU time, and on a Steam Deck the busiest city scenes can then drop an occasional frame. PCSS (experimental) adds distance-dependent softness and costs more GPU time. Auto: Classic on a Steam Deck, Smooth everywhere else.",
               .env = "NFSMW_SHADOW_EDGES", .defaultValue = double(ShadowEdgesMode::Auto), .entries = kShadowEdgesEntries },
             // Sharper UI (gpu/sharp_ui.h): front-end draws only, above 1x.
             { .id = Id::SharpUi, .category = Category::Graphics, .type = Type::Bool, .apply = Apply::Live,
@@ -2248,6 +2249,7 @@ namespace settings
         // wait only for the values to be published.
         std::array<std::optional<double>, kCount> fileValues;
         std::array<std::optional<double>, kLegacyPadKeyCount> legacyValues;
+        std::optional<double> legacyShadowEdges;
         std::array<bool, kKeySlotCount> legacyExplicit{};
         bool hasLegacy = false;
         std::string text, readError, lastError, lastVersion;
@@ -2328,6 +2330,17 @@ namespace settings
                                 NodeText(node).c_str());
                         continue;
                     }
+                    if (tableKey.str() == "video" && key.str() == "shadow_filtering")
+                    {
+                        if (auto v = node.as_string(); v && v->get() == "pcss")
+                            legacyShadowEdges = double(ShadowEdgesMode::Pcss);
+                        else if (v && v->get() == "original")
+                            legacyShadowEdges = double(ShadowEdgesMode::Classic);
+                        else
+                            fprintf(stderr, "[settings] %s: %s = %s isn't a known legacy shadow filter; ignored\n",
+                                path.filename().string().c_str(), name.c_str(), NodeText(node).c_str());
+                        continue;
+                    }
                     const Option* o = Find(tableKey.str(), key.str());
                     if (!o)
                     {
@@ -2355,6 +2368,12 @@ namespace settings
                         fromFile++;
                     }
                 }
+            }
+            if (legacyShadowEdges && !fileValues[size_t(Id::ShadowEdges)])
+            {
+                fileValues[size_t(Id::ShadowEdges)] = legacyShadowEdges;
+                fromFile++;
+                fprintf(stderr, "[settings] carried over video.shadow_filtering to video.shadow_edges\n");
             }
             if (hasLegacy)
             {

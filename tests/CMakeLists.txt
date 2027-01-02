@@ -298,19 +298,26 @@ target_include_directories(sharp_ui_test PRIVATE ${CMAKE_BINARY_DIR}/runtime/gen
 # block maths' CPU model; with the game's dumped shaders in game/shaders (not
 # in git: skipped without them), exactly the 13 sun-shadow receivers rewritten,
 # every other shader's GLSL unchanged, mutations of a receiver left alone. It
-# writes the rewritten receivers' GLSL (plain, without the early out, and
-# NFSMW_SHADOW_AB's gated form) to shadow_pcf_glsl for the checks after it.
+# writes the rewritten receivers' GLSL (including PCSS) to shadow_pcf_glsl
+# for the checks after it.
 sb_test(shadow_pcf_test SOURCES ${RT}/gpu/shader_translator.cpp ${RT}/gpu/xenos/ucode.cpp
     ARGS ${ROOT}/game/shaders ${CMAKE_CURRENT_BINARY_DIR}/shadow_pcf_glsl)
 set_tests_properties(shadow_pcf_test PROPERTIES SKIP_RETURN_CODE 77)
 if(SB_GLSLANG_VALIDATOR AND EXISTS ${ROOT}/game/shaders/ps_793a572b6da508d4.bin)
     foreach(hash 42220e24e11f5220 44c366e23ae5d695 48553c3b04eb9b2f 672e3ab309ec00b0 6c105e8dfb4c5220 781d5cda69b100b2
             793a572b6da508d4 90a9b04dbce54afb 9a81af49c72455cc a0910baf65176645 d3f6eaa9311f5220 e53b1f5c8a7bdaa0 eb525efa9f5f9bd9)
-        foreach(form "" _full _ab)
+        foreach(form "" _full _ab _pcss)
             add_test(NAME shadow_pcf_glsl_check_${hash}${form} COMMAND ${SB_GLSLANG_VALIDATOR} -V --target-env vulkan1.1
                 ${CMAKE_CURRENT_BINARY_DIR}/shadow_pcf_glsl/ps_${hash}${form}.frag -o ${CMAKE_CURRENT_BINARY_DIR}/shadow_pcf_glsl/ps_${hash}${form}.spv)
             set_tests_properties(shadow_pcf_glsl_check_${hash}${form} PROPERTIES DEPENDS shadow_pcf_test)
         endforeach()
+    endforeach()
+    foreach(hash 0f923c4d3373d76e 61f7a6772fbfba6e 89deed2d6d3d21de d6a3804d9fdcba6e)
+        if(EXISTS ${ROOT}/game/shaders/ps_${hash}.bin)
+            add_test(NAME shadow_pcf_glsl_check_${hash}_pcss COMMAND ${SB_GLSLANG_VALIDATOR} -V --target-env vulkan1.1
+                ${CMAKE_CURRENT_BINARY_DIR}/shadow_pcf_glsl/ps_${hash}_pcss.frag -o ${CMAKE_CURRENT_BINARY_DIR}/shadow_pcf_glsl/ps_${hash}_pcss.spv)
+            set_tests_properties(shadow_pcf_glsl_check_${hash}_pcss PROPERTIES DEPENDS shadow_pcf_test)
+        endif()
     endforeach()
 endif()
 # How vertex shaders read their vertices (gpu/shader_translator.h VertexWordsAhead, PLAIN_VERTICES): the same words in both forms, on the

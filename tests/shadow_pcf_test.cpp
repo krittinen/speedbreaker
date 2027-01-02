@@ -294,6 +294,10 @@ namespace
             { "9a81af49c72455cc", 2 }, { "a0910baf65176645", 1 }, { "d3f6eaa9311f5220", 1 }, { "e53b1f5c8a7bdaa0", 1 },
             { "eb525efa9f5f9bd9", 1 },
         };
+        const std::map<std::string, uint32_t> additionalReceivers = {
+            { "0f923c4d3373d76e", 1 }, { "61f7a6772fbfba6e", 1 },
+            { "89deed2d6d3d21de", 1 }, { "d6a3804d9fdcba6e", 1 },
+        };
         std::filesystem::create_directories(outDir);
         size_t pixelShaders = 0, rewritten = 0;
         for (const auto& entry : std::filesystem::directory_iterator(dir))
@@ -304,20 +308,42 @@ namespace
             pixelShaders++;
             std::string hash = name.substr(3, 16);
             auto w = Load(entry.path());
-            auto off = Translate(w, 0), on = Translate(w, 1), full = Translate(w, 1, 0), gated = Translate(w, 2),
+            auto off = Translate(w, 0), on = Translate(w, 1), full = Translate(w, 1, 0), gated = Translate(w, 2), pcss = Translate(w, 3),
                  plain = gpu::TranslateShader(gpu::ShaderStage::Pixel, w.data(), w.size(), {});
-            CHECK(off.ok && on.ok && gated.ok, "%s: %s / %s / %s", hash.c_str(), off.error.c_str(), on.error.c_str(), gated.error.c_str());
+            CHECK(off.ok && on.ok && gated.ok && pcss.ok, "%s: %s / %s / %s / %s", hash.c_str(), off.error.c_str(), on.error.c_str(), gated.error.c_str(), pcss.error.c_str());
             CHECK(off.shadowPcfGroups == 0 && off.glsl.find("spcf") == std::string::npos, "%s: rewritten with the option off", hash.c_str());
             auto it = receivers.find(hash);
-            if (it == receivers.end())
+            auto extra = additionalReceivers.find(hash);
+            if (it == receivers.end() && extra == additionalReceivers.end())
             {
-                CHECK(on.shadowPcfGroups == 0 && on.glsl == off.glsl && gated.glsl == off.glsl, "%s: not a receiver, but its GLSL changed (%u groups)",
+                CHECK(on.shadowPcfGroups == 0 && on.glsl == off.glsl && gated.glsl == off.glsl && pcss.glsl == off.glsl, "%s: not a receiver, but its GLSL changed (%u groups)",
                     hash.c_str(), on.shadowPcfGroups);
                 continue;
             }
-            rewritten++;
-            uint32_t groups = it->second;
+            if (it != receivers.end())
+                rewritten++;
+            uint32_t groups = it != receivers.end() ? it->second : extra->second;
             CHECK(on.shadowPcfGroups == groups, "%s: %u groups, want %u", hash.c_str(), on.shadowPcfGroups, groups);
+            CHECK(pcss.shadowPcfGroups == groups && pcss.shadowPcfTaps == 9 * groups &&
+                    Count(pcss.glsl, "= spcssSample(") == 9 * groups,
+                "%s: PCSS did not reuse every planned tap", hash.c_str());
+            CHECK(Count(pcss.glsl, "= shadowPcssOn(") == groups && pcss.glsl.find("all(equal(fetchSize2D(slot), vec2(1600.0)))") != std::string::npos,
+                "%s: PCSS must be gated on the sun's depth map", hash.c_str());
+            CHECK(pcss.shadowPcfSlots == on.shadowPcfSlots && pcss.shadowPcfSlots != 0 &&
+                    (pcss.shadowPcfSlots & ~pcss.texture2DMask) == 0,
+                "%s: receiver slots must be 2D texture slots in both variants", hash.c_str());
+            uint32_t emittedSlots = 0;
+            for (uint32_t slot = 0; slot < 32; ++slot)
+                if (pcss.glsl.find("= shadowPcssOn(" + std::to_string(slot) + "u);") != std::string::npos)
+                    emittedSlots |= 1u << slot;
+            CHECK(pcss.shadowPcfSlots == emittedSlots, "%s: receiver slot metadata differs from emitted gates", hash.c_str());
+            for (uint32_t g = 0; g < groups; ++g)
+            {
+                const std::string id = std::to_string(g);
+                const bool reconstruct = pcss.glsl.find("vec4 tdata = vec4(spcfW(spcfR" + id + "0") != std::string::npos;
+                CHECK(Count(pcss.glsl, "if (!spcssOn" + id + ") {") == (reconstruct ? 0u : 1u),
+                    "%s: group %u must gather for Smooth or raw tap reconstruction", hash.c_str(), g);
+            }
             CHECK(on.shadowPcfTaps == 9 * groups, "%s: %u taps", hash.c_str(), on.shadowPcfTaps);
             CHECK(on.shadowPcfCompares >= groups && on.shadowPcfCompares <= 9 * groups, "%s: %u compares", hash.c_str(), on.shadowPcfCompares);
             CHECK(Count(on.glsl, "textureGather(") == 4 * groups, "%s: %zu gathers", hash.c_str(), Count(on.glsl, "textureGather("));
@@ -351,7 +377,7 @@ namespace
             std::string defines = "#define OUT0\n";
             for (int i = 0; i < 16; i++)
                 defines += "#define IN" + std::to_string(i) + "\n";
-            for (auto [form, glsl] : { std::pair{ "", &on.glsl }, std::pair{ "_full", &full.glsl }, std::pair{ "_ab", &gated.glsl } })
+            for (auto [form, glsl] : { std::pair{ "", &on.glsl }, std::pair{ "_full", &full.glsl }, std::pair{ "_ab", &gated.glsl }, std::pair{ "_pcss", &pcss.glsl } })
             {
                 std::string src = *glsl;
                 size_t eol = src.find('\n');
@@ -381,9 +407,10 @@ namespace
         CHECK(taps.size() == 9, "793a572b: %zu taps of slot 4", taps.size());
         CHECK(compares.size() == 3, "793a572b: %zu sge", compares.size());
         auto expectUntouched = [&](const std::vector<uint32_t>& w, const char* what) {
-            auto on = Translate(w, 1), off = Translate(w, 0);
+            auto on = Translate(w, 1), off = Translate(w, 0), pcss = Translate(w, 3);
             CHECK(on.ok, "%s: %s", what, on.error.c_str());
             CHECK(on.shadowPcfGroups == 0 && on.glsl == off.glsl, "%s: still rewritten", what);
+            CHECK(pcss.shadowPcfGroups == 0 && pcss.glsl == off.glsl, "%s: PCSS still rewritten", what);
         };
         if (taps.size() == 9 && compares.size() == 3)
         {

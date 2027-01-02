@@ -237,6 +237,20 @@ int main(int argc, char** argv)
         "Auto on a Steam Frame and everywhere else: Smooth");
     CHECK(gpu::ShadowEdgesSmooth(1, SteamDevice::Deck) && gpu::ShadowEdgesSmooth(1, SteamDevice::Other), "Smooth as chosen, a Deck too");
     CHECK(!gpu::ShadowEdgesSmooth(2, SteamDevice::Other) && !gpu::ShadowEdgesSmooth(2, SteamDevice::Frame), "Classic as chosen");
+    CHECK(gpu::ShadowEdgesSmooth(3, SteamDevice::Deck) && gpu::ShadowEdgesSmooth(3, SteamDevice::Other), "PCSS as chosen");
+
+    {
+        constexpr uint32_t otherVariants = 0xA5002120u;
+        uint32_t variant = otherVariants | gpu::kPcssPipelineBit;
+        CHECK(!gpu::RetryFailedPcssAsSmooth(variant, true, true) && variant == (otherVariants | gpu::kPcssPipelineBit),
+            "a pending PCSS pipeline is not a failure");
+        CHECK(!gpu::RetryFailedPcssAsSmooth(variant, false, false) && variant == (otherVariants | gpu::kPcssPipelineBit),
+            "a working PCSS pipeline is kept");
+        CHECK(gpu::RetryFailedPcssAsSmooth(variant, false, true) && variant == otherVariants,
+            "failed PCSS retries Smooth without changing motion or other pipeline state");
+        CHECK(!gpu::RetryFailedPcssAsSmooth(variant, false, true) && variant == otherVariants,
+            "a failed non-PCSS pipeline is not retried as Smooth");
+    }
 
     if (argc > 1)
     {
@@ -271,7 +285,7 @@ int main(int argc, char** argv)
             "the Classic variant: the receiver translated without PCF");
         CHECK(r.find("if (!s_shadowEdgesSmooth && s_ps->info.shadowPcfGroups && !(key.pad & 3))\n            key.pad |= 1u << 4;") != std::string::npos,
             "taken by the receivers only, outside Sharper UI's draws");
-        CHECK(r.find("(key.pad >> 4) & 1, (key.pad >> kPipelineMotionShift) & 0xFF);") != std::string::npos,
+        CHECK(r.find("(key.pad >> 4) & 1, (key.pad >> kPipelineMotionShift) & 0xFF,\n                (key.pad >> 6) & 1);") != std::string::npos,
             "the pipeline passes Shadow Edges independently of the motion variant");
     }
     if (argc > 2)

@@ -260,7 +260,7 @@ namespace settings
     // the map's texels (PCF: gpu/shader_translator.h), Classic tests as the
     // 360 did; Auto is Classic on a Steam Deck, Smooth everywhere else
     // (gpu/shadow_auto.h).
-    enum class ShadowEdgesMode : int32_t { Auto = 0, Smooth = 1, Classic = 2 };
+    enum class ShadowEdgesMode : int32_t { Auto = 0, Smooth = 1, Classic = 2, Pcss = 3 };
     // Motion Blur: the game's own (1), none (0), or the per-object blur from motion vectors (2).
     constexpr int32_t kMotionBlurOriginal = 1;
     constexpr int32_t kMotionBlurOff = 0;

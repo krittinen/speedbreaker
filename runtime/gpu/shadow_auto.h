@@ -88,8 +88,18 @@ namespace gpu
     // Classic): whether the sun shadow receivers take their PCF translation.
     inline bool ShadowEdgesSmooth(int32_t setting, video::SteamDevice device = video::SteamDevice::Other)
     {
-        if (setting == 1 || setting == 2)
-            return setting == 1;
+        if (setting >= 1 && setting <= 3)
+            return setting != 2;
         return device != video::SteamDevice::Deck;
+    }
+
+    inline constexpr uint32_t kPcssPipelineBit = 1u << 6;
+
+    inline bool RetryFailedPcssAsSmooth(uint32_t& variant, bool pending, bool failed)
+    {
+        if (pending || !failed || !(variant & kPcssPipelineBit))
+            return false;
+        variant &= ~kPcssPipelineBit;
+        return true;
     }
 }

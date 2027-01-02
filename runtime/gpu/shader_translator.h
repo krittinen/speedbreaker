@@ -64,6 +64,7 @@ namespace gpu
         uint32_t shadowPcfGroups = 0;
         uint32_t shadowPcfTaps = 0;
         uint32_t shadowPcfCompares = 0;
+        uint32_t shadowPcfSlots = 0;
     };
 
     struct TranslateOptions
@@ -74,7 +75,7 @@ namespace gpu
         bool sharpFetch2D = false;
         // Sun shadow PCF: -1 or 1 on (the default), 0 off (the plain
         // translation: Shadow Edges' Classic), 2 on in draws the renderer
-        // flags (the gated form of a same-run A/B harness).
+        // flags (the gated form of a same-run A/B harness), 3 experimental PCSS.
         int shadowPcf = -1;
         // Its early out (ShadowPcfEarlyOut()): -1 as the environment says, 0
         // off, 1 on.

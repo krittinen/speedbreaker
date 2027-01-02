@@ -2472,6 +2472,8 @@ namespace gpu::renderer
             bool sharpTranslated = false;
             std::string classicGlsl;  // Shadow Edges: Classic (the receivers' plain translation)
             bool classicTranslated = false;
+            std::string pcssGlsl;
+            bool pcssTranslated = false;
             // NFSMW_BLOOM=filter (gpu/bloom.h): the plain translation with the
             // reads of these slots (a mask) through the B-spline.
             std::unordered_map<uint32_t, std::string> bloomGlsl;
@@ -3603,13 +3605,20 @@ vec4 sbVehicleInfo(uint i)
             }
         }
 
-        VkShaderModule CreateModule(const std::vector<uint32_t>& spirv)
+        VkShaderModule CreateModule(const std::vector<uint32_t>& spirv, bool recoverable = false)
         {
             VkShaderModuleCreateInfo smci{ VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
             smci.codeSize = spirv.size() * 4;
             smci.pCode = spirv.data();
-            VkShaderModule module;
-            Check(vkCreateShaderModule(s_dev, &smci, nullptr, &module), "vkCreateShaderModule");
+            VkShaderModule module = VK_NULL_HANDLE;
+            VkResult result = vkCreateShaderModule(s_dev, &smci, nullptr, &module);
+            if (recoverable && result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST)
+            {
+                fprintf(stderr, "[shadow-pcss] vkCreateShaderModule failed: %d; trying Smooth\n", int(result));
+                LogDriverMessages("[renderer]   ");
+                return VK_NULL_HANDLE;
+            }
+            Check(result, "vkCreateShaderModule");
             return module;
         }
 
@@ -3664,12 +3673,13 @@ vec4 sbVehicleInfo(uint i)
 
         VkShaderModule PixelVariant(Shader& ps, uint32_t outputs, uint32_t inputs, bool alphaTest,
             gpu::sharp_ui::Mode sharp = gpu::sharp_ui::Mode::Off, uint32_t uiMask = 0, uint32_t bloomMask = 0, bool classicEdges = false,
-            uint32_t variant = 0)
+            uint32_t variant = 0, bool pcssEdges = false)
         {
             uint64_t key = (outputs & 0xF) | ((inputs & 0xFFFF) << 4) | (alphaTest ? 1u << 20 : 0) | gpu::sharp_ui::VariantBits(sharp) |
                 ((uiMask & 3u) << 24) | (classicEdges ? 1u << 26 : 0);
             key |= (bloomMask & ((1u << gpu::bloom::kSlotBits) - 1)) << 27;  // NFSMW_BLOOM=filter's slots
             key |= uint64_t(variant & 0xFF) << 32;
+            key |= uint64_t(pcssEdges) << 41;
 #ifdef __ANDROID__
             // NFSMW_BLOOM_HALF: the slots read through H. Bit 40, as key bits 32-39 hold the 8-bit motion variant.
             key |= uint64_t((bloomMask >> gpu::bloom::kSlotBits) & 1) << 40;
@@ -3720,6 +3730,32 @@ vec4 sbVehicleInfo(uint i)
                 if (!ps.classicGlsl.empty())
                     glsl = &ps.classicGlsl;
             }
+            else if (pcssEdges && ps.info.shadowPcfGroups)
+            {
+                if (!ps.pcssTranslated)
+                {
+                    ps.pcssTranslated = true;
+                    if (!ps.ucode.empty())
+                    {
+                        gpu::TranslateOptions options;
+                        options.shadowPcf = 3;
+                        TranslatedShader t = TranslateShader(ps.stage, ps.ucode.data(), ps.ucode.size(), options);
+                        if (t.ok && t.shadowPcfGroups)
+                        {
+                            fprintf(stderr, "[shadow-pcss] ps_%016llx: %u receiver group(s) translated\n",
+                                (unsigned long long)ps.hash, t.shadowPcfGroups);
+                            ps.pcssGlsl = std::move(t.glsl);
+                        }
+                        else
+                            fprintf(stderr, "[shadow-pcss] ps_%016llx: translation failed; using Smooth: %s\n",
+                                (unsigned long long)ps.hash, t.error.c_str());
+                    }
+                    else
+                        fprintf(stderr, "[shadow-pcss] ps_%016llx: missing microcode; using Smooth\n", (unsigned long long)ps.hash);
+                }
+                if (!ps.pcssGlsl.empty())
+                    glsl = &ps.pcssGlsl;
+            }
             else if (bloomMask)
             {
                 // NFSMW_BLOOM=filter / fill (gpu/bloom.h): the plain translation
@@ -3759,6 +3795,25 @@ vec4 sbVehicleInfo(uint i)
                     glsl = &it->second;
             }
             std::string preamble;
+            if (pcssEdges)
+            {
+                auto readPcssValue = [](const char* name, float fallback, float minimum, float maximum) {
+                    const char* value = std::getenv(name);
+                    if (!value)
+                        return fallback;
+                    char* end = nullptr;
+                    const float parsed = std::strtof(value, &end);
+                    if (end == value || *end != '\0' || !std::isfinite(parsed) || parsed < minimum || parsed > maximum)
+                    {
+                        fprintf(stderr, "[shadow-pcss] invalid %s=%s; using %.2f\n", name, value, fallback);
+                        return fallback;
+                    }
+                    return parsed;
+                };
+                static const float scale = readPcssValue("NFSMW_PCSS_SCALE", 400.0f, 0.01f, 1000000.0f);
+                static const float radius = readPcssValue("NFSMW_PCSS_MAX_RADIUS", 8.0f, 1.0f, 64.0f);
+                preamble += std::format("#define PCSS_SCALE {:.4f}\n#define PCSS_MAX_RADIUS {:.4f}\n", scale, radius);
+            }
             // NFSMW_SHARP_UI_EXP=1/2 (a diagnostic, the cost's breakdown): sharpTex2D stops after the hardware's
             // sample, or after its checks (gpu/sharp_ui.h). Measured: neither costs anything; the texel fetches did.
             static const int sharpExp = [] { const char* v = std::getenv("NFSMW_SHARP_UI_EXP"); return v ? std::atoi(v) : 0; }();
@@ -3794,7 +3849,7 @@ vec4 sbVehicleInfo(uint i)
                 fprintf(stderr, "[renderer] ps_%016llx (variant %llx): GLSL compile failed:\n%s\n",
                     (unsigned long long)ps.hash, (unsigned long long)key, log.c_str());
             else
-                module = CreateModule(spirv);
+                module = CreateModule(spirv, pcssEdges);
             ps.variants[key] = module;
             return module;
         }
@@ -3984,6 +4039,52 @@ vec4 sbVehicleInfo(uint i)
             uint32_t sampledSize = 0;
         };
         std::unordered_map<uint32_t, ShadowResolveTarget> s_shadowTargetsByResolve;
+
+        const bool s_logPcssBindings = [] { const char* v = std::getenv("NFSMW_LOG_PCSS_BINDINGS"); return v && v[0] == '1'; }();
+        struct PcssResolveEvidence
+        {
+            uint32_t rangeBase, rangeBytes, sourceBase, format;
+            uint64_t frame, sequence;
+        };
+        std::unordered_map<uint32_t, PcssResolveEvidence> s_pcssResolves;
+
+        void LogPcssBindings(const Shader& ps)
+        {
+            static std::unordered_set<std::string> seen;
+            for (uint32_t slot = 0; slot < 32; ++slot)
+            {
+                if (!(ps.info.shadowPcfSlots & (1u << slot)))
+                    continue;
+                xenos::xe_gpu_texture_fetch_t tf;
+                memcpy(&tf, &s_regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + slot * 6], sizeof(tf));
+                const uint32_t address = (tf.base_address << 12) & 0x1FFFFFFF;
+                const uint32_t width = tf.size_2d.width + 1, height = tf.size_2d.height + 1, format = uint32_t(tf.format);
+                const auto resolve = s_pcssResolves.find(address);
+                const char* evidence = "unobserved";
+                if (resolve != s_pcssResolves.end() && (width != 1600 || height != 1600 || format != resolve->second.format))
+                    evidence = "depth resolve at address, size or format differs";
+                else if (resolve != s_pcssResolves.end())
+                {
+                    const uint64_t current = writewatch::WriteSequence(resolve->second.rangeBase, resolve->second.rangeBytes);
+                    evidence = !current || !resolve->second.sequence ? "sequence unavailable"
+                        : current == resolve->second.sequence ? "correlated depth resolve" : "modified after depth resolve";
+                }
+                std::string identity = std::format("{:016x}:{}:{:08x}:{}:{}:{}:{}", ps.hash, slot, address, width, height, format, evidence);
+                if (seen.contains(identity))
+                    continue;
+                if (seen.size() >= 1024)
+                {
+                    LogOnce(0x5043535342494E44ull, "[shadow-pcss] binding log reached 1024 distinct entries");
+                    return;
+                }
+                seen.insert(std::move(identity));
+                fprintf(stderr, "[shadow-pcss] binding frame %llu ps_%016llx slot %u: %08X %ux%u format %u; %s",
+                    (unsigned long long)s_frame, (unsigned long long)ps.hash, slot, address, width, height, format, evidence);
+                if (resolve != s_pcssResolves.end())
+                    fprintf(stderr, " (depth base %u, frame %llu)", resolve->second.sourceBase, (unsigned long long)resolve->second.frame);
+                fputc('\n', stderr);
+            }
+        }
 
         void InvalidateShadowResolve(RenderTarget* target)
         {
@@ -4190,6 +4291,7 @@ vec4 sbVehicleInfo(uint i)
         // s_shadowEdgesSmooth is false (PipelineKey::pad bit 4).
         int32_t s_shadowEdgesSetting = -1;
         bool s_shadowEdgesSmooth = true;
+        bool s_shadowEdgesPcss = false;
         uint32_t s_scalePitchMin = 640, s_scalePitchMax = 1280;
         uint32_t s_scaleBudget = 6;  // Auto's most host pixels per guest pixel
         bool s_scaleFixed = false;   // NFSMW_RENDER_SCALE: no live changes
@@ -4281,6 +4383,8 @@ vec4 sbVehicleInfo(uint i)
         // Deck or Frame "Auto: Classic (Steam Deck)".
         std::string ShadowEdgesName(int32_t setting, bool smooth)
         {
+            if (setting == int32_t(settings::ShadowEdgesMode::Pcss))
+                return "PCSS (experimental)";
             const char* look = smooth ? "Smooth" : "Classic";
             if (setting != int32_t(settings::ShadowEdgesMode::Auto))
                 return look;
@@ -4305,6 +4409,7 @@ vec4 sbVehicleInfo(uint i)
             s_shadowEdgesSetting = setting;
             abWas = ab;
             s_shadowEdgesSmooth = gpu::ShadowEdgesSmooth(setting, video::ThisSteamDevice());
+            s_shadowEdgesPcss = setting == int32_t(settings::ShadowEdgesMode::Pcss) && ab < 0;
             if (ab >= 0)
             {
                 s_shadowEdgesSmooth = ab > 0;
@@ -5718,7 +5823,7 @@ vec4 sbVehicleInfo(uint i)
             uint32_t depthControl;   // RB_DEPTHCONTROL (0 without a depth target, or one attached for the pass only)
             uint32_t raster;         // cull | front CW << 2 | depth clamp << 3 | depth bias << 4
             uint32_t pad;            // bits 0-1: Sharper UI's gpu::sharp_ui::Mode (0: the plain pixel shader); 2-3: its UI mask kind;
-                                     // 4: Shadow Edges' Classic (a sun shadow receiver's translation without PCF);
+                                     // 4: Shadow Edges' Classic; 6: experimental PCSS;
                                      // 5: four samples a pixel (NFSMW_CUBE_AA=msaa: the cube's 4-sample images);
                                      // 8-12: NFSMW_BLOOM=filter's slots (gpu/bloom.h), read through the B-spline
                                      // 13: (Android) NFSMW_BLOOM_HALF, the slots read through H;
@@ -5848,10 +5953,11 @@ vec4 sbVehicleInfo(uint i)
             // (NFSMW_BLOOM_HALF: bit kSlotBits of the bloom mask, the slots read through H.)
             VkShaderModule psModule = PixelVariant(ps, outputs, inputs, (key.raster >> 5) & 1, gpu::sharp_ui::Mode(key.pad & 3), (key.pad >> 2) & 3,
                 ((key.pad >> 8) & ((1u << gpu::bloom::kSlotBits) - 1)) | (((key.pad >> 13) & 1u) << gpu::bloom::kSlotBits), (key.pad >> 4) & 1,
-                (key.pad >> kPipelineMotionShift) & 0xFF);
+                (key.pad >> kPipelineMotionShift) & 0xFF, (key.pad >> 6) & 1);
 #else
             VkShaderModule psModule = PixelVariant(ps, outputs, inputs, (key.raster >> 5) & 1, gpu::sharp_ui::Mode(key.pad & 3), (key.pad >> 2) & 3,
-                (key.pad >> 8) & ((1u << gpu::bloom::kSlotBits) - 1), (key.pad >> 4) & 1, (key.pad >> kPipelineMotionShift) & 0xFF);
+                (key.pad >> 8) & ((1u << gpu::bloom::kSlotBits) - 1), (key.pad >> 4) & 1, (key.pad >> kPipelineMotionShift) & 0xFF,
+                (key.pad >> 6) & 1);
 #endif
             if (!psModule)
                 return VK_NULL_HANDLE;
@@ -11310,6 +11416,15 @@ void main()
                         writewatch::Writer::kResolve, rc.destBase);
                     if (defer)
                         s_lends.back().written = written;
+                    if (s_logPcssBindings && depthSource && source->depth && source->pitch == 1600 && rc.destPitch == 1600 &&
+                        (format == 22 || format == 23) && r.x0 == 0 && r.y0 == 0 && r.x1 == 1600 && r.y1 == 1600)
+                    {
+                        if (s_pcssResolves.contains(rc.destBase) || s_pcssResolves.size() < 1024)
+                            s_pcssResolves[rc.destBase] = { rangeBase, rangeBytes, source->base, format, s_frame,
+                                writewatch::WriteSequence(rangeBase, rangeBytes) };
+                        else
+                            LogOnce(0x504353535245534Full, "[shadow-pcss] resolve tracking reached 1024 distinct addresses");
+                    }
                     if (directShadowResolve && !(s_exp & 2))
                     {
                         uint64_t writeSequence = writewatch::WriteSequence(rangeBase, rangeBytes);
@@ -15465,6 +15580,8 @@ void main()
         // draws never sample the sun's map.)
         if (!s_shadowEdgesSmooth && s_ps->info.shadowPcfGroups && !(key.pad & 3))
             key.pad |= 1u << 4;
+        if (s_shadowEdgesPcss && s_ps->info.shadowPcfGroups && !(key.pad & 3))
+            key.pad |= gpu::kPcssPipelineBit;
 
         // NFSMW_BLOOM=filter (gpu/bloom.h, GitHub #106; auto's from 2x): the
         // combine reads the bloom chain's small textures (linear, 320 or 160
@@ -15580,6 +15697,11 @@ void main()
         const bool waitPipeline = ((key.pad & kPipelineMotionMask) != 0 && !combineMotion) ||
             (sceneSurfaces && motionBlurPerObject);
         VkPipeline pipeline = GetPipeline(key, layoutChoice->pipeline, pipelinePending, waitPipeline);
+        if (gpu::RetryFailedPcssAsSmooth(key.pad, pipelinePending, pipeline == VK_NULL_HANDLE))
+        {
+            LogOnce(s_ps->hash ^ 0x50435353, "[shadow-pcss] pipeline failed; trying Smooth");
+            pipeline = GetPipeline(key, layoutChoice->pipeline, pipelinePending, waitPipeline);
+        }
         if (combineMotion && (pipelinePending || pipeline == VK_NULL_HANDLE))
         {
             if (!pipelinePending)
@@ -15611,6 +15733,8 @@ void main()
             return;  // still compiling (counted in OnSwap's log)
         if (pipeline == VK_NULL_HANDLE)
             return skip(5, "pipeline creation failed");
+        if (s_logPcssBindings && (key.pad & gpu::kPcssPipelineBit))
+            LogPcssBindings(*s_ps);
         const TextureLayout& layout = *layoutChoice;
         // UI-C: the accumulator this draw's variant writes (binding 127).
         VkDescriptorImageInfo uiMaskInfo{ VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL };

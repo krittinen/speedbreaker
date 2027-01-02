@@ -265,12 +265,13 @@ int main(int argc, char** argv)
             "Shadow Edges: [video].shadow_edges, NFSMW_SHADOW_EDGES");
         CHECK(std::string(e.label) == "Shadow Edges", "label %s", e.label);
         CHECK(int(Id::ShadowEdges) == int(Id::ShadowResolution) + 1, "right after Shadow Resolution");
-        CHECK(e.entries.size() == 3, "%zu shadow-edges entries", e.entries.size());
-        if (e.entries.size() == 3)
+        CHECK(e.entries.size() == 4, "%zu shadow-edges entries", e.entries.size());
+        if (e.entries.size() == 4)
         {
             CHECK(e.entries[0].value == int32_t(ShadowEdgesMode::Auto) && std::string(e.entries[0].token) == "auto", "first: Auto");
             CHECK(e.entries[1].value == int32_t(ShadowEdgesMode::Smooth) && std::string(e.entries[1].token) == "smooth", "second: Smooth");
             CHECK(e.entries[2].value == int32_t(ShadowEdgesMode::Classic) && std::string(e.entries[2].token) == "classic", "third: Classic");
+            CHECK(e.entries[3].value == int32_t(ShadowEdgesMode::Pcss) && std::string(e.entries[3].token) == "pcss", "fourth: PCSS");
         }
         CHECK(settings::DefaultValue(Id::ShadowEdges) == double(ShadowEdgesMode::Auto), "Auto by default");
         Write(file, "");
@@ -286,6 +287,20 @@ int main(int argc, char** argv)
         CHECK(settings::Save(file) && Read(file).find("shadow_edges = \"classic\"") != std::string::npos, "the override isn't saved:\n%s",
             Read(file).c_str());
         unsetenv("NFSMW_SHADOW_EDGES");
+        CHECK(settings::Load(file), "reload without Shadow Edges environment override");
+        CHECK(settings::Set(Id::ShadowEdges, double(ShadowEdgesMode::Pcss)) == settings::SetResult::Applied &&
+                settings::Save(file) && Read(file).find("shadow_edges = \"pcss\"") != std::string::npos &&
+                settings::Load(file) && settings::GetInt(Id::ShadowEdges) == int32_t(ShadowEdgesMode::Pcss),
+            "PCSS applies live and survives a save and reload");
+        Write(file, "[video]\nshadow_filtering = \"pcss\"\n");
+        CHECK(settings::Load(file) && settings::GetInt(Id::ShadowEdges) == int32_t(ShadowEdgesMode::Pcss),
+            "legacy PCSS choice migrates");
+        Write(file, "[video]\nshadow_filtering = \"original\"\n");
+        CHECK(settings::Load(file) && settings::GetInt(Id::ShadowEdges) == int32_t(ShadowEdgesMode::Classic),
+            "legacy original choice migrates to Classic");
+        Write(file, "[video]\nshadow_filtering = \"pcss\"\nshadow_edges = \"smooth\"\n");
+        CHECK(settings::Load(file) && settings::GetInt(Id::ShadowEdges) == int32_t(ShadowEdgesMode::Smooth),
+            "current setting wins over legacy choice");
     }
 
     // Movie Upscaling (video/upscale.h): Original, Sharper (the default);

@@ -297,6 +297,7 @@ float xmul(float a, float b)
             {
                 uint32_t slot = 0;
                 uint32_t firstAddr = 0;   // the group's first tap in program order: the gathers go there
+                bool reconstruct = false;
             };
             struct PcfTap
             {
@@ -305,7 +306,7 @@ float xmul(float a, float b)
                 bool reconstruct = true;  // something else may read the tap's register: rebuild the filtered depth
             };
             std::vector<PcfGroup> pcfGroups;
-            int pcfMode = 0;  // 1: PCF; 2: PCF only in draws the renderer flags (NFSMW_SHADOW_AB), else the game's samples
+            int pcfMode = 0;  // 1: PCF; 2: gated PCF; 3: PCSS
             bool pcfEarly = false;  // ShadowPcfEarlyOut(): uniform blocks skip the weights
             std::map<uint32_t, PcfTap> pcfTaps;                // by instruction address
             std::map<uint32_t, std::array<int, 4>> pcfCompares; // by instruction address: per component, the tap's address (-1: none)
@@ -632,6 +633,24 @@ float xmul(float a, float b)
                         uint32_t lane = 0;
                         while (lane < 3 && cmp->second[lane] < 0)
                             lane++;
+                        if (pcfMode == 3)
+                        {
+                            Line(std::format("if (spcssOn{}) {{", g));
+                            indent++;
+                            for (uint32_t c = 0; c < 4; c++)
+                            {
+                                if (cmp->second[c] < 0)
+                                    continue;
+                                const PcfTap& tap = pcfTaps.at(uint32_t(cmp->second[c]));
+                                if (tap.group != g)
+                                    continue;
+                                Line(std::format("vres.{0} = spcssSample(t2d_{1}, spcssUv{2}, sref.{0}, {3}, spcssValid{2}, spcssRef{2}, spcssRadius{2}, spcssRotation{2});",
+                                    kComp[c], pcfGroups[g].slot, g, (tap.oy + 1) * 3 + tap.ox + 1));
+                            }
+                            indent--;
+                            Line("} else {");
+                            indent++;
+                        }
                         if (oneRef)
                             Line(std::format("vec3 sc0 = step(vec3(sref.{0}), spcfR{1}0), sc1 = step(vec3(sref.{0}), spcfR{1}1), sc2 = step(vec3(sref.{0}), spcfR{1}2);",
                                 kComp[lane], g));
@@ -671,6 +690,11 @@ float xmul(float a, float b)
                                     kComp[c], g, p));
                         }
                         if (early)
+                        {
+                            indent--;
+                            Line("}");
+                        }
+                        if (pcfMode == 3)
                         {
                             indent--;
                             Line("}");
@@ -1011,6 +1035,17 @@ float xmul(float a, float b)
                             indent++;
                             Line(std::format("vec2 sz = vec2(textureSize(t2d_{}, 0));", slot));
                             Line(std::format("vec2 s = vec2({}, {}) * sz;", coord(0), coord(1)));
+                            if (pcfMode == 3)
+                            {
+                                Line(std::format("spcssUv{} = s / sz;", g));
+                                Line(std::format("spcssValid{} = false;", g));
+                                Line(std::format("spcssOn{0} = shadowPcssOn({1}u);", g, slot));
+                                if (!pcfGroups[g].reconstruct)
+                                {
+                                    Line(std::format("if (!spcssOn{}) {{", g));
+                                    indent++;
+                                }
+                            }
                             Line("vec2 b = floor(s) - 1.0;");
                             Line(std::format("spcfA{} = s - b - 0.5;", g));
                             Line(std::format("vec4 g00 = textureGather(t2d_{}, (b + vec2(1.0, 1.0)) / sz);", slot));
@@ -1020,6 +1055,11 @@ float xmul(float a, float b)
                             Line(std::format("spcfR{}0 = vec3(g00.w, g00.z, g10.w);", g));
                             Line(std::format("spcfR{}1 = vec3(g00.x, g00.y, g10.x);", g));
                             Line(std::format("spcfR{}2 = vec3(g01.w, g01.z, g11);", g));
+                            if (pcfMode == 3 && !pcfGroups[g].reconstruct)
+                            {
+                                indent--;
+                                Line("}");
+                            }
                             indent--;
                             Line("}");
                         }
@@ -1528,7 +1568,9 @@ float xmul(float a, float b)
                     if (!ok)
                         continue;
                     uint32_t g = uint32_t(pcfGroups.size());
-                    pcfGroups.push_back({ group[0].slot, list[first].addr });
+                    const bool reconstruct = std::any_of(group.begin(), group.end(),
+                        [&](const Tap& t) { return !dead.count(t.idx); });
+                    pcfGroups.push_back({ group[0].slot, list[first].addr, reconstruct });
                     for (const Tap& t : group)
                         pcfTaps[list[t.idx].addr] = PcfTap{ g, t.ox, t.oy, !dead.count(t.idx) };
                     for (auto& [at, m] : compares)
@@ -1884,6 +1926,57 @@ bool shadowPcfOn(uint slot)
     return (format == 22u || format == 23u) && (pc.flags & 16u) != 0u;  // k_24_8, k_24_8_FLOAT
 }
 )";
+        const char* kShadowPcssGlsl = R"(
+#ifndef PCSS_SCALE
+#define PCSS_SCALE 400.0
+#endif
+#ifndef PCSS_MAX_RADIUS
+#define PCSS_MAX_RADIUS 8.0
+#endif
+bool shadowPcssOn(uint slot)
+{
+    uint format = fetchDword(slot, 1u) & 0x3Fu;
+    return (format == 22u || format == 23u) && all(equal(fetchSize2D(slot), vec2(1600.0)));
+}
+const vec2 spcssPoisson[9] = vec2[9](
+    vec2(-0.202364, -0.096147), vec2(-0.803133, -0.081058), vec2(0.070341, 0.430444),
+    vec2(0.334362, -0.304084), vec2(-0.682725, 0.357424), vec2(0.750426, -0.556983),
+    vec2(0.430213, 0.835631), vec2(-0.472458, 0.778306), vec2(-0.321404, -0.708171)
+);
+vec2 spcssRotate(vec2 p, vec2 r)
+{
+    return vec2(p.x * r.x - p.y * r.y, p.x * r.y + p.y * r.x);
+}
+float spcssSample(sampler2D map, vec2 uv, float ref, int tap,
+    inout bool valid, inout float oldRef, inout float radius, inout vec2 rotation)
+{
+    ivec2 size = textureSize(map, 0);
+    if (!valid || oldRef != ref)
+    {
+        valid = true;
+        oldRef = ref;
+        float angle = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) * 6.2831853;
+        rotation = vec2(cos(angle), sin(angle));
+        float sum = 0.0;
+        int blockers = 0;
+        for (int i = 0; i < 8; ++i)
+        {
+            vec2 sampleUv = uv + spcssRotate(spcssPoisson[i], rotation) * (PCSS_MAX_RADIUS / 1600.0);
+            ivec2 p = ivec2(floor(sampleUv * vec2(size)));
+            float depth = any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size)) ? 1.0 : texelFetch(map, p, 0).x;
+            if (depth < ref) { sum += depth; ++blockers; }
+        }
+        radius = blockers == 0 ? 0.0 : clamp((ref - sum / float(blockers)) * PCSS_SCALE, 1.0, PCSS_MAX_RADIUS);
+    }
+    if (radius <= 0.0)
+        return 1.0;
+    vec2 sampleUv = uv + spcssRotate(spcssPoisson[tap], rotation) * (radius / 1600.0);
+    vec4 depths = textureGather(map, sampleUv);
+    vec4 lit = step(vec4(ref), depths);
+    vec2 f = fract(sampleUv * vec2(size) - 0.5);
+    return mix(mix(lit.w, lit.z, f.x), mix(lit.x, lit.y, f.x), f.y);
+}
+)";
 
         const char* kStateHelpers = R"(
 vec4 maxa(vec4 s0, vec4 s1)
@@ -2108,6 +2201,8 @@ vec3 cubeDirection(vec3 c)
             g += "vec4 o_depth = vec4(0.0);\nbool killed = false;\n";
         g += kStateHelpers;
         result.shadowPcfGroups = uint32_t(t.pcfGroups.size());
+        for (const auto& group : t.pcfGroups)
+            result.shadowPcfSlots |= 1u << group.slot;
         if (!t.pcfGroups.empty())
         {
             // Sun shadow PCF (Shadow Edges: Smooth): per group, the first
@@ -2115,11 +2210,17 @@ vec3 cubeDirection(vec3 c)
             // texel floor(s) - 1), the block's depths row by row, and under
             // NFSMW_SHADOW_AB whether PCF runs in this draw.
             for (size_t i = 0; i < t.pcfGroups.size(); i++)
+            {
                 g += std::format("{1}vec2 spcfA{0} = vec2(0.0);\nvec3 spcfR{0}0 = vec3(0.0), spcfR{0}1 = vec3(0.0), spcfR{0}2 = vec3(0.0);\n", i,
                     t.pcfMode == 2 ? std::format("bool spcfOn{} = false;\n", i) : std::string());
+                if (t.pcfMode == 3)
+                    g += std::format("vec2 spcssUv{0} = vec2(0.0), spcssRotation{0} = vec2(1.0, 0.0);\nbool spcssValid{0} = false, spcssOn{0} = false;\nfloat spcssRef{0} = 0.0, spcssRadius{0} = 0.0;\n", i);
+            }
             g += kShadowPcfHelpers;
             if (t.pcfMode == 2)
                 g += kShadowPcfGateGlsl;
+            if (t.pcfMode == 3)
+                g += kShadowPcssGlsl;
         }
         // Relative reads come from the same constants through the ring's
         // storage buffer: AMD's Windows driver reads a dynamically indexed
