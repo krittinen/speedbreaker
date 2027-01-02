@@ -19,7 +19,13 @@ applyTo: "runtime/gpu/shader_translator.cpp,runtime/gpu/shader_translator.h,runt
   visual correctness or performance.
 - Windows build installed 2027-01-02: SHA-256
   `64DF335848041676660199207EE0E27C0F031ABC012DE3D84DE84FFB2084C878`. The build has the
-  uncommitted PCSS port and feedback changes on merge `e7ccf97`; source and installed hashes matched.
+  PCSS port and feedback changes on merge `e7ccf97`; source and installed hashes matched. Those
+  changes are committed and pushed as `3259a7b` on `fork/PCSS-experimental`.
+- Steam Deck build installed 2027-01-02 from commit `3259a7b`: bundle version
+  `SpeedBreaker v0.2.11 (3259a7b, built 2027-01-02), SteamOS x86_64`, installed
+  `lib/SpeedBreaker` SHA-256 `841d18751770035a8a5865662b17d60ce2790f80110801df0745f08b0c0eaef0`
+  (verified against the WSL build). WSL clone is on `PCSS-experimental` at `3259a7b`; Fedora
+  license workaround reverted after packaging.
 - Startup on 2027-01-02 detected `portable.txt` and loaded the portable settings, but showed
   the installer because the previously used `data/game` folder was empty. The 2026-12-30 log
   identifies the previous install as the USA release. The reason its files disappeared is unknown;
